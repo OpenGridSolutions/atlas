@@ -30,7 +30,7 @@ pub(crate) async fn openai_observability_middleware(
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let mut resp = next.run(req).await;
+    let (mut resp, model) = crate::observe::request_model::capture(next.run(req)).await;
     // Every inference-ish path gets a request id and a row in the event
     // store (PR C) so an app-side fallback can be found in the server's
     // own records; the OpenAI stub headers stay /v1-only.
@@ -48,15 +48,17 @@ pub(crate) async fn openai_observability_middleware(
         crate::metrics::REQUEST_FAILURES_TOTAL
             .with_label_values(&[endpoint.as_str(), status.as_str()])
             .inc();
-        crate::observe::emit(
-            crate::observe::Event::new(
-                crate::observe::REQUEST_FAILED_PRIORITY,
-                "request_failed",
-                format!("{} {} → {}", endpoint, status.as_u16(), rid),
-            )
-            .request_id(rid.clone())
-            .detail(serde_json::json!({"endpoint": endpoint, "status": status.as_u16(), "elapsed_ms": elapsed_ms as u64})),
-        );
+        let mut failed = crate::observe::Event::new(
+            crate::observe::REQUEST_FAILED_PRIORITY,
+            "request_failed",
+            format!("{} {} → {}", endpoint, status.as_u16(), rid),
+        )
+        .request_id(rid.clone())
+        .detail(serde_json::json!({"endpoint": endpoint, "status": status.as_u16(), "elapsed_ms": elapsed_ms as u64}));
+        if let Some(m) = &model {
+            failed = failed.model(m.clone());
+        }
+        crate::observe::emit(failed);
     }
     crate::observe::record_request(crate::observe::RequestRecord {
         ts_ms: crate::observe::now_ms(),
@@ -64,7 +66,7 @@ pub(crate) async fn openai_observability_middleware(
         endpoint: endpoint.clone(),
         status: status.as_u16(),
         elapsed_ms: elapsed_ms as u64,
-        model: None,
+        model,
     });
     let headers = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&rid) {

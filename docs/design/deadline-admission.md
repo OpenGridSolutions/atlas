@@ -588,7 +588,9 @@ Alarme den Fehler, aber nicht die Ursache. Entschieden (Jonas, 2026-10-11).
     Tests): `scheduler_stall` (Loop-Heartbeat `scheduler::note_step`),
     `swap_stuck`, `http_5xx_rate`, `estimate_broken` (Ablehnungen bei
     leerer GPU), `watchdog_stops`, `nvme_write_queue_full`.
-  - Direkte Ereignisse: `request_failed` (jede 5xx, Middleware),
+  - Direkte Ereignisse: `request_failed` (jede 5xx, Middleware; mit dem
+    Modell der Anfrage, das die Modell-Gates per `observe::request_model`
+    an die Middleware zurückgeben — auch in der `requests`-Zeile),
     `request_timeout`, `empty_output`, `estimate_miss` (Ist > 1,5 ×
     Schätzung, aus dem Reservation-Drop), `convert_failed`,
     `admission_rejected`; eine `requests`-Zeile je Anfrage

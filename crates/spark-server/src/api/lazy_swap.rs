@@ -78,6 +78,7 @@ pub async fn prepare_model_gate(
     priority: bool,
     streaming: bool,
 ) -> Result<GatePass, Response> {
+    crate::observe::request_model::note(requested);
     let Some(ctx) = state.hotswap.as_ref() else {
         return Ok(GatePass::Ready(None));
     };

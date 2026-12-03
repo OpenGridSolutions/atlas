@@ -52,6 +52,7 @@ pub(super) async fn acquire<T: Send + Sync + 'static>(
     model_id: &str,
     slot: &SidecarSlot<T>,
 ) -> Result<Arc<Lease<T>>, Response> {
+    crate::observe::request_model::note(model_id);
     if slot.resident_model().as_deref() != Some(model_id)
         && let Err(e) = load_source(kind, model_id).await
     {

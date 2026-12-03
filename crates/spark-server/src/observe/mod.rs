@@ -15,6 +15,7 @@
 pub mod detectors;
 pub mod layer;
 pub mod notify;
+pub mod request_model;
 pub mod store;
 
 use std::collections::{HashMap, VecDeque};
