@@ -18,7 +18,7 @@ pub trait EventStore: Send {
     fn insert_event(&mut self, ev: &Event, notified: bool);
     fn insert_request(&mut self, r: &RequestRecord);
     fn insert_snapshot(&mut self, trigger: &str, state: &serde_json::Value);
-    /// Trim oldest rows until the database fits `max_bytes`.
+    /// Trim oldest rows until the stored data fits `max_bytes`.
     fn enforce_size(&mut self, max_bytes: u64);
 }
 
@@ -34,6 +34,9 @@ impl EventStore for NoopStore {
 pub struct SqliteStore {
     conn: Connection,
 }
+
+/// Value of `PRAGMA auto_vacuum` for the incremental mode.
+const AUTO_VACUUM_INCREMENTAL: u64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS events (
@@ -78,11 +81,45 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA auto_vacuum=INCREMENTAL;",
-        )?;
+        // `auto_vacuum` only takes effect on a file that has no header yet,
+        // and switching to WAL already writes one: it has to come first.
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.migrate_auto_vacuum()?;
+        Ok(store)
+    }
+
+    /// Files written before the pragma order was fixed have `auto_vacuum`
+    /// off: deleted rows never shrank them. Rebuild such a file once.
+    fn migrate_auto_vacuum(&self) -> anyhow::Result<()> {
+        if self.pragma("PRAGMA auto_vacuum") == AUTO_VACUUM_INCREMENTAL {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
+        self.run_to_end("PRAGMA wal_checkpoint(TRUNCATE)");
+        Ok(())
+    }
+
+    fn pragma(&self, pragma: &str) -> u64 {
+        self.conn
+            .query_row(pragma, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64
+    }
+
+    /// Step a statement through all of its rows (`incremental_vacuum`
+    /// frees one page per step).
+    fn run_to_end(&self, sql: &str) {
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return;
+        };
+        while let Ok(Some(_)) = rows.next() {}
     }
 
     #[cfg(test)]
@@ -93,13 +130,17 @@ impl SqliteStore {
     }
 
     pub fn file_bytes(&self) -> u64 {
-        let q = |pragma: &str| -> u64 {
-            self.conn
-                .query_row(pragma, [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
-                .max(0) as u64
-        };
-        q("PRAGMA page_count") * q("PRAGMA page_size")
+        self.pragma("PRAGMA page_count") * self.pragma("PRAGMA page_size")
+    }
+
+    /// Bytes held by rows and indexes: the file without its free pages.
+    /// Deleting rows lowers this at once; the file only follows when the
+    /// free pages are handed back.
+    pub fn live_bytes(&self) -> u64 {
+        let pages = self
+            .pragma("PRAGMA page_count")
+            .saturating_sub(self.pragma("PRAGMA freelist_count"));
+        pages * self.pragma("PRAGMA page_size")
     }
 
     pub fn count(&self, table: &str) -> u64 {
@@ -126,7 +167,6 @@ impl SqliteStore {
                 params![drop as i64],
             );
         }
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
     }
 }
 
@@ -179,9 +219,12 @@ impl EventStore for SqliteStore {
 
     fn enforce_size(&mut self, max_bytes: u64) {
         let mut guard = 0;
-        while self.file_bytes() > max_bytes && guard < 8 {
+        while self.live_bytes() > max_bytes && guard < 8 {
             self.trim();
             guard += 1;
+        }
+        if guard > 0 {
+            self.run_to_end("PRAGMA incremental_vacuum");
         }
     }
 }
@@ -235,5 +278,61 @@ mod tests {
         // A cap below the current size trims repeatedly but terminates.
         s.enforce_size(1);
         assert!(s.count("events") < 40);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    fn fill_snapshots(s: &mut SqliteStore, n: usize) {
+        let blob = serde_json::json!({ "pad": "x".repeat(16 * 1024) });
+        for _ in 0..n {
+            s.insert_snapshot("periodic", &blob);
+        }
+    }
+
+    #[test]
+    fn file_shrinks_after_trim_and_keeps_new_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = SqliteStore::open(&dir.path().join("events.db")).unwrap();
+        assert_eq!(s.pragma("PRAGMA auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        fill_snapshots(&mut s, 400);
+        assert!(s.file_bytes() > 4 * MIB);
+        s.enforce_size(4 * MIB);
+        assert!(s.file_bytes() <= 4 * MIB, "free pages are handed back");
+        let kept = s.count("snapshots");
+        assert!(kept > 0 && kept < 400);
+        // The next size check must leave what fits alone.
+        s.insert_event(&Event::new(3, "host_memory", "low"), true);
+        s.enforce_size(4 * MIB);
+        assert_eq!(s.count("events"), 1);
+        assert_eq!(s.count("snapshots"), kept);
+    }
+
+    /// A file from before the pragma-order fix: `auto_vacuum` off, grown
+    /// past the cap and emptied by the size check without ever shrinking.
+    #[test]
+    fn file_without_auto_vacuum_is_rebuilt_and_stops_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA auto_vacuum=INCREMENTAL;")
+                .unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let mut old = SqliteStore { conn };
+            assert_eq!(old.pragma("PRAGMA auto_vacuum"), 0);
+            fill_snapshots(&mut old, 400);
+            old.conn.execute("DELETE FROM snapshots", []).unwrap();
+            assert!(
+                old.file_bytes() > 4 * MIB,
+                "deleting rows left the file large"
+            );
+        }
+        let mut s = SqliteStore::open(&path).unwrap();
+        assert_eq!(s.pragma("PRAGMA auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        assert!(s.file_bytes() < MIB);
+        assert!(std::fs::metadata(&path).unwrap().len() < MIB);
+        s.insert_event(&Event::new(3, "host_memory", "low"), true);
+        s.enforce_size(4 * MIB);
+        assert_eq!(s.count("events"), 1);
     }
 }
