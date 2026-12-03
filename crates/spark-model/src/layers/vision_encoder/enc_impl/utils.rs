@@ -63,3 +63,33 @@ impl VisionEncoder {
         Ok(())
     }
 }
+
+/// Shared memory a kernel may use without raising the per-function limit.
+const DEFAULT_SMEM_LIMIT: u32 = 48 * 1024;
+/// Static shared memory of `vit_softmax_rows_onepass`: `float red[256 / 32]`.
+const ONEPASS_SOFTMAX_STATIC_SMEM: u32 = 32;
+
+/// Dynamic shared memory (bytes) `vit_softmax_rows_onepass` needs for a
+/// row of `seq` scores, or `None` when the row does not fit next to the
+/// kernel's static shared memory — the launch then fails with
+/// `CUDA_ERROR_INVALID_VALUE` and the 3-pass kernel has to be used.
+pub(super) fn onepass_softmax_smem(seq: u32) -> Option<u32> {
+    let dynamic = seq.checked_mul(4)?;
+    (dynamic <= DEFAULT_SMEM_LIMIT - ONEPASS_SOFTMAX_STATIC_SMEM).then_some(dynamic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::onepass_softmax_smem;
+
+    #[test]
+    fn onepass_softmax_leaves_room_for_the_static_shared_memory() {
+        assert_eq!(onepass_softmax_smem(8856), Some(8856 * 4));
+        assert_eq!(onepass_softmax_smem(12280), Some(49120));
+        // 12288 patches: the row alone is exactly 48 KiB, the kernel's
+        // reduction scratch no longer fits.
+        assert_eq!(onepass_softmax_smem(12288), None);
+        assert_eq!(onepass_softmax_smem(12281), None);
+        assert_eq!(onepass_softmax_smem(u32::MAX), None);
+    }
+}

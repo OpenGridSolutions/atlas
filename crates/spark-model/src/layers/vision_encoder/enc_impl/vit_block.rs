@@ -8,6 +8,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
 use super::super::{ViTBlock, VisionEncoder};
+use super::utils::onepass_softmax_smem;
 
 impl VisionEncoder {
     /// ViT GEMM with bias: C[m,n] = A[m,k] @ B[n,k]^T + bias[n] (BF16).
@@ -144,11 +145,12 @@ impl VisionEncoder {
             }
 
             // (3) row softmax (scale folded) → buf_probs[seq,seq] bf16.
-            //     Prefer the smem-staged single-global-read variant (H.3a);
-            //     it needs seq×4 B dynamic smem, so gate on the 48 KB default
-            //     limit (seq ≤ 12288) and fall back to the 3-pass kernel.
-            let smem_bytes = seq * 4;
-            if self.k_softmax_onepass.0 != 0 && smem_bytes <= 48 * 1024 {
+            //     Prefer the smem-staged single-global-read variant (H.3a)
+            //     while its row fits the default smem limit; else fall back
+            //     to the 3-pass kernel.
+            if let Some(smem_bytes) =
+                onepass_softmax_smem(seq).filter(|_| self.k_softmax_onepass.0 != 0)
+            {
                 KernelLaunch::new(gpu, self.k_softmax_onepass)
                     .grid([seq, 1, 1])
                     .block([256, 1, 1])

@@ -131,7 +131,8 @@ impl VisionEncoder {
             k_softmax: crate::layers::try_kernel(gpu, "vision_encoder", "vit_softmax_rows"),
             // H.3a smem-staged softmax: 1 global read instead of 3 — the
             // 3-pass kernel was ~1.9 s of the ViT pass at 8856 patches.
-            // Dispatch gates on seq*4 ≤ 48 KB dynamic smem (seq ≤ 12288).
+            // Dispatch gates on the row fitting the default smem limit
+            // (`onepass_softmax_smem`).
             k_softmax_onepass: crate::layers::try_kernel(
                 gpu,
                 "vision_encoder",

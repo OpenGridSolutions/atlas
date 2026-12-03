@@ -410,7 +410,8 @@ void vit_scatter_head(
 //     times (max / sumexp / normalize) — at 8856 patches that is ~3×313 MB per
 //     head-layer and ~1.9 s of the ViT pass. This variant stages the scaled
 //     row in DYNAMIC shared memory once (seq×4 B; caller gates on the 48 KB
-//     default smem limit → seq ≤ 12288, else falls back to the 3-pass kernel)
+//     default smem limit minus the 32 B of `red` → seq ≤ 12280, else falls
+//     back to the 3-pass kernel)
 //     and runs the remaining passes from smem. Same math, same reduction
 //     structure, identical outputs.
 //     grid = (seq,1,1), block = (256,1,1), dyn smem = seq*4 bytes
