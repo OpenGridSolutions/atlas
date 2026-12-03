@@ -149,7 +149,7 @@ Targets** — Kandidaten für den Test-Bench-Sweep (Todo 0.7d).
 | `ATLAS_SKIP_OOM_PREFLIGHT=1` | Loader-Preflight aus (UMA-False-Negatives) |
 | `ATLAS_MEM_DEBUG=1` (+ `RUST_LOG=off,memdebug=debug`) | Per-Request-KV-Tracing (Doku.md §7) |
 | `ATLAS_DISABLE_WATCHDOGS=1` | ALLE Auto-Watchdogs aus — **nie in Produktion** |
-| `ATLAS_MEM_HEARTBEAT_SECS` / `ATLAS_MEM_WARN_AVAIL_GB` / `ATLAS_MEM_WARN_SWAP_GB` | Speicher-Heartbeat (Log-Target `mem`): Intervall (60, 0 = aus) und Warnschwellen für `MemAvailable` (8) und freien Swap (2). Die Zeile nennt auch `late_alloc_mib` / `late_peak_mib` — Geräte-Allokationen nach dem Modell-Build, die das KV-Budget nicht kennt |
+| `ATLAS_MEM_HEARTBEAT_SECS` / `ATLAS_MEM_WARN_AVAIL_GB` / `ATLAS_MEM_WARN_SWAP_GB` | Speicher-Heartbeat (Log-Target `mem`): Intervall (60, 0 = aus) und Warnschwellen für `MemAvailable` (8) und freien Swap (2); gewarnt wird beim Unterschreiten und bei jedem weiteren GiB Abfall, nicht in jeder Zeile. Die Zeile nennt auch `late_alloc_mib` / `late_peak_mib` — Geräte-Allokationen nach dem Modell-Build, die das KV-Budget nicht kennt |
 | `ATLAS_CUBLAS_GEMM=1` | cuBLASLt-Route für BF16-Dense-GEMMs (Plan.md H.2). Gilt nur für Gewichte, die als BF16 vorliegen; FP8-Gewichte laufen auf den FP8-Kerneln |
 | `ATLAS_FAST_LOAD=0` / `ATLAS_FAST_LOAD_PREFETCH_SHARDS=1` | Loader-Varianten |
 | `ATLAS_VISION_MAX_PIXELS` | wie `--vision-max-pixels` |

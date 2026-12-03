@@ -602,9 +602,10 @@ nicht mehr.
       Zu klären: Ursache, und ob Swap-Nutzung während eines Loads ein Alarm sein
       soll.
 - [ ] **4.6 Warnschwelle des Heartbeats.** `ATLAS_MEM_WARN_AVAIL_GB` liegt bei
-      8 GiB, planmäßig bleiben etwa 7 GiB frei: jede Heartbeat-Zeile mit geladenem
-      Modell ist eine Warnung in `critical.log`, ein echter Engpass fällt darin
-      nicht auf. Schwelle festlegen (Entscheidung offen).
+      8 GiB, planmäßig bleiben etwa 7 GiB frei. Seit 2026-12-03 warnt der
+      Heartbeat nur noch beim Unterschreiten und bei jedem weiteren GiB Abfall
+      (vorher jede Minute, bis zu 6 Pushes pro Stunde); bei der Schwelle 8 bleibt
+      eine Warnung je Modellwechsel. Schwelle festlegen (Entscheidung offen).
 - [ ] **4.7 Fenster schwankt von Laden zu Laden.** Bei VL-30B, 27B und
       TranslateGemma sind mehr Sessions konfiguriert, als die Regel ergibt; das
       Fenster folgt dann der gemessenen Poolgröße (VL-30B: 169.344 und

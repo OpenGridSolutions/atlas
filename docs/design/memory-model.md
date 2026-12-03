@@ -242,8 +242,12 @@ Worauf zu achten ist:
 
 Der Heartbeat warnt mit `memory LOW`, sobald `MemAvailable` unter
 `ATLAS_MEM_WARN_AVAIL_GB` (8) oder der freie Swap unter `ATLAS_MEM_WARN_SWAP_GB`
-(2) fällt. Mit geladenem Modell bleiben planmäßig rund 7 GiB frei; die Warnung
-steht deshalb in jeder Heartbeat-Zeile (Todo 4.6).
+(2) fällt — einmal beim Unterschreiten und erneut, wenn einer der beiden Werte
+seit der letzten Warnung um 1 GiB gefallen ist. Solange der Zustand nur anhält,
+bleibt die Zeile INFO (`heartbeat (memory still low)`); er endet, wenn beide
+Werte 1 GiB über ihrer Schwelle liegen. Mit geladenem Modell bleiben planmäßig
+rund 7 GiB frei: bei der Schwelle 8 warnt der Heartbeat deshalb nach jedem
+Modellwechsel einmal (Todo 4.6).
 
 ## 9. Was die Rechnung nicht erfasst
 
