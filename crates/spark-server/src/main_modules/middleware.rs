@@ -50,7 +50,7 @@ pub(crate) async fn openai_observability_middleware(
             .inc();
         crate::observe::emit(
             crate::observe::Event::new(
-                2,
+                crate::observe::REQUEST_FAILED_PRIORITY,
                 "request_failed",
                 format!("{} {} → {}", endpoint, status.as_u16(), rid),
             )

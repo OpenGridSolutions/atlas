@@ -20,6 +20,8 @@ pub trait EventStore: Send {
     fn insert_snapshot(&mut self, trigger: &str, state: &serde_json::Value);
     /// Trim oldest rows until the stored data fits `max_bytes`.
     fn enforce_size(&mut self, max_bytes: u64);
+    /// Delete the events of `kind` recorded before `before_ms`.
+    fn expire(&mut self, kind: &str, before_ms: u64);
 }
 
 pub struct NoopStore;
@@ -29,6 +31,7 @@ impl EventStore for NoopStore {
     fn insert_request(&mut self, _r: &RequestRecord) {}
     fn insert_snapshot(&mut self, _trigger: &str, _state: &serde_json::Value) {}
     fn enforce_size(&mut self, _max_bytes: u64) {}
+    fn expire(&mut self, _kind: &str, _before_ms: u64) {}
 }
 
 pub struct SqliteStore {
@@ -227,6 +230,13 @@ impl EventStore for SqliteStore {
             self.run_to_end("PRAGMA incremental_vacuum");
         }
     }
+
+    fn expire(&mut self, kind: &str, before_ms: u64) {
+        let _ = self.conn.execute(
+            "DELETE FROM events WHERE kind = ?1 AND ts_ms < ?2",
+            params![kind, before_ms as i64],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -278,6 +288,33 @@ mod tests {
         // A cap below the current size trims repeatedly but terminates.
         s.enforce_size(1);
         assert!(s.count("events") < 40);
+    }
+
+    #[test]
+    fn expire_drops_only_old_events_of_the_kind() {
+        let mut s = SqliteStore::in_memory().unwrap();
+        let at = |kind: &str, ts_ms: u64| {
+            let mut ev = Event::new(2, kind, "m").detail(serde_json::json!({"avail_gb": 7.2}));
+            ev.ts_ms = ts_ms;
+            ev
+        };
+        s.insert_event(&at("host_memory", 1_000), false);
+        s.insert_event(&at("host_memory", 5_000), false);
+        s.insert_event(&at("cuda_error", 1_000), true);
+        s.expire("host_memory", 5_000);
+        let left: Vec<(String, i64, String)> = s
+            .conn
+            .prepare("SELECT kind, ts_ms, detail FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].0, "host_memory");
+        assert_eq!(left[0].1, 5_000, "the row at the cutoff stays");
+        assert!(left[0].2.contains("avail_gb"), "measured values are kept");
+        assert_eq!(left[1].0, "cuda_error", "other kinds are never expired");
     }
 
     const MIB: u64 = 1 << 20;

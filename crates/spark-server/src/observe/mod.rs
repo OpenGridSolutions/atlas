@@ -27,6 +27,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use notify::Notifier;
 use serde::Serialize;
 
+/// Kind of the memory-heartbeat warnings (log target `mem`).
+pub const HOST_MEMORY: &str = "host_memory";
+/// Memory warnings older than this are deleted from the event store.
+const HOST_MEMORY_RETENTION: Duration = Duration::from_secs(30 * 86_400);
+/// A request that ended in a server error is pushed.
+pub const REQUEST_FAILED_PRIORITY: u8 = 4;
+
 /// One anomaly. `priority` follows ntfy's 1 (min) … 5 (urgent); events
 /// below [`ObserverConfig::notify_min_priority`] are stored but never
 /// pushed.
@@ -345,6 +352,10 @@ fn run(
             last_snapshot = now;
         }
         if now.duration_since(last_size_check) >= Duration::from_secs(60) {
+            store.expire(
+                HOST_MEMORY,
+                now_ms().saturating_sub(HOST_MEMORY_RETENTION.as_millis() as u64),
+            );
             store.enforce_size(cfg.db_max_bytes);
             last_size_check = now;
         }

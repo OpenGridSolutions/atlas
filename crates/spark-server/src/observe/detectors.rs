@@ -161,7 +161,7 @@ pub fn evaluate(s: &Sample, cfg: &DetectorConfig) -> Vec<Event> {
     }
     if s.nvme_rejections_delta > 0 {
         out.push(Event::new(
-            3,
+            2,
             "nvme_write_queue_full",
             format!(
                 "{} blocks rejected by the NVMe write queue in {:.0}s",

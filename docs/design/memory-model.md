@@ -247,7 +247,9 @@ seit der letzten Warnung um 1 GiB gefallen ist. Solange der Zustand nur anhält,
 bleibt die Zeile INFO (`heartbeat (memory still low)`); er endet, wenn beide
 Werte 1 GiB über ihrer Schwelle liegen. Mit geladenem Modell bleiben planmäßig
 rund 7 GiB frei: bei der Schwelle 8 warnt der Heartbeat deshalb nach jedem
-Modellwechsel einmal (Todo 4.6).
+Modellwechsel einmal (Todo 4.6). Die Warnung wird nicht gepusht: sie steht im
+Log und mit allen Messwerten als `host_memory`-Ereignis in der Event-DB
+(Spalte `detail`), dort 30 Tage lang.
 
 ## 9. Was die Rechnung nicht erfasst
 

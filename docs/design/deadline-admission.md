@@ -576,7 +576,9 @@ Alarme den Fehler, aber nicht die Ursache. Entschieden (Jonas, 2026-10-11).
     blockierend, Drops gezählt), `Notifier`-Trait + `NtfyNotifier` (ureq,
     rustls) + `NoopNotifier`, `EventStore`-Trait + `SqliteStore` (rusqlite
     bundled, WAL; Tabellen `events`, `snapshots`, `requests`; Größen-Cap
-    löscht das älteste Fünftel) + `NoopStore`. Pushes nur ab Prio 3,
+    löscht das älteste Fünftel; `host_memory`-Ereignisse zusätzlich nach
+    30 Tagen) + `NoopStore`. Pushes nur ab Prio 3 — das sind fehlgeschlagene
+    Anfragen und interne Fehler, Warnungen bleiben mit Prio 2 in der DB,
     Dedupe je Art+Modell (`--alert-min-interval-s`, `--alert-max-per-hour`),
     unterdrückte Pushes werden im nächsten mitgezählt.
   - `observe/layer.rs`: Tracing-Layer — ERROR aller Targets (`cuda_err`,

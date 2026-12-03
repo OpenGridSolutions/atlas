@@ -24,6 +24,11 @@ const WARN_TARGETS: &[&str] = &[
     "spark::arena_sched",
 ];
 
+/// Priority of every WARN-derived event: below the push threshold, so a
+/// warning is kept in the event store with its fields and never pushed.
+/// Pushes are for failed requests and internal errors.
+const WARN_PRIORITY: u8 = 2;
+
 /// Map a log target onto an event kind and the push priority.
 pub fn classify(level: &Level, target: &str, message: &str) -> Option<(&'static str, u8)> {
     if *level == Level::ERROR {
@@ -39,11 +44,13 @@ pub fn classify(level: &Level, target: &str, message: &str) -> Option<(&'static 
     }
     if *level == Level::WARN && WARN_TARGETS.iter().any(|t| target.starts_with(t)) {
         return Some(match target {
-            t if t.contains("kv_tier") || t.contains("spark_storage") => ("nvme_tier_warn", 3),
-            "mem" => ("host_memory", 3),
-            t if t.contains("hotswap") => ("hotswap_warn", 3),
-            t if t.contains("convert") => ("convert_warn", 2),
-            _ => ("log_warn", 2),
+            t if t.contains("kv_tier") || t.contains("spark_storage") => {
+                ("nvme_tier_warn", WARN_PRIORITY)
+            }
+            "mem" => (super::HOST_MEMORY, WARN_PRIORITY),
+            t if t.contains("hotswap") => ("hotswap_warn", WARN_PRIORITY),
+            t if t.contains("convert") => ("convert_warn", WARN_PRIORITY),
+            _ => ("log_warn", WARN_PRIORITY),
         });
     }
     None
@@ -159,11 +166,12 @@ mod tests {
         );
         assert_eq!(
             classify(&Level::WARN, "spark::kv_tier", "export failed"),
-            Some(("nvme_tier_warn", 3))
+            Some(("nvme_tier_warn", 2))
         );
         assert_eq!(
             classify(&Level::WARN, "mem", "low"),
-            Some(("host_memory", 3))
+            Some(("host_memory", 2)),
+            "a memory warning is stored, not pushed"
         );
         assert_eq!(
             classify(&Level::WARN, "spark::api::chat", "x"),

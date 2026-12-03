@@ -58,7 +58,7 @@ impl Drop for Reservation {
         if actual > 10.0 && actual > self.predicted_secs * 1.5 {
             crate::observe::emit(
                 crate::observe::Event::new(
-                    3,
+                    2,
                     "estimate_miss",
                     format!(
                         "request took {actual:.1}s, estimated {:.1}s",
