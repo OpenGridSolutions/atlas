@@ -1,0 +1,391 @@
+# Qwen4-35B-A3B (`qwen4_moe`) in Atlas
+
+Stand: 2026-12-04 — Text läuft am Server: Volltest bestanden, Messwerte in
+§5d. Offen: MTP, Vision, getrenntes Tokenisieren, `/v1/models`-Vertrag (§5a),
+Schwächen aus §6. Ziel-Checkpoint:
+`RadixArk/Qwen4-35B-A3B-NVFP4` (Revision `7d83fac3`, 11 Shards, 43,6 GiB,
+124 267 Tensoren). Basismodell: `Qwen/Qwen4-35B-A3B` (Apache-2.0).
+
+Das Modell rechnet wie Qwen3.8-Flash-Next (`qwen4_exp`,
+[qwen4-exp-port.md](qwen4-exp-port.md)); dieses Dokument beschreibt nur die
+Unterschiede und die Schritte. Alle Zahlen in §1 und §2 stammen aus
+`config.json` und den safetensors-Headern des Checkpoints; §3 ist gerechnet,
+nicht gemessen.
+
+## 0. Kurzfassung
+
+- Gleiche Familie wie Flash-Next: 3 × GDN + 1 × Sparse-Attention je Gruppe,
+  vier Residualströme, QSA-Indexer, gehashte N-Gramm-Tabelle an Schicht 2,
+  MoE mit geteiltem Experten, MTP-Kopf. Die Mathematik bleibt, die Größen
+  und die Gewichtsformate ändern sich.
+- Atlas lehnt den Checkpoint heute am Config-Parser und an der Loader-Fabrik
+  ab (`qwen4_moe` unbekannt). Der `qwen4_exp`-Loader würde ihn außerdem an
+  den Formatprüfungen abweisen (MXFP8 und csf erwartet).
+- Der Speicher ist entspannt: ≈ 22 GiB Gewichte im Speicher, die
+  N-Gramm-Tabelle (19,1 GiB) bleibt auf NVMe.
+- Kein zweiter Loader und keine zweite Schicht: der vorhandene Familiencode
+  bekommt Formatvarianten, die aus den Dtypes des Checkpoints folgen.
+
+## 1. Unterschiede zu Flash-Next
+
+### Größen (`text_config`)
+
+| | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| `model_type` | `qwen4_exp` | `qwen4_moe` |
+| Schichten / Hidden | 48 / 2560 | 40 / 2048 |
+| GDN / Attention | 36 / 12 | 30 / 10 |
+| Experten / aktiv / Breite | 512 / 10 / 640 | 256 / 8 / 512 |
+| Geteilter Experte | 640 | 512 |
+| GDN-Köpfe (Key / Value) | 16 / 48 | 16 / 32 |
+| Attention-Köpfe (Q / KV) | 24 / 2 | 16 / 2 |
+| Mixer-Rang (`hc_lowrank`) | 320 | 256 |
+| N-Gramm-Basis je Kopf | 20 000 000 | 10 000 000 |
+| Tabellen-Teiler | 128 | 512 |
+| Zeilenbreite der Tabelle | 160 | 128 |
+| Kontext | 262 144 | 1 048 576 |
+
+Unverändert: 4 Ströme, Kopf-Dimension 256, Indexer (4 Köpfe × 128, Budget
+2048, Verhältnis 4), `ngram_size` 3, 8 Köpfe je N-Gramm-Ordnung, 128
+Tabellenteile, PLE an Schicht 2 (Faltung Kern 4), RoPE (θ 10⁷, 64
+Dimensionen, MRoPE verschachtelt 11/11/10), Vokabular 248 320, EOS 248044.
+
+### Gewichtsformate
+
+| Teil | Flash-Next | Qwen4 (RadixArk) |
+|---|---|---|
+| GDN, Attention, Indexer, geteilter Experte | MXFP8 (E4M3 + Exponent je 32) | BF16 |
+| Geroutete Experten, Codes | U8, 2 Codes je Byte | gleich |
+| Geroutete Experten, Skalen | csf (`nvfp4_csf_fixed` + Ausnahmen U32) | E4M3 `[N, K/16]` |
+| `weight_scale_2`, `input_scale` | F32-Skalare | gleich |
+| N-Gramm-Tabelle | NVFP4-Zeilen (80 B + 10 B Skala) | F8_E4M3 `[1250028, 128]` × 128, ein F32-Skalar `ngram_embedding.weight_scale` |
+| Mixer-Norm, PLE-Normen | F32 | BF16 |
+| Mixer, Router, Einbettung, `lm_head` | BF16 | gleich |
+| MTP-Kopf | quantisiert | BF16, Experten gestapelt (`gate_up_proj [256, 1024, 2048]`) |
+| Vision | MXFP8 | BF16 (27 Blöcke, Breite 1152, Merger 4608 → 2048) |
+
+Größen im Checkpoint: Tabelle 19,07 GiB; Experten-Codes 15,0 GiB; Skalen
+1,88 GiB; BF16 gesamt 7,69 GiB (davon MTP 1,6, Vision 0,85, Einbettung und
+`lm_head` je 0,95).
+
+Die Karte nennt das Rezept „W4A4“ und der Checkpoint enthält `input_scale`.
+**Entscheidung des Betreibers (2026-12-04): Atlas rechnet die Experten mit
+BF16-Aktivierungen** (wie bei Flash-Next); `input_scale` wird nicht geladen.
+
+### Tokenizer und Template
+
+- Im Wurzelverzeichnis liegen nur `tiktoken.model` und Python-Code
+  (`tokenization_qwen4.py`, `encoding_qwen4.py`). `tokenizer.json` und
+  `chat_template.jinja` liegen unter `tokenizer-compat/`. Atlas sucht beide
+  im Modellverzeichnis → Rückfall auf `tokenizer-compat/` nötig.
+- Die Karte warnt, dass der Jinja-Weg in zwei Punkten vom Referenz-Encoder
+  abweicht: Text, der wie ein Steuertoken aussieht, wird dort nie zum
+  Steuertoken; und die Reihenfolge von Tool-Ergebnissen wird nur im
+  einfachen Fall sortiert. Prüfvektor für die IDs: `README-tokenizer.md`.
+- Denkstufen des Templates: `xhigh`, `high` (Vorgabe), `low`, `off`; kein
+  `medium`. `enable_thinking=false` entspricht `off`. `preserve_thinking`
+  ist an. **Entscheidung des Betreibers: ohne Angabe im Request `high`.**
+- Tool-Format: `<tool_call>\n<function=name>\n<parameter=key>\nwert\n
+  </parameter>\n</function>\n</tool_call>` — das XML-Format, das Atlas für
+  Flash-Next schon parst (`qwen3_xml`).
+
+## 2. Was wiederverwendet wird
+
+| Baustein | Stand | Für Qwen4 |
+|---|---|---|
+| Config-Parser `parsers/qwen4_exp.rs` | vorhanden | zweiter `model_type`, sonst unverändert |
+| Mixer-Kernel (`gated_residual.cu`) | vorhanden, Rang ≤ 512 | Normgewicht BF16 → beim Laden nach F32 |
+| QSA (`qsa.cu`), Index-Ebene im KV-Cache | vorhanden | unverändert |
+| GDN-Gates, Ausgangsnorm (`gdn_split.cu`) | vorhanden | unverändert |
+| PLE-Gate, Faltung, Zustand (`ple_layer.cu`) | vorhanden | neuer Zeilen-Dekoder für FP8 |
+| N-Gramm-Hash, Zeilenquelle von NVMe | vorhanden | andere Kopfgrößen aus dem Checkpoint |
+| MXFP8-GEMV, MXFP8-Entpacken | vorhanden | entfällt; BF16-GEMV/GEMM aus `common` |
+| csf-Entpackung | vorhanden | entfällt; Skalen direkt aus dem Checkpoint |
+| Experten-Kernel mit Zeigertabellen | vorhanden (`common`) | unverändert |
+| Token-serieller Treiber, Stapel-Prefill | vorhanden | unverändert |
+
+## 3. Speicher und Tempo (gerechnet)
+
+- Im Speicher: 43,6 − 19,1 (Tabelle) − 1,6 (MTP) − 0,85 (Vision) − ≈ 0
+  (`input_scale`) ≈ **22 GiB**.
+- KV je Token (BF16): 10 Schichten × 2 KV-Köpfe × 256 × 2 (K, V) × 2 B =
+  20 480 B, dazu Index-Ebene 10 × 5120 / 16 = 3200 B → ≈ 23,7 KB. Eine volle
+  1M-Session ≈ 23 GiB.
+- Gelesene Gewichte je Decode-Token ≈ 4,9 GiB (GDN 1,9; `lm_head` 0,95;
+  Mixer 0,64; Attention 0,55; Experten 0,54; geteilter Experte 0,24).
+  Flash-Next liest ≈ 6,5 GiB bei gemessenen 15 tok/s. Erwartung ohne MTP
+  grob 20 tok/s — zu messen.
+
+## 4. Einstellungen in `MODEL.toml`
+
+- Sampling nach der Karte des Basismodells: Denken 1,0 / 0,95 / 20;
+  ohne Denken 0,7 / 0,80 / 20 mit `presence_penalty` 1,5.
+- Denken an, Stufe `high` ohne Angabe; `preserve_thinking` wie im Template.
+- KV-Cache BF16 (die Attention-Kernel der Familie lesen nur BF16).
+- Kontextfenster: nativ 1 048 576, der Server deckelt jede Session dort.
+  `sessions = 4` (kleinste Zahl, die das Deployment mit `--max-batch-size 4`
+  annimmt). Mit BF16-KV ergibt das gerechnet ≈ 880 000 Tokens je Session;
+  volle 1 048 576 × 4 brauchen FP8-KV (§6 Nr. 5) oder die schlankere
+  Index-Ebene (§6 Nr. 4).
+- `max_thinking_budget = 16384`.
+
+## 5. Schritte
+
+1. **Config.** `qwen4_moe` im Dispatcher; der Parser behält den
+   `model_type` des Checkpoints. Tests mit Fixture und echter `config.json`.
+2. **Formate im Loader.** `Linear` = MXFP8 oder BF16, Experten-Skalen csf
+   oder direkt, Tabelle NVFP4 oder FP8, Normgewichte F32 oder BF16 — erkannt
+   am Dtype des Tensors, nicht am `model_type`.
+3. **Kernel-Target** `kernels/gb10/qwen4-35b-a3b/nvfp4/`: FP8-Zeilen-Dekoder
+   der Tabelle; Familien-Kernel gemeinsam mit Flash-Next (ohne Kopie).
+4. **Schicht.** Decode und Stapel-Prefill über die Formatvarianten;
+   Schichten-Microtest gegen die CPU-Referenz mit echten Gewichten.
+5. **Server.** `MODEL.toml`, `tool_defaults.toml` (Parser, Denkstufen),
+   Tokenizer-Rückfall, `serving_parse`-Liste, Preseed.
+6. **Volltest am Server** (Neustart): kurze Frage, Code, langer Prompt hinter
+   2051 Tokens, Denkmodus, Tool-Call; Speicher, Sessions, tok/s messen;
+   Doku-Tabellen (`GB10_DEPLOYMENT_GUIDE.md` §2 u. a.) ergänzen.
+7. **Danach, je eigener PR:** MTP (gemeinsam mit Flash-Next), Vision,
+   FP8-KV, Präfix- und Sitzungs-Wiederverwendung.
+
+## 5a. Einstellungen je Modell über `/v1/models` (Auftrag 2026-12-04)
+
+Nach dem Einbau des Modells, eigener PR. Heute liefert `/v1/models` je Modell
+nur `id`, `object`, `created`, `owned_by`. Ziel: Modell und Server sagen, was
+möglich ist; ein Agent liest es aus und hält sich daran.
+
+- Quelle ist ausschließlich, was der Server ohnehin anwendet (SSOT):
+  `MODEL.toml` (`[sampling.*]`, `[behavior]`, `[serving]`),
+  `tool_defaults.toml` (Tool- und Reasoning-Parser, Denkstufen) und
+  `config.json` (natives Fenster). Keine zweite Liste.
+- Felder je Modell (Entwurf, zusätzliche Schlüssel neben den
+  OpenAI-Feldern, damit bestehende Clients nichts merken):
+  - `context_window`, `max_output_tokens`, `sessions`;
+  - `modalities` (Text, Bild, Audio), Art des Modells (generativ,
+    Embedding, Reranker, OCR, …);
+  - `sampling`: die Voreinstellungen je Modus (Denken Text/Code, ohne
+    Denken, Tools) und die erlaubten Bereiche;
+  - `reasoning`: ob vorhanden, Standard an/aus, wählbare Stufen und
+    Standardstufe, Budget-Obergrenze, ob `preserve_thinking` gilt;
+  - `tools`: ob unterstützt, parallele Aufrufe, Format (nur informativ);
+  - `state`: geladen oder nicht, geschätzte Wartezeit beim Wechsel.
+- Werte, die erst beim Laden feststehen (Fenster je Session), kommen aus dem
+  letzten Ladevorgang; vorher der Wert aus `config.json`, als „nativ“
+  gekennzeichnet.
+- Anthropic-Pfad (`/v1/models` dort) bekommt dieselben Angaben.
+- Offen: Feldnamen an einen bestehenden Standard anlehnen (z. B. die
+  Modell-Metadaten von OpenRouter), damit Clients sie ohne Atlas-Wissen lesen.
+
+## 5b. Stand der Prüfung (2026-12-04)
+
+- Download vollständig; alle 14 LFS-Blobs stimmen mit ihrer SHA-256 überein.
+- CPU-Tests grün: Config (Fixture und echte `config.json`), Loader-Formate,
+  Denkstufen, Tokenizer-Rückfall; Workspace-Tests 44 Suites ohne Fehler.
+- Template: `tokenizer-compat/chat_template.jinja` rendert in minijinja den
+  Prompt aus `README-tokenizer.md` zeichengleich (Stufen `high` und `off`)
+  und eine Tool-Runde im XML-Format.
+- Tokenizer: `tokenizer-compat/tokenizer.json` liefert die Referenz-IDs des
+  Prüfvektors. Abweichung wie von der Karte beschrieben: ein vom Nutzer
+  getipptes `<think>` wird zum Steuertoken (248068) statt zu Klartext
+  (361, 26003, 29). Offen (§7).
+- Schichtentest mit echten Gewichten (`qwen4_layers_microtest`, Schichten
+  0–3 = GDN, GDN + N-Gramm, GDN, Attention; 12 Tokens inkl. EOS) gegen die
+  unabhängige CPU-Referenz: PASS. Decode: Cosinus ≥ 0,99999, rel. Fehler
+  ≤ 4,4e-3. Prefill je Schicht gegen Decode ≥ 0,9989; Stückelung bitgleich;
+  dasselbe mit einem Budget von einem Indexblock.
+- Router-Gleichstände: an 3 von 48 Stellen wählt die GPU einen anderen
+  achten Experten als die Referenz. Der Abstand der beiden Router-Logits ist
+  dort genau ein BF16-Schritt; der Test meldet die Stelle und lässt sie nur
+  bei ≤ 2 Schritten zu. Mit 8 statt 10 Experten je Token trägt jeder ≈ 1/8
+  der MoE-Ausgabe (Gewicht ≈ 0,10 statt ≈ 0,04 bei Flash-Next), ein Tausch
+  wirkt also stärker (Cosinus bis 0,996).
+- Flash-Next-Regression mit demselben Code: 4 Schichten × 12 Tokens PASS
+  (Decode Cosinus ≥ 0,99999, Prefill je Schicht ≥ 0,9991).
+
+### Router in FP32 (umgesetzt 2026-12-04)
+
+Die Router-Logits werden nicht mehr auf BF16 gerundet: Decode
+`dense_gemv_bf16_fp32out` + `moe_topk_softmax_f32` (beide vorhanden), Prefill
+`dense_gemm_bf16_pipelined_f32out` + neuer Kernel
+`moe_topk_softmax_batched_f32`. Die CPU-Referenz rundet die Logits ebenfalls
+nicht mehr. Ergebnis für Qwen4 (4 Schichten × 12 Tokens):
+
+| | BF16-Logits | FP32-Logits |
+|---|---|---|
+| Prefill gegen Decode je Schicht, schlechtester Cosinus | 0,9989 | 0,99999 |
+| Abweichende Auswahl gegen die Referenz | 3, Abstand je 1,0 BF16-Schritt | 2, Abstand 0,03 und 0,06 Schritt |
+
+Decode und Prefill wählen jetzt dieselben Experten. Was gegen die Referenz
+bleibt, sind echte Gleichstände (Logit-Abstand ≈ 0,001–0,002), bei denen die
+letzten Bits der Eingänge entscheiden; der Test lässt eine erste Abweichung
+nur bis 0,5 BF16-Schritt zu. Eine Abweichung in einer Folgeschicht desselben
+Tokens ist die Folge der ersten und wird als solche gemeldet.
+
+### KV-Cache je Schicht BF16 oder NVFP4 (umgesetzt 2026-12-04)
+
+Jede Attention-Schicht der Familie liest jetzt BF16 oder NVFP4. Welche
+Schichten BF16 bleiben, bestimmt der vorhandene Schalter
+`--kv-high-precision-layers N` (die ersten und die letzten N
+Attention-Schichten); `default_kv_dtype = "nvfp4"` steht in der `MODEL.toml`
+von Qwen4, Flash-Next bleibt bei BF16.
+
+- Schreiben: `reshape_and_cache_flash_nvfp4` (vorhanden). Je 16 Werte eine
+  E4M3-Skala = Maximum / 6, Werte auf das FP4-Raster.
+- Lesen bis 2051 Tokens im Prefill: `inferspark_prefill_paged_nvfp4`
+  (vorhanden).
+- Lesen über die Blockauswahl (Decode immer, Prefill dahinter): neuer Kernel
+  `qsa_gather_nvfp4` entpackt die ausgewählten Tokens in den BF16-Arbeitscache,
+  die Attention-Kernel bleiben dieselben.
+- Attention liest immer, was der Cache hält, auch für das eben geschriebene
+  Token.
+- Index-Ebene (umgesetzt): je KV-Block nur noch die Roh-Keys der einen
+  Vierergruppe, die gerade gefüllt wird (ein Roh-Key wird nur gebraucht, bis
+  seine Gruppe vollständig ist), dahinter die Index-Keys. Bei NVFP4-KV liegen
+  die Index-Keys in FP8 E4M3 (direkt, ohne Skala, wie vLLM mit
+  `indexer_kv_dtype fp8`), bei BF16-KV in BF16. Je Block von 16 Tokens und
+  Schicht 1536 B (FP8) bzw. 2048 B (BF16) statt 5120 B. Damit ist §6 Nr. 4
+  (Index-Teil) erledigt.
+- Rundung wie vLLM: der Speicher-Kernel von vLLM (`nvfp4_kv_cache_kernels.cu`,
+  dtype `nvfp4`) rechnet Blockskala = E4M3(globale Skala × Maximum / 6) und
+  rundet die Werte mit denselben Schwellen auf das FP4-Raster. Die globale
+  Skala kommt dort aus `k_scale`/`v_scale` des Checkpoints; dieser Checkpoint
+  enthält keine solchen Tensoren, also 1. Das ist die Rechnung von Atlas.
+  Unterschied: vLLM nimmt einen genäherten Kehrwert. Die Variante
+  `nvfp4_4over6` (Skalensuche) nutzt das Rezept nicht.
+
+Speicher je Token (K/V von 10 Attention-Schichten + Index-Keys):
+
+| BF16-Schichten | Index | je Token | 1M-Session | 4 × 1M |
+|---|---|---|---|---|
+| 10 (alles BF16) | BF16, 1280 B | 21,8 KB | 21,3 GiB | 85,0 GiB |
+| 6 (N = 3, Deployment heute) | FP8, 960 B | 15,6 KB | 15,2 GiB | 60,7 GiB |
+| 4 (N = 2) | FP8 | 12,6 KB | 12,3 GiB | 49,2 GiB |
+| 2 (N = 1) | FP8 | 9,7 KB | 9,4 GiB | 37,7 GiB |
+| 0 (alles NVFP4, wie vLLM) | FP8 | 6,7 KB | 6,6 GiB | 26,3 GiB |
+
+Schichtentest mit NVFP4-KV (Qwen4, 4 Schichten × 12 Tokens, CPU-Referenz mit
+derselben Quantisierung): PASS. Erstes Token Cosinus 0,9999999 (die
+Entpackung stimmt exakt); über alle Tokens ≥ 0,99985 abseits von
+Router-Gleichständen. Die Schranke ist für NVFP4 weiter (0,999 statt 0,9999),
+weil kleine Eingangsunterschiede einzelne Werte über eine Rundungsschwelle
+des 4-Bit-Rasters schieben. Prefill gegen Decode je Schicht ≥ 0,99988,
+Stückelung bitgleich. Kernel-Test der Index-Ebene (`qwen4_qsa_microtest`)
+mit BF16- und FP8-Keys: PASS.
+
+## 5c. Abgleich mit vLLM (2026-12-04)
+
+Quellen: Rezept `recipes.vllm.ai/Qwen/Qwen4-35B-A3B` und vLLM `main`
+(`vllm/models/qwen4_exp/`, `vllm/model_executor/layers/fused_moe/router/`,
+`rust/src/tokenizer/`). Nur gelesen; Atlas übernimmt keinen Code.
+
+- **Router in FP32.** `GateLinear` rechnet die Router-Logits über eigene
+  GEMM-Stufen „bf16 in, fp32 out“; die Top-k-Auswahl und die Gewichte sind
+  FP32. Ein Runden der Logits auf BF16 vor der Auswahl gibt es auf diesen
+  Wegen nicht. Atlas rundet heute (BF16-Ausgang des Router-GEMV) → auf FP32
+  umstellen, in Decode und Prefill gleich. Nicht geprüft: die letzte
+  Rückfallstufe (`F.linear`).
+- **KV-Cache NVFP4, Index-Cache FP8.** Das Rezept startet mit
+  `--kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8` und sagt,
+  das Modell sei mit quantisierungsbewusstem Training für einen NVFP4-KV-Cache
+  trainiert (≈ 3,6× kleiner als BF16). Für Atlas heißt das: NVFP4-KV ist hier
+  kein Kompromiss, sondern der vorgesehene Betrieb, und er löst das
+  1M-Fenster (≈ 20,5 KB → ≈ 5,7 KB K/V je Token). `default_kv_dtype = "bf16"`
+  in `MODEL.toml` ist deshalb nur der Stand bis die Familie NVFP4-KV kann.
+- **Steuertoken.** Der Rust-Tokenizer hat drei Stufen je Aufruf
+  (`AddedTokens::{All, NonSpecial, None}`): Steuertoken erkennen, Steuertoken
+  als Text zerlegen (wie `split_special_tokens`), nur Grundvokabular. Modelle
+  mit eigenem Chat-Encoding (DeepSeek, GLM, Harmony) haben eigene Renderer,
+  die Token-Folgen aus Stücken bauen. Ein eigener Qwen4-Renderer ist in `main`
+  nicht zu finden; ob der Jinja-Weg dort Inhalte getrennt kodiert, ist nicht
+  geprüft.
+- **Denken aus.** vLLM nimmt `reasoning_effort = "none"` an und bildet es auf
+  die Template-Stufe ab; Atlas reicht `off` an das Template (gleiches
+  Ergebnis).
+- **MTP.** 3 Entwurfstokens, Index-Auswahl über die Entwurfsschritte geteilt
+  (`index_share_for_mtp_iteration`), optional FP8-`lm_head` für den Entwurf.
+- **Speicher laut Rezept:** FP8-Checkpoint 39,7 GB auf der GPU, N-Gramm-
+  Tabelle 20,5 GB im Host-RAM (bei Atlas auf NVMe).
+
+## 5d. Volltest auf der GB10 (2026-12-04)
+
+Produktionsserver, Modell über Preseed registriert, Lazy-Swap beim ersten
+Request. Skript: `logs/qwen4_volltest.py` (nicht im Repo).
+
+Antworten (Temperatur 0):
+
+| Test | Ergebnis |
+|---|---|
+| Hauptstadt, Denken aus / Standard (`high`) | richtig; Denken getrennt als `reasoning_content` |
+| Python-Funktion + Erklärung, Denken aus | richtig, 298 Tokens |
+| Zeitrechnung, Stufe `low` | 17:05, richtig |
+| Tool-Call (`get_weather`) | `{"city":"Kiel","unit":"c"}` |
+| Nadel im ersten Satz, 1253 / 9053 / ≈ 36 000 Tokens Prompt | jeweils gefunden (die beiden langen hinter der Blockauswahl) |
+
+Kein Template-Fehler im Log.
+
+Tempo (eine Sitzung, ohne MTP):
+
+| | Wert |
+|---|---|
+| Decode | 22,5–22,9 tok/s |
+| Prefill, 1253 Tokens (volle Attention) | 674 tok/s (TTFT 1,8 s) |
+| Prefill, 9053 Tokens | 336 tok/s (TTFT 26,9 s) |
+| Prefill, ≈ 36 000 Tokens | ≈ 300 tok/s (TTFT 121 s) |
+| Modellwechsel bis zum ersten Token (Snapshot 22,15 GiB) | 7,9 s |
+| Preseed (Laden + Snapshot schreiben) | 45 s |
+
+Hinter 2051 Tokens halbiert sich das Prefill-Tempo: die Blockauswahl läuft
+dort je Token (§6 Nr. 7).
+
+Speicher (Ladezeilen):
+
+| | Wert |
+|---|---|
+| Gewichte in der Arena | 22,14 GiB (93 055 Tensoren) |
+| Atlas-eigen vor dem KV-Pool | 25,5 GB |
+| KV-Pool | 77,68 GiB = 335 214 Blöcke = 5 363 424 Tokens |
+| davon K/V (6 von 10 Schichten BF16, Rest NVFP4) | 72,9 GB |
+| davon Index-Ebene (1536 B je Block und Schicht) | 4,80 GB |
+| Arbeitsspeicher der Familie | 158 MiB |
+| Fenster | natives Fenster passt 5,11× → Regel 6 Sessions; `sessions = 4` → 1 048 576 Tokens je Session |
+| frei im geladenen Zustand | 8,3 GiB |
+| `late_alloc` | 0 |
+
+Die Rechnung aus §5b (≈ 78 GiB Pool, 15,6 KB je Token) trifft zu:
+77,68 GiB / 5 363 424 Tokens = 15,55 KB.
+
+## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
+
+Durchsicht des `qwen4_exp`-Codes, nur gelesen, nichts gemessen. „belegt“ =
+im Code nachgelesen, „geschätzt“ = gerechnet. Alles gilt für beide Modelle,
+wenn nicht anders vermerkt.
+
+| # | Befund | Wirkung | Aufwand |
+|---|---|---|---|
+| 1 | Mehrere Sitzungen werden nacheinander dekodiert, ohne Graph-Replay und mit Umweg der Logits über den Host (`model/trait_impl/decode_a2.rs`, `decode_b.rs`; belegt). | Tempo: bei 4 parallelen Sitzungen geschätzt 2,6× Gesamtdurchsatz mit echtem Stapel, weil nur die gerouteten Experten je Sitzung verschieden sind. | M–L |
+| 2 | Prefill-Stück 512 Zeilen; der gruppierte Experten-GEMM startet ≈ 246 000 Blöcke je Schicht, 7/8 leer, belegte Kacheln zu ≈ 84 % Füllung; Skala wird je Element neu dekodiert (belegt). | Tempo: erklärt ≈ 150 statt > 1500 tok/s. Stück auf 2048, kompakte (Experte, Kachel)-Liste, Skala je K-Schritt einmal. | M |
+| 3 | Kein MTP-Kopf. | Tempo: andere Engines berichten 1,7–2,3×. | L |
+| 4 | SSM-Snapshot-Pool wird angelegt, obwohl die Familie ihn nicht nutzt (geschätzt ≈ 6 GiB bei Flash-Next); die Index-Ebene hält die Roh-Keys aller Tokens, gebraucht werden nur die der letzten 4er-Gruppe (≈ 80 % der Ebene; bei Qwen4 ≈ 2,5 GiB je 1M-Session). | Speicher. | S–M |
+| 5 | Nur BF16-KV. | Speicher: FP8 halbiert K/V. Für Qwen4 Voraussetzung für 4 × 1 048 576 Tokens. | M |
+| 6 | `lm_head` und Mixer sind die großen BF16-Blöcke je Token (bei Qwen4 dazu die GDN-Projektionen). `--lm-head-dtype fp8` existiert. | Tempo: `lm_head` geschätzt ≈ 10 %, braucht einen Logit-Vergleich. | S |
+| 7 | Hinter 2051 Tokens Blockauswahl je Token im Prefill (4 Starts je Token und Attention-Schicht). | Tempo, sobald 2 behoben ist; entscheidend für lange Kontexte. | M–L |
+| 8 | 32–40 Kernel-Starts je Schicht im Decode (Flash-Next: davon 6 csf-Entpackungen; bei Qwen4 entfallen sie). | Tempo: wenige Prozent. | S–M |
+| 9 | Decode klemmt im GDN den Zerfall auf [1e-6, 1−1e-6] und die Zustandsnorm auf 1000, Prefill nicht (belegt). | Qualität: Decode und Prefill rechnen verschieden; bei langen Ausgaben verliert ein Kopf mit Zerfall ≈ 1 Zustand. Ungeklemmte Decode-Variante. | S |
+| 10 | Prefill rundet Mixer-Logits, Faltung, L2-Norm und Rekurrenz-Ausgang auf BF16, Decode hält FP32 (belegt). | Qualität: kann den schwächsten gerouteten Experten kippen. Ein FP32-GEMM-Zwilling existiert. | S |
+| 11 | Flash-Next: `max_thinking_budget = 4096` bei Stufe `xhigh`; dazu Deckel 90 % von `max_tokens`. | Qualität: langes Denken wird abgeschnitten. | S |
+| 12 | `[estimate]` fehlt, `sessions` vorläufig; TTFT-Messwerte passen nicht zu „3,2 s je Stück“ (fester Anteil je Anfrage?). | Messen. | S |
+
+Widerlegt: Ein-Sitzungs-Decode läuft unter Graph-Replay; die csf-Entpackung
+ist nicht der Hauptposten im Prefill.
+
+Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
+(Speicher, 1M-Fenster) → 2 und 7 (Prefill) → 1 (parallele Sitzungen) → 3
+(MTP) → 6, 8.
+
+## 7. Offen
+
+- Ob die Vision-Türme von Qwen3.5/3.6 und Qwen4 dasselbe Layout haben.
+- Ob eine Stelle in Atlas mehr als 262 144 Positionen nicht verträgt.
+- Ob Atlas Nutzertext, der wie ein Steuertoken aussieht, als Steuertoken
+  tokenisiert (betrifft alle Modelle, hier von der Karte ausdrücklich
+  benannt).
