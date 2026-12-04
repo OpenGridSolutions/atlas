@@ -354,6 +354,44 @@ Speicher (Ladezeilen):
 Die Rechnung aus §5b (≈ 78 GiB Pool, 15,6 KB je Token) trifft zu:
 77,68 GiB / 5 363 424 Tokens = 15,55 KB.
 
+## 5e. MTP: Befund und Entwurf (2026-12-04, noch kein Code)
+
+Referenz: vLLM `vllm/models/qwen4_exp/nvidia/mtp.py`. Atlas-Seite nur gelesen.
+
+**Was der Kopf rechnet.** Eingänge: die Einbettung des zuletzt gewählten
+Tokens und der Mehrstrom-Zustand `[4, H]` des Hauptmodells *vor* dem
+Endmischer (beim ersten Entwurf), danach der Mehrstrom-Ausgang des vorigen
+Entwurfsschritts.
+
+1. `e = fc_embedding(rmsnorm(Einbettung))` (Norm über H, Gewicht 1 + w).
+2. `s = fc_hidden(rmsnorm(Ströme))` — eine Norm über alle 4·H Werte, dann
+   dieselbe Projektion je Strom.
+3. Eine Decoder-Schicht vom Attention-Typ mit eigenem KV-Cache und eigenem
+   Indexer; `e` wird als „vorige Blockausgabe“ mit Gewicht 1 auf jeden Strom
+   addiert. Keine N-Gramm-Schicht.
+4. Endmischer des Kopfes → `[H]` → `lm_head` des Hauptmodells; der
+   Mehrstrom-Zustand davor geht an den nächsten Entwurfsschritt.
+
+Rezept: 3 Entwurfstokens; die Blockauswahl des ersten Schritts wird in den
+folgenden wiederverwendet.
+
+**Was in Atlas fehlt** (Durchsicht von `speculative.rs`, `scheduler/mtp_step.rs`,
+`model/trait_impl/verify_*.rs`):
+
+| Punkt | Stand | Nötig |
+|---|---|---|
+| Kopf | `DraftProposer`-Trait passt; Loader überspringt `mtp.*` | Loader für `mtp.*`, neuer Proposer (Muster: DeepSeek-V4, nach dem Bau installiert) |
+| Eingang | gesichert wird nur ein Vektor `[H]` nach der letzten Schicht | Mehrstrom-Zustand vor dem Endmischer sichern (16·H Bytes) |
+| KV-Cache des Kopfes | — | eigene Attention-Ebene; der Kopf muss für jedes Token laufen (auch im Prefill), sonst fehlen seine K/V |
+| Verifikation | ein gestapelter Vorwärtslauf über `[letztes Token, Entwürfe]`, Schicht für Schicht; Schichten müssen Zeilen an Versatz i·H annehmen | Die Familie rechnet nur Zeile 0 und hält einen Mehrstrom-Puffer für ein Token → Verifikation über den Stapel-Prefill der Familie mit Logits an jeder Position |
+| Rücknahme | GDN-Zwischenzustände je Token, kopiert werden nur die GDN-Faltungsbytes | Zwischenzustände auch für die N-Gramm-Faltung, den Roh-Key-Ring und die Index-Keys; sonst driftet der Zustand nach einem abgelehnten Entwurf |
+| Annahme | nur exakter Vergleich mit dem Argmax; läuft nur bei einer aktiven Sitzung und nicht im Denkabschnitt | prüfen, ob das für Qwen4 reicht (vLLM nimmt probabilistisch an) |
+
+Risiken: stiller Zustandsfehler nach Ablehnung (N-Gramm-Verlauf), Host-Arbeit
+der N-Gramm-Zeilen im aufgezeichneten Graphen, Speicher für die
+Zwischenzustände. Aufwand: mehrere PRs; vor dem ersten Code braucht es den
+Schichtentest um einen Fall „Entwurf abgelehnt → Zustand wie ohne Entwurf“.
+
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
 Durchsicht des `qwen4_exp`-Codes, nur gelesen, nichts gemessen. „belegt“ =
