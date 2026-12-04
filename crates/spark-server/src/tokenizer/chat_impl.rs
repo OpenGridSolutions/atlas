@@ -111,6 +111,11 @@ impl ChatTokenizer {
         ))
     }
 
+    /// Whether `id` is one of the model's control tokens (`data_guard`).
+    pub fn is_control_token(&self, id: u32) -> bool {
+        self.guard.is_control(id)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
             .decode(ids, true)

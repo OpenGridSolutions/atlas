@@ -42,42 +42,6 @@ type SseVec = Vec<Result<Event, std::convert::Infallible>>;
 /// wasted decode at ~10s @ 30 tok/s.
 const MAX_SUPPRESS_STREAK_TOKENS: u32 = 256;
 
-/// Drop a delta that is nothing but a bare role literal (`user` /
-/// `assistant` / `tool`) — a Qwen3.5/3.6 hallucination leak, companion to
-/// the scheduler-side `<|im_start|>` hard-stop.
-///
-/// `inside_tool_call` MUST be true whenever the streaming tool-call
-/// detector is mid-body (between `<tool_call>` and its close). Issue #222:
-/// for a `tool_*`-prefixed tool name (`tool_search`, `tool_call`,
-/// `tool_describe`) the byte-level BPE tokenizer emits a standalone `tool`
-/// token as the leading fragment of the NAME. Without the guard this strip
-/// clears that fragment, and the detector reassembles the name from the
-/// remainder (`_search`), truncating the streamed tool-call name by exactly
-/// `len("tool") == 4` chars. Non-streaming was unaffected because it parses
-/// the whole buffer at once. The guard confines the strip to genuine
-/// content leaks (no tool call in flight).
-pub(super) fn strip_bare_role_literal(delta: &mut String, inside_tool_call: bool) {
-    if inside_tool_call {
-        return;
-    }
-    let trimmed = delta.trim();
-    if delta.len() < 20 && matches!(trimmed, "user" | "assistant" | "tool") {
-        tracing::debug!("role-literal strip: dropped bare '{trimmed}' delta");
-        delta.clear();
-    }
-}
-
-/// Process one token. Returns the SSE events to forward to the
-/// client (empty `Vec` is valid).
-///
-/// Thin wrapper around [`handle_token_inner`] that runs the
-/// orphan-suppression streak watchdog after every token regardless
-/// of which early-return branch fired in the body. The watchdog
-/// can't live inside `handle_token_inner` because that function has
-/// many early returns (one per emission path) — putting the check
-/// at the end of the body would only fire when the natural fall-
-/// through is taken, leaving the doom-loop case (long suppressed
-/// stream of orphan `<tool_call>` openers) uncaught.
 pub(super) fn handle_token(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> SseVec {
     let result = handle_token_inner(state, ctx, tok);
 
@@ -107,6 +71,19 @@ pub(super) fn handle_token(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -
     result
 }
 
+/// The last token of `toks` is a role word (`user`, `assistant`, `tool`)
+/// and the token before it a control token.
+fn is_role_leak(ctx: &StreamCtx, toks: &[u32]) -> bool {
+    let [.., before, last] = toks else {
+        return false;
+    };
+    let tokenizer = &ctx.rt.tokenizer;
+    tokenizer.is_control_token(*before)
+        && tokenizer
+            .decode(&[*last])
+            .is_ok_and(|w| matches!(w.trim(), "user" | "assistant" | "tool"))
+}
+
 fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> SseVec {
     let mut sse_events: SseVec = Vec::new();
     state.all_toks.push(tok);
@@ -115,6 +92,13 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
     // chunk (return_token_ids); a no-op clone-free take when opted out.
     if ctx.req_return_token_ids {
         state.pending_token_ids.push(tok);
+    }
+    // Role-word leak in reasoning (Qwen3.5/3.6 after a tool call): a role
+    // word right after a control token is not text. Decided on the tokens,
+    // so the same words in ordinary text stay.
+    if !state.thinking_done && ctx.enable_thinking && is_role_leak(ctx, &state.all_toks) {
+        state.all_toks.pop();
+        return sse_events;
     }
 
     // ── Thinking-phase: token-ID based </think> detection ────────────
@@ -232,18 +216,6 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
                 // two reasoning sentences.
                 for tag in &["</parameter>", "</function>", "</tool_call>"] {
                     cleaned = strip_all_preserving_boundary(&cleaned, tag);
-                }
-                // Collapse role-word repetition loops (Qwen3.5/3.6
-                // post-tool-call hallucination): `userX...userX` →
-                // "" until no adjacent pairs remain, then strip
-                // line-bounded standalones (`\nuser\n` → `\n`).
-                for word in &["user", "assistant", "tool"] {
-                    let pair = format!("{word}{word}");
-                    cleaned = strip_all_preserving_boundary(&cleaned, &pair);
-                    let nl_form = format!("\n{word}\n");
-                    while cleaned.contains(&nl_form) {
-                        cleaned = cleaned.replace(&nl_form, "\n");
-                    }
                 }
                 maybe_log_decode_trace(&raw, &cleaned, full.len(), stable_end - raw.len());
                 // Layer-A in-think tool-call leak scanner. The per-
@@ -390,18 +362,6 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
             state.all_toks.clear();
             state.emitted = 0;
         }
-    }
-
-    // Bare role-literal leak (Qwen3.5/3.6) — companion to the
-    // scheduler-side <|im_start|> hard-stop. Suppressed mid tool-call
-    // body: there a standalone `tool` token is the leading BPE fragment
-    // of a `tool_*` NAME (issue #222) being reassembled, not a role leak.
-    {
-        let inside_tool_call = state
-            .detector
-            .as_ref()
-            .is_some_and(|d| d.inside_tool_call());
-        strip_bare_role_literal(&mut delta, inside_tool_call);
     }
 
     if delta.is_empty() {
@@ -835,27 +795,16 @@ mod stop_string_holdback_tests {
 }
 
 #[cfg(test)]
-mod role_literal_strip_tests {
-    use super::strip_bare_role_literal;
+mod role_word_tests {
     use crate::tool_parser::{DetectorOutput, StreamingToolDetector};
 
-    /// Faithfully mirror the `handle_token` content-phase pipeline for the
-    /// two steps under test: the bare role-literal strip (guarded by the
-    /// detector's `inside_tool_call()`) feeding the surviving delta into the
-    /// streaming tool-call detector. Returns every `ToolCallStart` name.
+    /// The content phase feeds every delta to the streaming tool-call
+    /// detector. Returns every `ToolCallStart` name.
     fn stream_names(chunks: &[&str]) -> Vec<String> {
         let mut det = StreamingToolDetector::new();
         let mut names = Vec::new();
         for &c in chunks {
-            let mut delta = c.to_string();
-            // Same call the real content phase makes, in the same order:
-            // read the detector's in-body flag BEFORE feeding this delta.
-            let inside_tool_call = det.inside_tool_call();
-            strip_bare_role_literal(&mut delta, inside_tool_call);
-            if delta.is_empty() {
-                continue;
-            }
-            for o in det.process(&delta) {
+            for o in det.process(c) {
                 if let DetectorOutput::ToolCallStart { name, .. } = o {
                     names.push(name);
                 }
@@ -917,40 +866,36 @@ mod role_literal_strip_tests {
         assert_eq!(names, vec!["get_weather".to_string()]);
     }
 
-    /// The #204/#205/#206 leak suppression the guard must NOT regress: a bare
-    /// role literal in genuine content (no tool call in flight) is still
-    /// cleared. Verified for all three literals and for a `tool` fragment
-    /// that is only a real leak when `inside_tool_call == false`.
+    /// Role words are ordinary text in content: a stream delta that is
+    /// only `user`, `tool` or `assistant` reaches the client like any word
+    /// (they used to be dropped, which cut "The user picks a tool" to "The
+    /// picks a").
     #[test]
-    fn bare_role_literal_still_stripped_outside_tool_call() {
-        for lit in ["user", "assistant", "tool", "  tool  "] {
-            let mut d = lit.to_string();
-            strip_bare_role_literal(&mut d, false);
-            assert!(
-                d.is_empty(),
-                "bare role literal {lit:?} must be stripped in content"
-            );
+    fn role_words_in_content_reach_the_detector_as_text() {
+        let mut det = StreamingToolDetector::new();
+        let mut text = String::new();
+        for c in [
+            "The",
+            " user",
+            " picks",
+            " a",
+            " tool",
+            " for",
+            " the",
+            " assistant",
+            ".",
+        ] {
+            for o in det.process(c) {
+                if let DetectorOutput::Content(t) = o {
+                    text.push_str(&t);
+                }
+            }
         }
-    }
-
-    /// Inside a tool-call body the same fragments must survive untouched.
-    #[test]
-    fn bare_role_literal_preserved_inside_tool_call() {
-        for lit in ["user", "assistant", "tool"] {
-            let mut d = lit.to_string();
-            strip_bare_role_literal(&mut d, true);
-            assert_eq!(d, lit, "fragment {lit:?} must survive inside a tool call");
+        for o in det.flush() {
+            if let DetectorOutput::Content(t) = o {
+                text.push_str(&t);
+            }
         }
-    }
-
-    /// Ordinary content (not a bare role literal) is never touched, in or out
-    /// of a tool call.
-    #[test]
-    fn ordinary_content_untouched() {
-        for inside in [false, true] {
-            let mut d = "the tool ran".to_string();
-            strip_bare_role_literal(&mut d, inside);
-            assert_eq!(d, "the tool ran");
-        }
+        assert_eq!(text, "The user picks a tool for the assistant.");
     }
 }
