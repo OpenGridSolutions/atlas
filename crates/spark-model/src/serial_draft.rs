@@ -21,6 +21,12 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use crate::layer::{ForwardContext, TransformerLayer};
 use crate::speculative::{DraftProposer, ProposerState};
 
+/// Most tokens of one verify step (the last token and up to three drafts).
+/// The family's few-row chunk path covers exactly this many rows and leaves
+/// the recurrent state after every row where the sequence's layer states
+/// point (`SsmLayerState::{h,conv}_state_intermediates`).
+pub const SERIAL_VERIFY_ROWS: usize = 4;
+
 /// What the model needs from a token-serial draft head.
 pub trait SerialDraftHead: Send + Sync {
     /// Bytes of one row of residual streams (FP32 `[hc, H]`).

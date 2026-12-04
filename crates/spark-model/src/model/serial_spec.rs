@@ -9,9 +9,10 @@
 //!   state and convolution history (the n-gram history lives behind the
 //!   latter in the same slot). KV, index keys and the raw-key ring are
 //!   written by position and rewritten by any later pass over the same
-//!   position before a query reads them. The verify step backs the
-//!   recurrent state up; when a draft is rejected the backup is restored and
-//!   the accepted tokens run again ([`TransformerModel::serial_commit`]).
+//!   position before a query reads them. During the verify step the GDN
+//!   layers store the state after every row in per-row slots; when a draft
+//!   is rejected the slot of the last accepted token becomes the live state
+//!   ([`TransformerModel::serial_commit`]), nothing runs again.
 //! * **Draft head input.** Every row the target processes (prefill chunk,
 //!   decode step, accepted verify rows) is handed to the head, which runs
 //!   its attention layer over it ([`TransformerModel::feed_draft_rows`]); the
@@ -28,20 +29,28 @@ use super::token_serial::{DECODE_BLOCK_TABLE_AT, RowLogits};
 use super::types::TransformerModel;
 use crate::layer::{AttnMetadataDev, EmptyLayerState, SsmLayerState};
 use crate::layers::ops;
-use crate::serial_draft::{SerialDraftHead, SerialDraftProposer, SerialDraftState};
+use crate::serial_draft::{
+    SERIAL_VERIFY_ROWS, SerialDraftHead, SerialDraftProposer, SerialDraftState,
+};
 use crate::traits::{Model, SequenceState};
 
-/// A token-serial draft head and the backup of the recurrent state.
+/// A token-serial draft head and the per-row state slots of a verify step.
 pub(crate) struct SerialDraft {
     pub head: Arc<dyn SerialDraftHead>,
-    /// One sequence's recurrent state, [`serial_backup_bytes`] long.
-    pub backup: DevicePtr,
+    /// [`SERIAL_VERIFY_ROWS`] slots of one sequence's recurrent state,
+    /// [`serial_row_state_bytes`] in all.
+    pub rows: DevicePtr,
 }
 
-/// Bytes of the recurrent-state backup: every GDN layer's state and
+/// Bytes of one sequence's recurrent state: every GDN layer's state and
 /// convolution slot (which holds the n-gram history too).
-pub fn serial_backup_bytes(config: &atlas_core::config::ModelConfig) -> usize {
+fn recurrent_state_bytes(config: &atlas_core::config::ModelConfig) -> usize {
     config.num_ssm_layers() * (config.ssm_h_state_bytes() + config.ssm_conv_state_bytes())
+}
+
+/// Bytes of the per-row state slots of a verify step.
+pub fn serial_row_state_bytes(config: &atlas_core::config::ModelConfig) -> usize {
+    SERIAL_VERIFY_ROWS * recurrent_state_bytes(config)
 }
 
 /// Which draft pairs `n` rows at `first_pos..` make: pair `j` = (streams
@@ -76,44 +85,66 @@ fn set_carry_pos(seq: &mut SequenceState, pos: usize) {
 }
 
 impl TransformerModel {
-    /// Installs a token-serial draft head; `backup` holds
-    /// [`serial_backup_bytes`].
-    pub fn install_serial_draft(&mut self, head: Arc<dyn SerialDraftHead>, backup: DevicePtr) {
+    /// Installs a token-serial draft head; `rows` holds
+    /// [`serial_row_state_bytes`].
+    pub fn install_serial_draft(&mut self, head: Arc<dyn SerialDraftHead>, rows: DevicePtr) {
         self.proposer = Some(Arc::new(SerialDraftProposer { head: head.clone() }));
-        self.serial_draft = Some(SerialDraft { head, backup });
+        self.serial_draft = Some(SerialDraft { head, rows });
     }
 
     pub(crate) fn has_serial_draft(&self) -> bool {
         self.serial_draft.is_some()
     }
 
-    /// Copies every GDN layer's recurrent state of `seq` to the backup
-    /// (`to_backup`) or back.
-    fn copy_recurrent_state(&self, seq: &SequenceState, to_backup: bool) -> Result<()> {
+    /// Points every GDN layer state of `seq` at the per-row slots (`on`) or
+    /// takes the slots away again. Row `t`'s slot of a layer holds its state
+    /// and convolution slot after row `t` (layout: row, then GDN layer, then
+    /// state and convolution).
+    fn set_row_slots(&self, seq: &mut SequenceState, on: bool) -> Result<()> {
         let d = self.serial_draft.as_ref().context("no draft head")?;
         let (hb, cb) = (
             self.config.ssm_h_state_bytes(),
             self.config.ssm_conv_state_bytes(),
         );
+        let per_row = recurrent_state_bytes(&self.config);
+        let mut at = 0usize;
+        for state in seq.layer_states.iter_mut() {
+            let Some(ssm) = state.as_any_mut().downcast_mut::<SsmLayerState>() else {
+                continue;
+            };
+            ssm.h_state_intermediates.clear();
+            ssm.conv_state_intermediates.clear();
+            if on {
+                for row in 0..SERIAL_VERIFY_ROWS {
+                    let base = d.rows.offset(row * per_row + at);
+                    ssm.h_state_intermediates.push(base);
+                    ssm.conv_state_intermediates.push(base.offset(hb));
+                }
+            }
+            at += hb + cb;
+        }
+        Ok(())
+    }
+
+    /// Makes row `row`'s slots the live recurrent state of `seq`.
+    fn take_row_state(&self, seq: &SequenceState, row: usize) -> Result<()> {
+        let d = self.serial_draft.as_ref().context("no draft head")?;
+        let (hb, cb) = (
+            self.config.ssm_h_state_bytes(),
+            self.config.ssm_conv_state_bytes(),
+        );
+        let base = d.rows.offset(row * recurrent_state_bytes(&self.config));
         let stream = self.gpu.default_stream();
         let mut at = 0usize;
         for state in &seq.layer_states {
             let Some(ssm) = state.as_any().downcast_ref::<SsmLayerState>() else {
                 continue;
             };
-            for (live, len) in [(ssm.h_state, hb), (ssm.conv_state, cb)] {
-                let saved = d.backup.offset(at);
-                let (src, dst) = if to_backup {
-                    (live, saved)
-                } else {
-                    (saved, live)
-                };
-                self.gpu.copy_d2d_async(src, dst, len, stream)?;
-                at += len;
-            }
-        }
-        if at > serial_backup_bytes(&self.config) {
-            bail!("recurrent state of {at} bytes exceeds the backup");
+            self.gpu
+                .copy_d2d_async(base.offset(at), ssm.h_state, hb, stream)?;
+            self.gpu
+                .copy_d2d_async(base.offset(at + hb), ssm.conv_state, cb, stream)?;
+            at += hb + cb;
         }
         Ok(())
     }
@@ -221,20 +252,25 @@ impl TransformerModel {
         tokens: &[u32],
         seq: &mut SequenceState,
     ) -> Result<Vec<u32>> {
-        if tokens.is_empty() || tokens.len() > self.serial_prefill_rows {
-            bail!("verify of {} tokens", tokens.len());
+        if tokens.is_empty() || tokens.len() > SERIAL_VERIFY_ROWS {
+            bail!(
+                "verify of {} tokens (at most {SERIAL_VERIFY_ROWS})",
+                tokens.len()
+            );
         }
-        self.copy_recurrent_state(seq, true)?;
-        self.prefill_rows(tokens, seq, RowLogits::All, false)?;
+        self.set_row_slots(seq, true)?;
+        let run = self.prefill_rows(tokens, seq, RowLogits::All, false);
+        self.set_row_slots(seq, false)?;
+        run?;
         let stream = self.gpu.default_stream();
         self.argmax_batch(self.buffers.logits(), tokens.len(), stream)
     }
 
     /// After a verify step. The scheduler has cut the sequence to the
     /// accepted tokens: the last `accepted` of `seq.tokens`, out of the
-    /// `verified` the step ran. All accepted: the rows stand and go to the
-    /// draft head. Otherwise the recurrent state goes back to the backup and
-    /// the accepted tokens run again.
+    /// `verified` the step ran. The accepted rows go to the draft head; when
+    /// a draft was rejected, the per-row slot of the last accepted token
+    /// becomes the live recurrent state.
     pub(super) fn serial_commit(
         &self,
         seq: &mut SequenceState,
@@ -247,16 +283,13 @@ impl TransformerModel {
         }
         let start = seq.seq_len - accepted;
         let tokens = seq.tokens[start..].to_vec();
-        if accepted == verified {
-            let stream = self.gpu.default_stream();
-            let rows = d.head.prefill_streams();
-            let mut kv = self.kv_cache.lock();
-            return self.feed_draft_rows(seq, rows, start, &tokens, &mut kv, stream);
+        if accepted < verified {
+            self.take_row_state(seq, accepted - 1)?;
         }
-        self.copy_recurrent_state(seq, false)?;
-        seq.seq_len = start;
-        seq.pop_tokens(accepted);
-        self.prefill_rows(&tokens, seq, RowLogits::None, true)
+        let stream = self.gpu.default_stream();
+        let rows = d.head.prefill_streams();
+        let mut kv = self.kv_cache.lock();
+        self.feed_draft_rows(seq, rows, start, &tokens, &mut kv, stream)
     }
 
     /// Metadata of one decode position (the decode step's layout).

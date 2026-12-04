@@ -127,6 +127,7 @@ impl Ple {
         d: StreamDims,
         state: DevicePtr,
         first_position: DevicePtr,
+        row_states: &[DevicePtr],
     ) -> Result<()> {
         let (w, s) = (&self.weights, p.s);
         let heads = self.hasher.heads() as u32;
@@ -170,11 +171,66 @@ impl Ple {
             channels,
             p.n,
             p.stream,
+        )?;
+        // History after every row of the chunk, built from the history
+        // before it (still in `state` until the update below) and the rows'
+        // inputs: the per-row slots of a speculative verify step.
+        let bytes = channels as usize * self.state_len() as usize * 4;
+        for (t, &row) in row_states.iter().enumerate().take(p.n as usize) {
+            p.gpu.copy_d2d_async(state, row, bytes, p.stream)?;
+            self.update_state(
+                p.gpu,
+                p.k,
+                p.s1,
+                s.ple_conv_in,
+                row,
+                channels,
+                t as u32 + 1,
+                p.stream,
+            )?;
+        }
+        self.update_state(
+            p.gpu,
+            p.k,
+            p.s1,
+            s.ple_conv_in,
+            state,
+            channels,
+            p.n,
+            p.stream,
         )
     }
 
-    /// Convolution over the token axis and state update for `n` consecutive
-    /// tokens of one sequence; `bufs` = (gated, conv_in, streams).
+    /// `state` <- its last `state_len` values after appending the first
+    /// `n` rows of `conv_in`, per channel.
+    #[allow(clippy::too_many_arguments)]
+    fn update_state(
+        &self,
+        gpu: &dyn GpuBackend,
+        k: &Kernels,
+        s: &Scratch,
+        conv_in: DevicePtr,
+        state: DevicePtr,
+        channels: u32,
+        n: u32,
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, k.ple_state_update)
+            .grid([channels.div_ceil(256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(conv_in)
+            .arg_ptr(state)
+            .arg_ptr(s.zero_u32)
+            .arg_u64(0)
+            .arg_u32(channels)
+            .arg_u32(n)
+            .arg_u32(self.state_len())
+            .launch(stream)
+    }
+
+    /// Convolution over the token axis for `n` consecutive tokens of one
+    /// sequence, reading the history in `state`; `bufs` = (gated, conv_in,
+    /// streams). The caller then updates the history.
     #[allow(clippy::too_many_arguments)]
     fn conv(
         &self,
@@ -203,17 +259,6 @@ impl Ple {
             .arg_u32(n)
             .arg_u32(self.taps)
             .arg_u32(self.dilation)
-            .launch(stream)?;
-        KernelLaunch::new(gpu, k.ple_state_update)
-            .grid([channels.div_ceil(256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(conv_in)
-            .arg_ptr(state)
-            .arg_ptr(s.zero_u32)
-            .arg_u64(0)
-            .arg_u32(channels)
-            .arg_u32(n)
-            .arg_u32(self.state_len())
             .launch(stream)
     }
 
@@ -288,6 +333,7 @@ impl Ple {
             channels,
             1,
             stream,
-        )
+        )?;
+        self.update_state(gpu, k, s, s.ple_conv_in, state, channels, 1, stream)
     }
 }

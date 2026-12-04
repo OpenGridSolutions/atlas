@@ -113,6 +113,10 @@ name = "qwen4_prefill_timing"
 required-features = ["cuda", "gpu-examples"]
 
 [[example]]
+name = "qwen4_verify_rows_microtest"
+required-features = ["cuda", "gpu-examples"]
+
+[[example]]
 name = "qwen4_qsa_microtest"
 required-features = ["cuda", "gpu-examples"]
 

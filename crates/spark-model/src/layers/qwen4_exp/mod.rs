@@ -312,11 +312,23 @@ impl TransformerLayer for Qwen4ExpLayer {
             p.expand(d, hidden)?;
         }
         if let Some(ple) = &self.ple {
-            let history = self
-                .gdn_state(state)?
-                .conv_state
-                .offset(config.gdn_conv_state_bytes());
-            ple.forward_prefill(&p, d, history, meta.positions)?;
+            let st = self.gdn_state(state)?;
+            let gdn_bytes = config.gdn_conv_state_bytes();
+            let history = st.conv_state.offset(gdn_bytes);
+            // Per-row history slots of a speculative verify step (see
+            // prefill::gdn_rows), behind the GDN part of each row's slot.
+            let rows: Vec<DevicePtr> = if num_tokens as u32 <= prefill::FEW_ROWS {
+                let slots = st.conv_state_intermediates.iter().take(num_tokens);
+                slots.map(|c| c.offset(gdn_bytes)).collect()
+            } else {
+                Vec::new()
+            };
+            let rows = if rows.len() == num_tokens {
+                rows
+            } else {
+                Vec::new()
+            };
+            ple.forward_prefill(&p, d, history, meta.positions, &rows)?;
             mark("ple")?;
         }
 

@@ -93,7 +93,7 @@ impl PrefillKernels {
 /// token and up to three drafts) read every weight once through few-row
 /// GEMVs instead of the tiled prefill GEMM, which is built for 64-row tiles
 /// and cost about four decode steps at this size.
-pub(super) const FEW_ROWS: u32 = 4;
+pub(super) const FEW_ROWS: u32 = crate::serial_draft::SERIAL_VERIFY_ROWS as u32;
 
 /// What every prefill step needs: the device, the kernels, the working
 /// memory, the stream and the number of tokens.

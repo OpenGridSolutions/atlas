@@ -59,6 +59,9 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         .arg_u32(nv)
         .launch(stream)?;
     mark("gdn_gates")?;
+    if n <= super::FEW_ROWS {
+        return gdn_rows(p, config, sigmoid_gate, w, state, (qkv, z, normed));
+    }
     // Conv over [q | k | v] with SiLU, in place; then q and k heads are
     // L2-normalised.
     ops::conv1d_update_prefill(
@@ -125,6 +128,91 @@ pub(in crate::layers::qwen4_exp) fn gdn(
     mark("gdn_out_norm")?;
     p.linear(normed, &w.out, s.y)?;
     mark("gdn_out_proj")
+}
+
+/// GDN of a few-row chunk after its projections and gates: convolution,
+/// recurrence and output norm token by token with the decode kernels, so
+/// the state passes through every row. When the sequence's layer state has
+/// per-row slots (`{h,conv}_state_intermediates`, a speculative verify
+/// step), the state after every row is stored there; the model then keeps
+/// the state after the last accepted token without running it again. The
+/// n-gram history in the convolution slot is stored by the n-gram layer.
+fn gdn_rows(
+    p: &Pass<'_>,
+    config: &ModelConfig,
+    sigmoid_gate: bool,
+    w: &GdnWeights,
+    state: &SsmLayerState,
+    (qkv, z, normed): (DevicePtr, DevicePtr, DevicePtr),
+) -> Result<()> {
+    let (gpu, s, s1, stream, n) = (p.gpu, p.s, p.s1, p.stream, p.n as usize);
+    let (nk, nv) = (
+        config.linear_num_key_heads as u32,
+        config.linear_num_value_heads as u32,
+    );
+    let (kd, vd) = (
+        config.linear_key_head_dim as u32,
+        config.linear_value_head_dim as u32,
+    );
+    let key_dim = (nk * kd) as usize;
+    let conv_dim = 2 * nk * kd + nv * vd;
+    let value_dim = (nv * vd) as usize;
+    let (hb, gb) = (config.ssm_h_state_bytes(), config.gdn_conv_state_bytes());
+    let keep = state.h_state_intermediates.len() >= n && state.conv_state_intermediates.len() >= n;
+    for t in 0..n {
+        ops::conv1d_update_l2norm(
+            gpu,
+            p.k.conv1d_l2norm_f32,
+            state.conv_state,
+            qkv.offset(t * conv_dim as usize * 2),
+            &DenseWeight { weight: w.conv },
+            s1.conv_out,
+            conv_dim,
+            config.linear_conv_kernel_dim as u32,
+            1,
+            2 * nk * kd,
+            kd,
+            GDN_L2_EPS,
+            stream,
+        )?;
+        ops::gdn_decode(
+            gpu,
+            p.k.gdn_decode_f32,
+            state.h_state,
+            s1.conv_out,
+            s1.conv_out.offset(key_dim * 4),
+            s1.conv_out.offset(2 * key_dim * 4),
+            s.decay.offset(t * nv as usize * 4),
+            s.beta.offset(t * nv as usize * 4),
+            s1.core,
+            1,
+            nk,
+            nv,
+            kd,
+            vd,
+            stream,
+        )?;
+        KernelLaunch::new(gpu, p.k.gdn_out_norm)
+            .grid([nv, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(s1.core)
+            .arg_ptr(z.offset(t * value_dim * 2))
+            .arg_ptr(w.norm)
+            .arg_ptr(normed.offset(t * value_dim * 2))
+            .arg_u32(vd)
+            .arg_f32(config.rms_norm_eps as f32)
+            .arg_u32(u32::from(sigmoid_gate))
+            .launch(stream)?;
+        if keep {
+            let h_row = state.h_state_intermediates[t];
+            gpu.copy_d2d_async(state.h_state, h_row, hb, stream)?;
+            let conv_row = state.conv_state_intermediates[t];
+            gpu.copy_d2d_async(state.conv_state, conv_row, gb, stream)?;
+        }
+    }
+    super::timing::mark(gpu, stream, "gdn_kernel")?;
+    p.linear(normed, &w.out, s.y)?;
+    super::timing::mark(gpu, stream, "gdn_out_proj")
 }
 
 /// Attention for tokens at positions `start..start + n`. K/V and index keys

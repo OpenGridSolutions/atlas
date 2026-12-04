@@ -111,12 +111,12 @@ pub fn build_model(
     // Token-serial families build their draft head on the target's layers
     // (qwen4_exp MTP, docs/design/qwen4-moe-port.md §5f). Its attention layer
     // is one more layer of the KV cache, so it is built before the KV pool
-    // is sized, together with the backup its verify step restores.
+    // is sized, together with the per-row state slots of its verify step.
     let serial_draft = if use_speculative && loader.token_serial() {
         let kv_layer = config.num_attention_layers();
         match loader.build_serial_draft_head(store, &config, gpu.as_ref(), &layers, kv_layer) {
             Ok(Some(head)) => {
-                let bytes = crate::model::serial_spec::serial_backup_bytes(&config);
+                let bytes = crate::model::serial_spec::serial_row_state_bytes(&config);
                 Some((head, gpu.alloc(bytes)?))
             }
             Ok(None) => None,
