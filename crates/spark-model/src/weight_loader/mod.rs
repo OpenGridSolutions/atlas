@@ -279,6 +279,21 @@ pub trait ModelWeightLoader {
         true
     }
 
+    /// With `token_serial`: the family's draft head for speculative decoding
+    /// (`crate::serial_draft`), built on the target's `layers`, its attention
+    /// layer being KV layer `kv_layer`. `None` when the checkpoint has none.
+    /// Called only with `--speculative`.
+    fn build_serial_draft_head(
+        &self,
+        _store: &WeightStore,
+        _config: &ModelConfig,
+        _gpu: &dyn GpuBackend,
+        _layers: &[Box<dyn TransformerLayer>],
+        _kv_layer: usize,
+    ) -> Result<Option<std::sync::Arc<dyn crate::serial_draft::SerialDraftHead>>> {
+        Ok(None)
+    }
+
     /// With `token_serial`: the largest chunk of one sequence the layers'
     /// `prefill` takes. 1 means the layers only implement `decode`.
     fn serial_prefill_rows(&self) -> usize {

@@ -96,6 +96,10 @@ impl TransformerModel {
         token_idx: usize,
         _stream: u64,
     ) -> Result<()> {
+        // A token-serial draft head keeps the target's last row itself.
+        if self.has_serial_draft() {
+            return Ok(());
+        }
         let stream = self.gpu.default_stream();
         let h = self.config.hidden_size;
         // Residual stream is always BF16, so the saved hidden is BF16.
@@ -131,6 +135,9 @@ impl TransformerModel {
         _stream: u64,
         grammar_bitmask: Option<&[i32]>,
     ) -> Result<Vec<u32>> {
+        if self.has_serial_draft() {
+            return self.serial_propose(token, num_drafts, seq);
+        }
         // MTP loads ALL experts on every rank — no EP all_reduce needed.
         // Rank 1 does not participate in MTP propose.
         self.run_mtp_propose_inner(token, position, num_drafts, seq, grammar_bitmask)

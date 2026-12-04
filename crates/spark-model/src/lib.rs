@@ -29,6 +29,7 @@ pub mod precision_schedule;
 pub mod preflight;
 pub mod quant_format;
 pub mod qwen_image;
+pub mod serial_draft;
 pub mod speculative;
 pub mod tp_shard;
 pub mod traits;

@@ -108,6 +108,28 @@ pub fn build_model(
     config.kv_layer_dims = loader.kv_layer_dims(&config);
 
     let mut layers = loader.load_layers(store, &config, gpu.as_ref(), &attn_layer_dtypes)?;
+    // Token-serial families build their draft head on the target's layers
+    // (qwen4_exp MTP, docs/design/qwen4-moe-port.md §5f). Its attention layer
+    // is one more layer of the KV cache, so it is built before the KV pool
+    // is sized, together with the backup its verify step restores.
+    let serial_draft = if use_speculative && loader.token_serial() {
+        let kv_layer = config.num_attention_layers();
+        match loader.build_serial_draft_head(store, &config, gpu.as_ref(), &layers, kv_layer) {
+            Ok(Some(head)) => {
+                let bytes = crate::model::serial_spec::serial_backup_bytes(&config);
+                Some((head, gpu.alloc(bytes)?))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to build the draft head: {e:#}. Speculative decoding disabled."
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let embed = loader.load_embedding(store, &config, gpu.as_ref())?;
     let final_norm = loader.load_final_norm(store, &config, gpu.as_ref())?;
     let lm_head = loader.load_lm_head(store, &config)?;
@@ -153,7 +175,7 @@ pub fn build_model(
     // Capability warning: user asked for `--speculative` but the model has no
     // MTP head bundled, so speculative decoding will silently no-op. Surface
     // this loudly so the user knows the flag was inert.
-    if use_speculative && mtp_weights.is_empty() {
+    if use_speculative && mtp_weights.is_empty() && serial_draft.is_none() {
         tracing::warn!(
             "`--speculative` was requested but no MTP weights were loaded for this \
              model — speculative decoding will be disabled. Either drop `--speculative` \
@@ -250,9 +272,13 @@ pub fn build_model(
         block_size: kv_block_size,
         num_kv_heads: kv_num_heads,
         head_dim: kv_head_dim,
-        num_layers: config.num_attention_layers(),
+        num_layers: config.num_attention_layers() + usize::from(serial_draft.is_some()),
         dtype: kv_dtype,
-        layer_dtypes: layer_dtypes.clone(),
+        layer_dtypes: if serial_draft.is_some() && !layer_dtypes.is_empty() {
+            layer_dtypes.iter().copied().chain([kv_dtype]).collect()
+        } else {
+            layer_dtypes.clone()
+        },
         layer_dims: config.kv_layer_dims.clone(),
         cache_blocks_per_seq: hss_cache_blocks_per_seq,
     };
@@ -598,6 +624,10 @@ pub fn build_model(
     )?;
 
     model.set_family_traits(token_serial, serial_prefill_rows, final_norm_kernel);
+    if let Some((head, backup)) = serial_draft {
+        model.install_serial_draft(head, backup);
+        tracing::info!("MTP speculative decoding: ENABLED (token-serial draft head)");
+    }
 
     // ── Step 6b: DeepSeek-V4 MTP proposer (optional, post-construction) ──
     //

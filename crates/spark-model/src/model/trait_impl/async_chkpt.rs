@@ -30,6 +30,10 @@ use crate::weight_map::{DenseWeight, MtpWeights, QuantizedWeight};
 impl TransformerModel {
     pub(super) fn start_checkpoint_async_dispatch(&self, seq: &mut SequenceState) -> Result<()> {
         use crate::layer::SsmLayerState;
+        // A token-serial draft head backs the state up in its verify step.
+        if self.has_serial_draft() {
+            return Ok(());
+        }
 
         let stream = self.secondary_stream;
         for (i, layer_state) in seq.layer_states.iter_mut().enumerate() {
@@ -284,6 +288,9 @@ impl TransformerModel {
         k: usize,
     ) -> Result<()> {
         use crate::layer::SsmLayerState;
+        if self.has_serial_draft() {
+            return self.serial_commit(seq, num_accepted, k);
+        }
 
         // Live-state invariant (2026-06-10 MTP×warm stutter fix): the live
         // h_state/conv_state MUST be canonical after every commit, not just

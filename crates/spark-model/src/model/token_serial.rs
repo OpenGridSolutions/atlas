@@ -20,7 +20,16 @@ use crate::layers::ops;
 use crate::traits::{Model, PrefillSlice, SequenceState};
 
 /// Offset of the block table in the arena scratch (as in the decode step).
-const DECODE_BLOCK_TABLE_AT: usize = 32768 + 256;
+pub(super) const DECODE_BLOCK_TABLE_AT: usize = 32768 + 256;
+
+/// The rows of a prefill chunk the LM head runs on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RowLogits {
+    None,
+    Last,
+    /// Every row, into consecutive rows of the logits buffer (verify).
+    All,
+}
 
 impl TransformerModel {
     /// Installs what the weight loader declares about its model family: the
@@ -58,6 +67,68 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Context of a token-serial forward pass with the given metadata.
+    pub(super) fn serial_ctx(&self, meta: Option<AttnMetadataDev>) -> ForwardContext<'_> {
+        ForwardContext {
+            buffers: &self.buffers,
+            gpu: self.gpu.as_ref(),
+            config: &self.config,
+            attn_metadata: meta,
+            profile: self.profile,
+            comm: self.comm_ref(),
+            graph_capture: false,
+            gdn_exact_replay: false,
+            token_ids: None,
+        }
+    }
+
+    /// Uploads the metadata of `n` consecutive positions from `start`:
+    /// positions u32[n] at the scratch start, KV slots i64[n] behind them
+    /// (on an 8-byte boundary), the block table where the decode step keeps
+    /// it. Blocks must be allocated through `start + n - 1`.
+    pub(super) fn upload_rows_meta(
+        &self,
+        seq: &SequenceState,
+        start: usize,
+        n: usize,
+        bs: usize,
+        stream: u64,
+    ) -> Result<AttnMetadataDev> {
+        let (slot_at, table_at) = ((n * 4).next_multiple_of(8), DECODE_BLOCK_TABLE_AT);
+        if n > self.buffers.max_batch_tokens() || slot_at + n * 8 > table_at {
+            bail!("prefill chunk of {n} tokens exceeds the buffers");
+        }
+        let scratch = self.buffers.scratch();
+        let mut meta = Vec::with_capacity(n * 12);
+        meta.extend((start..start + n).flat_map(|p| (p as u32).to_le_bytes()));
+        meta.resize(slot_at, 0);
+        for p in start..start + n {
+            let block = seq
+                .physical_block_for(p / bs)
+                .unwrap_or(self.dummy_kv_block);
+            let slot = block as i64 * bs as i64 + (p % bs) as i64;
+            meta.extend(slot.to_le_bytes());
+        }
+        self.gpu.copy_h2d_async(&meta, scratch, stream)?;
+        let table: Vec<u8> = seq
+            .block_table
+            .iter()
+            .flat_map(|&b| (b as i32).to_le_bytes())
+            .collect();
+        self.gpu
+            .copy_h2d_async(&table, scratch.offset(table_at), stream)?;
+        Ok(AttnMetadataDev {
+            positions: scratch,
+            positions_h: scratch,
+            positions_w: scratch,
+            slot: scratch.offset(slot_at),
+            seq_len: scratch,
+            block_table: scratch.offset(table_at),
+            max_blocks_per_seq: seq.block_table.len() as u32,
+            num_seqs: 1,
+        })
+    }
+
     /// Runs every layer's host-side preparation for decoding `token` next.
     pub(crate) fn prepare_layers_for_decode(
         &self,
@@ -69,8 +140,15 @@ impl TransformerModel {
     }
 
     /// Appends `tokens` to the sequence through the layers' `prefill` in one
-    /// chunk. With `logits` the LM head runs on the last token.
-    fn prefill_rows(&self, tokens: &[u32], seq: &mut SequenceState, logits: bool) -> Result<()> {
+    /// chunk; `logits` selects the rows the LM head runs on. With
+    /// `feed_draft` the rows also go to the draft head (`serial_spec`).
+    pub(super) fn prefill_rows(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        logits: RowLogits,
+        feed_draft: bool,
+    ) -> Result<()> {
         // The stream decode uses, so chunks and decode steps stay in order.
         let stream = self.gpu.default_stream();
         let (gpu, n, start) = (self.gpu.as_ref(), tokens.len(), seq.seq_len);
@@ -87,55 +165,12 @@ impl TransformerModel {
             stream,
         )?;
 
-        // Metadata: positions u32[n] at 0, KV slots i64[n] behind them (on
-        // an 8-byte boundary); the block table where the decode step keeps it.
-        let (slot_at, table_at) = ((n * 4).next_multiple_of(8), DECODE_BLOCK_TABLE_AT);
-        if n > self.buffers.max_batch_tokens() || slot_at + n * 8 > table_at {
-            bail!("prefill chunk of {n} tokens exceeds the buffers");
-        }
-        let scratch = self.buffers.scratch();
-        let mut meta = Vec::with_capacity(n * 12);
-        meta.extend((start..start + n).flat_map(|p| (p as u32).to_le_bytes()));
-        meta.resize(slot_at, 0);
-        for p in start..start + n {
-            let block = seq
-                .physical_block_for(p / bs)
-                .unwrap_or(self.dummy_kv_block);
-            let slot = block as i64 * bs as i64 + (p % bs) as i64;
-            meta.extend(slot.to_le_bytes());
-        }
-        gpu.copy_h2d_async(&meta, scratch, stream)?;
-        let table: Vec<u8> = seq
-            .block_table
-            .iter()
-            .flat_map(|&b| (b as i32).to_le_bytes())
-            .collect();
-        gpu.copy_h2d_async(&table, scratch.offset(table_at), stream)?;
+        let meta = self.upload_rows_meta(seq, start, n, bs, stream)?;
         for (i, &token) in tokens.iter().enumerate() {
             self.embed(token, hidden.offset(i * h * 2), stream)?;
         }
         self.prepare_layers(seq, tokens, true, stream)?;
-
-        let ctx = ForwardContext {
-            buffers: &self.buffers,
-            gpu,
-            config: &self.config,
-            attn_metadata: Some(AttnMetadataDev {
-                positions: scratch,
-                positions_h: scratch,
-                positions_w: scratch,
-                slot: scratch.offset(slot_at),
-                seq_len: scratch,
-                block_table: scratch.offset(table_at),
-                max_blocks_per_seq: seq.block_table.len() as u32,
-                num_seqs: 1,
-            }),
-            profile: self.profile,
-            comm: self.comm_ref(),
-            graph_capture: false,
-            gdn_exact_replay: false,
-            token_ids: None,
-        };
+        let ctx = self.serial_ctx(Some(meta));
         for (i, layer) in self.layers.iter().enumerate() {
             layer.prefill(
                 hidden,
@@ -152,20 +187,37 @@ impl TransformerModel {
                 stream,
             )?;
         }
-        if logits {
-            let normed = self.buffers.norm_output();
+        let normed = self.buffers.norm_output();
+        let (first, rows) = match logits {
+            RowLogits::None => (0, 0),
+            RowLogits::Last => (n - 1, 1),
+            RowLogits::All => (0, n),
+        };
+        if rows > 0 {
             ops::rms_norm(
                 gpu,
                 self.rms_norm_kernel,
-                hidden.offset((n - 1) * h * 2),
+                hidden.offset(first * h * 2),
                 &self.final_norm,
                 normed,
-                1,
+                rows as u32,
                 h as u32,
                 self.config.rms_norm_eps as f32,
                 stream,
             )?;
-            self.lm_head(normed, stream)?;
+        }
+        match logits {
+            RowLogits::None => {}
+            RowLogits::Last => {
+                self.lm_head(normed, stream)?;
+            }
+            RowLogits::All => {
+                self.lm_head_batched(normed, n as u32, self.buffers.logits(), stream)?;
+            }
+        }
+        if feed_draft && let Some(d) = &self.serial_draft {
+            let rows = d.head.prefill_streams();
+            self.feed_draft_rows(seq, rows, start, tokens, &mut kv_cache, stream)?;
         }
         seq.tokens.extend_from_slice(tokens);
         seq.seq_len += n;
@@ -192,7 +244,12 @@ impl TransformerModel {
             if n == 1 {
                 self.decode(tokens[at], seq, stream)?;
             } else {
-                self.prefill_rows(&tokens[at..at + n], seq, at + n == end)?;
+                let logits = if at + n == end {
+                    RowLogits::Last
+                } else {
+                    RowLogits::None
+                };
+                self.prefill_rows(&tokens[at..at + n], seq, logits, true)?;
             }
             at += n;
         }

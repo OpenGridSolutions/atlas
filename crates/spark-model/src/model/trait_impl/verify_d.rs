@@ -43,6 +43,9 @@ impl TransformerModel {
         seq: &mut SequenceState,
         _stream: u64,
     ) -> Result<Vec<u32>> {
+        if self.has_serial_draft() {
+            return self.serial_verify(tokens, seq);
+        }
         let k = tokens.len();
         if k == 0 {
             return Ok(Vec::new());

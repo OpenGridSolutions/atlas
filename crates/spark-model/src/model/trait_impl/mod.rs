@@ -77,7 +77,9 @@ impl Model for TransformerModel {
         self.prefill_twophase_dispatch(tokens, seq, chunk_size, stream)
     }
     fn decode(&self, token: u32, seq: &mut SequenceState, _stream: u64) -> Result<DevicePtr> {
-        self.decode_dispatch(token, seq, _stream)
+        let logits = self.decode_dispatch(token, seq, _stream)?;
+        self.feed_draft_after_decode(seq)?;
+        Ok(logits)
     }
     fn decode_batch(
         &self,
@@ -329,6 +331,9 @@ impl Model for TransformerModel {
         _stream: u64,
     ) -> Result<[u32; 4]> {
         self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
+    }
+    fn verifies_drafts_of_any_length(&self) -> bool {
+        self.has_serial_draft()
     }
     fn decode_verify_graphed_kgamma(
         &self,

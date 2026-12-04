@@ -535,6 +535,13 @@ pub trait Model: Send + Sync {
         self.decode_verify(tokens, seq, stream)
     }
 
+    /// True when `decode_verify_dflash` verifies any number of drafts and
+    /// the K=2/3/4 graphed verify paths do not apply (token-serial families
+    /// with a draft head, `crate::serial_draft`).
+    fn verifies_drafts_of_any_length(&self) -> bool {
+        false
+    }
+
     /// DFlash γ-token verification: 1 verified + γ drafts → per-position
     /// argmax. Variable-length γ (vs fixed K=2/3/4) because it's a drafter
     /// config field. CUDA-graph capture keyed by `(slot_idx, tokens.len())`.

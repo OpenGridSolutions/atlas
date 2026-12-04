@@ -115,6 +115,9 @@ pub struct TransformerModel {
     /// Largest chunk the layers' `prefill` takes in that mode; 1 = the
     /// layers only decode.
     pub(super) serial_prefill_rows: usize,
+    /// Draft head of a token-serial family and the backup of the recurrent
+    /// state its verify step restores (`serial_spec`).
+    pub(super) serial_draft: Option<super::serial_spec::SerialDraft>,
     /// MTP draft proposer (built from mtp_weights at init).
     pub(super) proposer: Option<Arc<dyn DraftProposer>>,
     /// Dedicated buffer for saving hidden state before MTP head runs.

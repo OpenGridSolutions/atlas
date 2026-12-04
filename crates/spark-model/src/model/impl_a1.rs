@@ -436,6 +436,7 @@ impl TransformerModel {
             // naturally outside the captured region.
             token_serial: false,
             serial_prefill_rows: 1,
+            serial_draft: None,
             suppress_graphs: std::sync::atomic::AtomicBool::new(
                 has_fp8_calibration
                     || std::env::var("ATLAS_DIAG_GEMMA4").is_ok_and(|v| v == "1" || v == "true")
