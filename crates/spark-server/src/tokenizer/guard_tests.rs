@@ -16,7 +16,7 @@ const BREAK: char = '\u{FDD2}';
 /// A word-level tokenizer with ChatML-style added tokens (the tokenizer
 /// numbers them after its vocabulary); `<table>` stands for an added token
 /// that is ordinary text.
-fn tokenizer_json() -> String {
+pub(super) fn tokenizer_json() -> String {
     let added = |id: u32, content: &str, special: bool| {
         json!({"id": id, "content": content, "single_word": false, "lstrip": false,
                "rstrip": false, "normalized": false, "special": special})
@@ -30,7 +30,7 @@ fn tokenizer_json() -> String {
         ],
         "normalizer": null,
         "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": null, "decoder": null,
+        "post_processor": null, "decoder": {"type": "Fuse"},
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
             "[UNK]": 0, "hello": 1, "world": 2, "<|": 3, "|>": 4, "im_end": 5,
             "<": 6, ">": 7, "think": 8, "user": 9, "</": 10, "table": 11
@@ -39,7 +39,7 @@ fn tokenizer_json() -> String {
     .to_string()
 }
 
-const TEMPLATE: &str = "<|im_start|>{{ role }}\n{{ content }}<|im_end|>\n";
+pub(super) const TEMPLATE: &str = "<|im_start|>{{ role }}\n{{ content }}<|im_end|>\n";
 
 fn guard() -> (DataGuard, Tokenizer) {
     let json = tokenizer_json();

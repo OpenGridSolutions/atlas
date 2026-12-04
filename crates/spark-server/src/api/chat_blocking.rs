@@ -229,7 +229,9 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
 }
 
 /// Decode `(reasoning_content, output_text)` from the scheduler's
-/// response. When `enable_thinking=true`, split at the last `</think>`
+/// response. Control-token spellings that ordinary tokens produced are
+/// marked (`ChatTokenizer::decode_output`); `build_choice_message` removes
+/// the marks after parsing. When `enable_thinking=true`, split at the last `</think>`
 /// token. When `enable_thinking=false`, decode all output_tokens as
 /// content — mirrors streaming's `thinking_done = !enable_thinking`
 /// init in chat_stream/state.rs and recovers the answer Qwen3.x emits
@@ -251,7 +253,7 @@ fn decode_response_text(
             let content_tokens = &response.output_tokens[pos + 1..];
             let reasoning = if !thinking_tokens.is_empty() {
                 rt.tokenizer
-                    .decode(thinking_tokens)
+                    .decode_output(thinking_tokens)
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             } else {
@@ -259,7 +261,7 @@ fn decode_response_text(
             };
             let content = rt
                 .tokenizer
-                .decode(content_tokens)
+                .decode_output(content_tokens)
                 .unwrap_or_default()
                 .trim_start()
                 .to_string();
@@ -267,13 +269,13 @@ fn decode_response_text(
         }
         let text = rt
             .tokenizer
-            .decode(&response.output_tokens)
+            .decode_output(&response.output_tokens)
             .unwrap_or_default();
         (None, text)
     } else {
         let text = rt
             .tokenizer
-            .decode(&response.output_tokens)
+            .decode_output(&response.output_tokens)
             .unwrap_or_default();
         extract_thinking(&text, enable_thinking, rt.reasoning_parser.as_deref())
     }
@@ -297,7 +299,7 @@ async fn build_choice_message(
     let mut message = crate::openai::ChatMessage {
         role: "assistant".to_string(),
         reasoning_content: reasoning_content_i,
-        annotations: crate::citation::merged_annotations(&output_text_i),
+        annotations: crate::citation::merged_annotations(&crate::tokenizer::unmark(&output_text_i)),
         refusal: None,
         content: Some(output_text_i.clone()),
         tool_calls: None,
@@ -406,7 +408,28 @@ async fn build_choice_message(
         message.annotations = None;
     }
 
+    unmark_message(&mut message);
     (message, finish_reason_i)
+}
+
+/// Removes the output marks (`tokenizer::OUTPUT_MARK`) from every text of
+/// the message; they only keep the parsers from acting on quoted tags.
+fn unmark_message(message: &mut crate::openai::ChatMessage) {
+    use crate::tokenizer::unmark;
+    for text in [
+        message.content.as_mut(),
+        message.reasoning_content.as_mut(),
+        message.refusal.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *text = unmark(text);
+    }
+    for call in message.tool_calls.iter_mut().flatten() {
+        call.function.name = unmark(&call.function.name);
+        call.function.arguments = unmark(&call.function.arguments);
+    }
 }
 
 /// Convert internal logprobs to OpenAI `ChoiceLogprobs` format.

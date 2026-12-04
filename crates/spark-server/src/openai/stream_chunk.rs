@@ -104,7 +104,7 @@ impl ChatCompletionChunk {
                 index: 0,
                 delta: ChunkDelta {
                     role: None,
-                    reasoning_content: Some(text),
+                    reasoning_content: Some(crate::tokenizer::unmark(&text)),
                     content: None,
                     tool_calls: None,
                     refusal: None,
@@ -130,7 +130,7 @@ impl ChatCompletionChunk {
                 delta: ChunkDelta {
                     role: None,
                     reasoning_content: None,
-                    content: Some(text),
+                    content: Some(crate::tokenizer::unmark(&text)),
                     tool_calls: None,
                     refusal: None,
                 },
@@ -168,7 +168,7 @@ impl ChatCompletionChunk {
                         id: Some(tc.id.clone()),
                         call_type: Some(tc.call_type.clone()),
                         function: crate::tool_parser::ChunkFunction {
-                            name: Some(tc.function.name.clone()),
+                            name: Some(crate::tokenizer::unmark(&tc.function.name)),
                             arguments: String::new(),
                         },
                     }]),
@@ -205,7 +205,7 @@ impl ChatCompletionChunk {
                         call_type: None,
                         function: crate::tool_parser::ChunkFunction {
                             name: None,
-                            arguments: fragment.to_string(),
+                            arguments: crate::tokenizer::unmark(fragment),
                         },
                     }]),
                     refusal: None,
@@ -279,7 +279,7 @@ impl ChatCompletionChunk {
                     reasoning_content: None,
                     content: None,
                     tool_calls: None,
-                    refusal: Some(refusal),
+                    refusal: Some(crate::tokenizer::unmark(&refusal)),
                 },
                 finish_reason: None,
                 logprobs: None,

@@ -60,6 +60,9 @@ pub(super) struct DataGuard {
     spellings: Vec<String>,
     /// Ids of the control tokens.
     control_ids: std::collections::HashSet<u32>,
+    /// Control tokens whose spelling stays in decoded text (decoding skips
+    /// the ones flagged `special`).
+    visible_controls: std::collections::HashSet<u32>,
     /// The model's tokenizer without added tokens.
     plain: Tokenizer,
 }
@@ -84,6 +87,15 @@ impl DataGuard {
                 spellings.push(token.content);
             }
         }
+        let visible_controls = control_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                control
+                    .decode(&[*id], true)
+                    .is_ok_and(|text| spellings.contains(&text))
+            })
+            .collect();
         let mut json: serde_json::Value =
             serde_json::from_str(tokenizer_json).context("tokenizer.json is not JSON")?;
         spellings.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
@@ -94,8 +106,19 @@ impl DataGuard {
         Ok(Self {
             spellings,
             control_ids,
+            visible_controls,
             plain,
         })
+    }
+
+    /// Whether `id` is a control token that decoding writes out.
+    pub(super) fn is_visible_control(&self, id: u32) -> bool {
+        self.visible_controls.contains(&id)
+    }
+
+    /// Whether `id` is a control token.
+    pub(super) fn is_control(&self, id: u32) -> bool {
+        self.control_ids.contains(&id)
     }
 
     /// Spellings the guard treats as control tokens (diagnostics, tests).
@@ -105,7 +128,7 @@ impl DataGuard {
 
     /// Byte ranges of the control-token spellings in `text`: leftmost
     /// first, the longest at a position, not overlapping.
-    fn occurrences(&self, text: &str) -> Vec<(usize, usize)> {
+    pub(super) fn occurrences(&self, text: &str) -> Vec<(usize, usize)> {
         let mut found: Vec<(usize, usize)> = self
             .spellings
             .iter()

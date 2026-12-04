@@ -87,6 +87,25 @@ Anfang der System-Nachricht. Sie nennt die Tool-Call-Tags absichtlich und
 behält ihre Steuertoken. Die Tool-Definitionen darin und der System-Text des
 Clients dahinter sind Daten.
 
+## 2a. Ausgabe: nur das Steuertoken selbst ist Struktur
+
+Auch in der Antwort des Modells gilt: Struktur entsteht nur durch das
+Steuertoken. Schreibt das Modell `<think>`, `</think>` oder `<tool_call>` als
+Text (etwa wenn es den Text einer Nachricht zitiert oder ein Format erklärt),
+besteht die Zeichenfolge aus gewöhnlichen Token — gemessen bei Qwen4: ein
+echter Tool-Call beginnt mit Token 248058, ein zitiertes `<tool_call>` sind
+die Token 361, 13766, 13042, 29. Der Server erkennt Denken und Tool-Calls nur
+noch am Steuertoken; Zitate kommen vollständig als `content` beim Client an,
+gestreamt wie ungestreamt. (Vorher schnitt der Stream die Antwort an einem
+zitierten Tag ab.)
+
+Technisch: Beim Dekodieren wird jede Schreibweise, die gewöhnliche Token
+ergeben haben, intern vor ihrem letzten Zeichen unterbrochen, damit kein
+Parser sie erkennt; an allen Stellen, an denen Text den Server verlässt
+(Stream-Chunks, fertige Antwort), wird die Unterbrechung wieder entfernt.
+Da sie vor dem letzten Zeichen sitzt, ändert sich nie Text, der schon
+gestreamt wurde.
+
 ## 3. Was ein Client tun muss (die Gegenseite)
 
 **Regel: Struktur wird über die Felder der API ausgedrückt, nie über
@@ -129,7 +148,7 @@ Im Einzelnen:
 
 | Feld | Inhalt |
 |---|---|
-| `choices[].message.content` (Stream: `delta.content`) | die Antwort, ohne Denk- und Tool-Tags |
+| `choices[].message.content` (Stream: `delta.content`) | die Antwort, ohne die Steuertoken für Denken und Tool-Calls; vom Modell zitierte Tags stehen als Text darin |
 | `…reasoning_content` (Stream: `delta.reasoning_content`) | das Denken, falls an |
 | `…tool_calls[]` (Stream: `delta.tool_calls[]`) | `id`, `function.name`, `function.arguments` (JSON-String; im Stream in Stücken, die über `index` zusammengehören) |
 | `usage` | `prompt_tokens`, `completion_tokens`, `completion_tokens_details.reasoning_tokens` |
@@ -155,10 +174,12 @@ suchen.
 
 ## 5. Grenzen
 
-- **Ausgabeseite.** Schreibt das Modell in seiner Antwort die Zeichenfolge
-  `<tool_call>` als gewöhnlichen Text (etwa wenn es über Tool-Calls spricht),
-  kann der Tool-Parser des Servers das für einen Aufruf halten: er arbeitet
-  auf dem dekodierten Text. Sauber wäre die Erkennung am Token selbst. Offen.
+- **Ausgabeseite, XML-Innenteil.** Zitiert das Modell eine Steuertoken-
+  Schreibweise (`<think>`, `<tool_call>`) als Text, bleibt sie Text (§2a).
+  Die XML-Teile *innerhalb* eines Tool-Calls (`<function=…>`,
+  `<parameter=…>`) sind dagegen auch bei echten Aufrufen gewöhnliche Token;
+  zitiert das Modell sie bei aktiven Tools außerhalb eines Aufrufs, kann der
+  Parser sie weiter als Aufrufteil lesen.
 - **Andere Endpunkte.** Rerank, Embedding, Übersetzung und Bildgenerierung
   bauen ihren Prompt nicht über das Chat-Template; dort ist der Schutz noch
   nicht eingebaut. `/v1/completions` ist absichtlich ungeschützt (§3 Nr. 5).

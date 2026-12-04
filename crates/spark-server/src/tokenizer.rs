@@ -65,6 +65,8 @@ mod chat_impl;
 mod data_guard;
 mod effort;
 mod guard_request;
+mod output_mark;
+pub use output_mark::unmark;
 mod jinja_helpers;
 pub use jinja_helpers::tokenizer_dir;
 
@@ -117,3 +119,6 @@ mod compat_tests;
 
 #[cfg(test)]
 mod guard_tests;
+
+#[cfg(test)]
+mod output_tests;

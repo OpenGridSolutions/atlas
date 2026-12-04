@@ -133,7 +133,7 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
                 let full = ctx
                     .rt
                     .tokenizer
-                    .decode(&state.all_toks[..state.all_toks.len() - 1])
+                    .decode_output(&state.all_toks[..state.all_toks.len() - 1])
                     .unwrap_or_default();
                 let stable = full.trim_end_matches('\u{FFFD}');
                 if stable.len() > state.emitted {
@@ -189,7 +189,11 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
                 return sse_events;
             }
             // Open thinking: emit as reasoning_content
-            let full = ctx.rt.tokenizer.decode(&state.all_toks).unwrap_or_default();
+            let full = ctx
+                .rt
+                .tokenizer
+                .decode_output(&state.all_toks)
+                .unwrap_or_default();
             let stable_end = full.trim_end_matches('\u{FFFD}').len();
             if stable_end > state.emitted {
                 let raw = full[state.emitted..stable_end].to_string();
@@ -347,7 +351,11 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
     // token completes it. `state.all_toks` and `state.emitted` are
     // reset at `</think>` (line 147), so this slice references the
     // post-thinking content only.
-    let full = ctx.rt.tokenizer.decode(&state.all_toks).unwrap_or_default();
+    let full = ctx
+        .rt
+        .tokenizer
+        .decode_output(&state.all_toks)
+        .unwrap_or_default();
     let stable_end = full.trim_end_matches('\u{FFFD}').len();
     let _ = tok; // tok already in state.all_toks via line 86
     let mut delta = if stable_end > state.emitted {

@@ -95,6 +95,22 @@ impl ChatTokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// Decodes generated tokens for the reasoning and tool-call parsers:
+    /// like [`Self::decode`], but a control-token spelling that ordinary
+    /// tokens produced is broken by `output_mark::OUTPUT_MARK`, so only the
+    /// control token itself reads as structure. Text built from it must go
+    /// through [`super::unmark`] before it leaves the server.
+    pub fn decode_output(&self, ids: &[u32]) -> Result<String> {
+        let text = self.decode(ids)?;
+        Ok(super::output_mark::mark(
+            &self.guard,
+            &self.tokenizer,
+            ids,
+            text,
+            true,
+        ))
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
             .decode(ids, true)
