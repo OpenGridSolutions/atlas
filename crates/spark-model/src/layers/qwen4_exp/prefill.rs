@@ -148,7 +148,7 @@ impl Pass<'_> {
         k: u32,
     ) -> Result<()> {
         KernelLaunch::new(self.gpu, kernel)
-            .grid([n.div_ceil(2), 1, 1])
+            .grid([n.div_ceil(4), 1, 1])
             .block([256, 1, 1])
             .arg_ptr(x)
             .arg_ptr(w)
@@ -187,6 +187,9 @@ impl Pass<'_> {
         inj: DevicePtr,
         mixed: DevicePtr,
     ) -> Result<()> {
+        if self.n <= FEW_ROWS {
+            return self.mix_rows(d, m, inj, mixed);
+        }
         let (s, channels) = (self.s, d.hc * d.hidden);
         KernelLaunch::new(self.gpu, self.pk.gr_norm_bf16)
             .grid([self.n, 1, 1])
@@ -224,6 +227,52 @@ impl Pass<'_> {
             .arg_ptr(mixed)
             .arg_u32(d.hidden)
             .arg_u32(d.hc)
+            .launch(self.stream)
+    }
+
+    /// [`Self::mix`] for a few-row chunk with the decode kernels over every
+    /// row: FP32 norm, bottleneck and gate, so each row is mixed exactly as
+    /// a decode step mixes it. FP32 working values in the chunk's `normed`
+    /// (`[T, hc * H]`) and `act` (`[T, rank]`) buffers, which hold them for
+    /// up to [`FEW_ROWS`] rows.
+    fn mix_rows(&self, d: StreamDims, m: &Mixer, inj: DevicePtr, mixed: DevicePtr) -> Result<()> {
+        let (s, k) = (self.s, self.k);
+        KernelLaunch::new(self.gpu, k.gr_norm_inject)
+            .grid([self.n, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(s.streams)
+            .arg_ptr(m.norm_w)
+            .arg_ptr(m.inject.unwrap_or(DevicePtr::NULL))
+            .arg_ptr(s.normed)
+            .arg_ptr(if m.inject.is_some() {
+                inj
+            } else {
+                DevicePtr::NULL
+            })
+            .arg_u32(d.hidden)
+            .arg_u32(d.hc)
+            .arg_f32(d.eps)
+            .launch(self.stream)?;
+        KernelLaunch::new(self.gpu, k.gr_down_silu)
+            .grid([d.rank, self.n, 1])
+            .block([256, 1, 1])
+            .arg_ptr(s.normed)
+            .arg_ptr(m.down)
+            .arg_ptr(s.act)
+            .arg_u32(d.hidden)
+            .arg_u32(d.hc)
+            .arg_u32(d.rank)
+            .launch(self.stream)?;
+        KernelLaunch::new(self.gpu, k.gr_up_mix)
+            .grid([d.hidden.div_ceil(256), self.n, 1])
+            .block([256, 1, 1])
+            .arg_ptr(s.normed)
+            .arg_ptr(s.act)
+            .arg_ptr(m.up)
+            .arg_ptr(mixed)
+            .arg_u32(d.hidden)
+            .arg_u32(d.hc)
+            .arg_u32(d.rank)
             .launch(self.stream)
     }
 

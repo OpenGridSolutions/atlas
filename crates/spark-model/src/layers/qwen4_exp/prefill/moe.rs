@@ -157,18 +157,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
 fn shared_expert(p: &Pass<'_>, config: &ModelConfig, w: &MoeWeights) -> Result<()> {
     let (gpu, s, stream, n) = (p.gpu, p.s, p.stream, p.n);
     let h = config.hidden_size as u32;
-    let sh_inter = config.shared_expert_intermediate_size as u32;
-    p.linear(s.x, &w.sh_gate, s.sh_gate)?;
-    p.linear(s.x, &w.sh_up, s.sh_up)?;
-    KernelLaunch::new(gpu, p.k.swiglu_mul)
-        .grid([(n * sh_inter).div_ceil(256), 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(s.sh_gate)
-        .arg_ptr(s.sh_up)
-        .arg_ptr(s.sh_up)
-        .arg_u32(n * sh_inter)
-        .launch(stream)?;
-    p.linear(s.sh_up, &w.sh_down, s.sh_down)?;
+    shared_expert_ffn(p, config, w)?;
     ops::moe_batched_blend(
         gpu,
         p.pk.moe_blend,
@@ -181,6 +170,23 @@ fn shared_expert(p: &Pass<'_>, config: &ModelConfig, w: &MoeWeights) -> Result<(
         stream,
     )?;
     super::timing::mark(gpu, stream, "moe_shared")
+}
+
+/// `sh_down = down(silu(gate(x)) * up(x))` for every row.
+fn shared_expert_ffn(p: &Pass<'_>, config: &ModelConfig, w: &MoeWeights) -> Result<()> {
+    let (gpu, s, stream, n) = (p.gpu, p.s, p.stream, p.n);
+    let sh_inter = config.shared_expert_intermediate_size as u32;
+    p.linear(s.x, &w.sh_gate, s.sh_gate)?;
+    p.linear(s.x, &w.sh_up, s.sh_up)?;
+    KernelLaunch::new(gpu, p.k.swiglu_mul)
+        .grid([(n * sh_inter).div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(s.sh_gate)
+        .arg_ptr(s.sh_up)
+        .arg_ptr(s.sh_up)
+        .arg_u32(n * sh_inter)
+        .launch(stream)?;
+    p.linear(s.sh_up, &w.sh_down, s.sh_down)
 }
 
 /// MoE of a chunk of at most [`super::FEW_ROWS`] tokens: every (token,
@@ -197,22 +203,22 @@ fn moe_few_rows(p: &Pass<'_>, config: &ModelConfig, w: &MoeWeights) -> Result<()
 
     p.rows_gemv(p.pk.rows_gemv_f32, s.x, w.router, s.router, e, h)?;
     mark("moe_router")?;
-    ops::moe_topk_softmax_batched(
-        gpu,
-        p.pk.moe_topk,
-        s.router,
-        s.expert_ids,
-        s.expert_weights,
-        e,
-        top_k,
-        config.norm_topk_prob,
-        n,
-        stream,
-    )?;
-    // Slot t * top_k + j holds token t's j-th expert: the reduction below
-    // reads the slots through this identity map.
-    let identity: Vec<u8> = (0..slots as i32).flat_map(i32::to_le_bytes).collect();
-    gpu.copy_h2d_async(&identity, s.token_to_perm, stream)?;
+    // Top-k per row with the decode kernel: slot t * top_k + j holds row
+    // t's j-th expert, in decode order.
+    for t in 0..n as usize {
+        let at = t * top_k as usize * 4;
+        ops::moe_topk_softmax(
+            gpu,
+            p.k.moe_topk,
+            s.router.offset(t * e as usize * 4),
+            s.expert_ids.offset(at),
+            s.expert_weights.offset(at),
+            e,
+            top_k,
+            config.norm_topk_prob,
+            stream,
+        )?;
+    }
     mark("moe_topk_sort")?;
     let routed = Routed::Ids(s.expert_ids, slots);
     let mut scale_ptrs = [DevicePtr::NULL; 3];
@@ -259,18 +265,25 @@ fn moe_few_rows(p: &Pass<'_>, config: &ModelConfig, w: &MoeWeights) -> Result<()
         stream,
     )?;
     mark("moe_down")?;
-    ops::moe_unpermute_reduce_indexed(
-        gpu,
-        p.pk.moe_unpermute,
-        s.expert_down,
-        s.y,
-        s.token_to_perm,
-        s.expert_weights,
-        h,
-        n,
-        top_k,
-        stream,
-    )?;
-    mark("moe_unpermute")?;
-    shared_expert(p, config, w)
+    shared_expert_ffn(p, config, w)?;
+    // Weighted sum of the row's experts plus the gated shared expert, per
+    // row with the decode kernel.
+    for t in 0..n as usize {
+        let (row, slot0) = (t * h as usize * 2, t * top_k as usize);
+        ops::moe_weighted_sum_blend(
+            gpu,
+            p.k.moe_blend,
+            s.y.offset(row),
+            s.expert_down.offset(slot0 * h as usize * 2),
+            s.expert_weights.offset(slot0 * 4),
+            s.sh_down.offset(row),
+            s.x.offset(row),
+            w.shared_gate,
+            h,
+            top_k,
+            h,
+            stream,
+        )?;
+    }
+    mark("moe_shared")
 }

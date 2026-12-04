@@ -13,8 +13,8 @@
 //!   * one layer at a time on identical inputs: a one-token prefill, and
 //!     decode steps continuing from prefilled state, against decode;
 //!   * chunking: one chunk and two chunks give the same streams exactly;
-//!     token by token (the few-row kernels of a verify step) within the
-//!     loose bound;
+//!     chunks of up to four tokens (the kernels of a speculative verify
+//!     step) reproduce decode exactly;
 //!   * end to end against the CPU reference, with a loose bound.
 //! A last pass shrinks the attention budget so the short sequence outgrows
 //! full attention, and repeats the comparison with decode there.
@@ -373,22 +373,24 @@ fn main() -> Result<()> {
         }
     }
     ok &= q.done("two chunks against one chunk");
-    // One-token chunks take the few-row kernels (speculative verify size),
-    // which round differently from the tiled GEMM: same bound as the
-    // reference comparison.
-    let mut q = Quiet::new();
-    let mut seq = new_seq(5)?;
-    for pos in 0..n {
-        seq.prefill(&mut kv, pos, 1, |i, pos, got| {
-            q.add(
-                &format!("token {pos} layer {i}"),
-                got,
-                &one[pos * n_layers + i],
-                LOOSE,
-            )
-        })?;
+    // Chunks of up to four tokens (a speculative verify step) run the decode
+    // kernels row by row and must reproduce the decode run exactly, chunked
+    // by four and token by token.
+    for (seq_block, rows) in [(5u32, 4usize), (6, 1)] {
+        let mut q = Quiet::new();
+        let mut seq = new_seq(seq_block)?;
+        let mut pos = 0;
+        while pos < n {
+            let len = rows.min(n - pos);
+            seq.prefill(&mut kv, pos, len, |i, pos, got| {
+                q.add(&format!("token {pos} layer {i}"), got, &dec[pos][i], 1.0)
+            })?;
+            pos += len;
+        }
+        ok &= q.done(&format!(
+            "chunks of {rows} (verify kernels) against decode, exact"
+        ));
     }
-    ok &= q.done("token by token (few-row kernels) against one chunk");
 
     // ── beyond full attention: prefill against decode ──
     let ratio = q_cfg.indexer_compress_ratio;

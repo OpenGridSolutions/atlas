@@ -303,7 +303,9 @@ pub(in crate::layers::qwen4_exp) fn attention(
     mark("attn_index")?;
     let end = start + n as usize;
     let inv_sqrt_d = 1.0 / (g.hd as f32).sqrt();
-    if end <= g.full_attention_tokens() {
+    // A few-row chunk attends query by query like decode (select_attend),
+    // so a verify step computes exactly what the decode steps would.
+    if end <= g.full_attention_tokens() && n > super::FEW_ROWS {
         match g.nvfp4 {
             None => ops::prefill_attention_paged(
                 gpu,

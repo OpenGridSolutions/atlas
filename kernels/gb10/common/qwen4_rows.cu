@@ -4,8 +4,8 @@
 // token plus up to three drafts). A prefill chunk of 1-4 tokens ran its
 // projections through the tiled prefill GEMM, built for 64-row tiles: at
 // that size it cost about four decode steps. These kernels read every
-// weight row once, like the decode GEMVs, and form one dot product per
-// activation row.
+// weight row once and compute every row exactly as the decode kernel
+// computes that row alone, so a verify step reproduces decode bit for bit.
 //
 //   dense_gemv_bf16_rows[_f32out]  C[m, n] = sum_k A[m, k] * B[n, k], m < M <= 4
 //   moe_gate_up_rows              NVFP4 expert gate/up projections, one slot
@@ -19,42 +19,39 @@
 
 // ── Dense BF16 GEMV over up to four activation rows ──
 //
-// Two outputs per block, 128 threads (4 warps) reduce K for each. 128-bit
-// loads: 8 BF16 per load. K must be a multiple of 8 (all model dims are).
+// Every row's result is bit-identical to dense_gemv_bf16 (and its FP32-out
+// variant) on that row alone: the same partition (4 outputs per block, 64
+// threads = 2 warps per output, 8 BF16 per 128-bit load), the same order of
+// additions and the same reduction (warp shuffle, then warp 0 + warp 1).
+// The weight row is read once for all rows. K must be a multiple of 8.
 #define DR_BLOCK 256
-#define DR_OUTS 2
+#define DR_OUTS 4
 #define DR_TPO (DR_BLOCK / DR_OUTS)
-#define DR_WARPS (DR_TPO / 32)
 
 __device__ __forceinline__ void dr_fma8(const uint4 w, const uint4 a, float& acc) {
     const unsigned int wr[4] = {w.x, w.y, w.z, w.w};
     const unsigned int ar[4] = {a.x, a.y, a.z, a.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float w_lo = __uint_as_float(wr[i] << 16);
-        const float w_hi = __uint_as_float(wr[i] & 0xFFFF0000u);
-        const float a_lo = __uint_as_float(ar[i] << 16);
-        const float a_hi = __uint_as_float(ar[i] & 0xFFFF0000u);
-        acc += a_lo * w_lo + a_hi * w_hi;
+        acc += __uint_as_float(ar[i] << 16) * __uint_as_float(wr[i] << 16);
+        acc += __uint_as_float(ar[i] & 0xFFFF0000u) * __uint_as_float(wr[i] & 0xFFFF0000u);
     }
 }
 
-// Sums of row `m` for this block's outputs, reduced across the warps of an
-// output; written by lane 0 of the output's first warp.
 template <bool F32OUT>
 __device__ __forceinline__ void dr_gemv(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B, void* __restrict__ C,
     unsigned int N, unsigned int K, unsigned int M
 ) {
-    __shared__ float red[ROWS_MAX][DR_OUTS][DR_WARPS];
+    __shared__ float red[ROWS_MAX][DR_OUTS * 2];
     const unsigned int out = threadIdx.x / DR_TPO;
-    const unsigned int t = threadIdx.x % DR_TPO;
+    const unsigned int lane = threadIdx.x % DR_TPO;
     const unsigned int n = blockIdx.x * DR_OUTS + out;
     const unsigned int kv = K / 8;
     float acc[ROWS_MAX] = {0.f, 0.f, 0.f, 0.f};
     if (n < N) {
         const uint4* w = (const uint4*)(B + (size_t)n * K);
-        for (unsigned int i = t; i < kv; i += DR_TPO) {
+        for (unsigned int i = lane; i < kv; i += DR_TPO) {
             const uint4 wv = w[i];
 #pragma unroll
             for (unsigned int m = 0; m < ROWS_MAX; ++m) {
@@ -67,14 +64,12 @@ __device__ __forceinline__ void dr_gemv(
         float v = acc[m];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, o);
-        if ((t & 31) == 0) red[m][out][t / 32] = v;
+        if ((lane & 31) == 0) red[m][out * 2 + lane / 32] = v;
     }
     __syncthreads();
-    if (t == 0 && n < N) {
+    if (lane == 0 && n < N) {
         for (unsigned int m = 0; m < M; ++m) {
-            float s = 0.f;
-#pragma unroll
-            for (unsigned int w = 0; w < DR_WARPS; ++w) s += red[m][out][w];
+            const float s = red[m][out * 2] + red[m][out * 2 + 1];
             if (F32OUT) {
                 ((float*)C)[(size_t)m * N + n] = s;
             } else {
@@ -84,7 +79,7 @@ __device__ __forceinline__ void dr_gemv(
     }
 }
 
-// Grid: (ceil(N / 2), 1, 1)  Block: (256, 1, 1)
+// Grid: (ceil(N / 4), 1, 1)  Block: (256, 1, 1)
 extern "C" __global__ void dense_gemv_bf16_rows(
     const __nv_bfloat16* __restrict__ A, // [M, K]
     const __nv_bfloat16* __restrict__ B, // [N, K]

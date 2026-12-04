@@ -215,7 +215,9 @@ impl TransformerModel {
                 self.lm_head(normed, stream)?;
             }
             RowLogits::All => {
-                self.lm_head_batched(normed, n as u32, self.buffers.logits(), stream)?;
+                if !self.serial_rows_lm_head(normed, n, stream)? {
+                    self.lm_head_batched(normed, n as u32, self.buffers.logits(), stream)?;
+                }
             }
         }
         if feed_draft && let Some(d) = &self.serial_draft {

@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use spark_runtime::gpu::DevicePtr;
+use spark_runtime::gpu::{DevicePtr, KernelHandle};
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::block_mgmt::ensure_blocks_through_decode;
@@ -44,6 +44,9 @@ pub(crate) struct SerialDraft {
     /// NVFP4 copy of a BF16 main LM head for the draft steps (a quarter of
     /// its bytes); drafts are always verified with the main head.
     pub lm_head_nvfp4: Option<QuantizedWeight>,
+    /// Few-row BF16 GEMV (`qwen4_rows.cu`): every row bit-identical to the
+    /// decode LM head's `dense_gemv_bf16`, the weight read once.
+    pub rows_gemv: Option<KernelHandle>,
 }
 
 /// Bytes of one sequence's recurrent state: every GDN layer's state and
@@ -99,11 +102,49 @@ impl TransformerModel {
         lm_head_nvfp4: Option<QuantizedWeight>,
     ) {
         self.proposer = Some(Arc::new(SerialDraftProposer { head: head.clone() }));
+        let rows_gemv = self.gpu.kernel("qwen4_rows", "dense_gemv_bf16_rows").ok();
         self.serial_draft = Some(SerialDraft {
             head,
             rows,
             lm_head_nvfp4,
+            rows_gemv,
         });
+    }
+
+    /// LM head over the `n` rows of a verify step exactly as the decode
+    /// step's LM head computes each row, when that one is the plain BF16
+    /// GEMV. False: not applicable, the caller runs its own LM head.
+    pub(super) fn serial_rows_lm_head(
+        &self,
+        normed: DevicePtr,
+        n: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(kernel) = self.serial_draft.as_ref().and_then(|d| d.rows_gemv) else {
+            return Ok(false);
+        };
+        let bf16_head = self.lm_head_nvfp4.is_none()
+            && self.lm_head_fp8.is_none()
+            && !self.use_fp32_logits
+            && self.logit_softcap_kernel.0 == 0;
+        if !bf16_head || n > SERIAL_VERIFY_ROWS {
+            return Ok(false);
+        }
+        let (v, h) = (
+            self.config.vocab_size as u32,
+            self.config.hidden_size as u32,
+        );
+        spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
+            .grid([v.div_ceil(4), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(normed)
+            .arg_ptr(self.lm_head_weight.weight)
+            .arg_ptr(self.buffers.logits())
+            .arg_u32(v)
+            .arg_u32(h)
+            .arg_u32(n as u32)
+            .launch(stream)?;
+        Ok(true)
     }
 
     pub(crate) fn has_serial_draft(&self) -> bool {
