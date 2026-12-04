@@ -194,7 +194,8 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         "minimax_m2" => parse_minimax_m2(&raw),
         "step3p7" => parse_step3p7(&raw),
         "deepseek_v4" => parse_deepseek_v4(json),
-        "qwen4_exp" => parse_qwen4_exp(&raw),
+        // Qwen3.8-Flash-Next and Qwen4: one architecture, two model types.
+        family @ ("qwen4_exp" | "qwen4_moe") => parse_qwen4_exp(&raw, family),
         _ => {
             // Flat config (qwen3_next, etc.)
             let mut config: ModelConfig =

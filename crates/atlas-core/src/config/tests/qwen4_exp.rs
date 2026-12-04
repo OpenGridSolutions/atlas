@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `qwen4_exp` (Qwen3.8-Flash-Next) config parsing. The fixture is the
+//! `qwen4_exp` (Qwen3.8-Flash-Next) and `qwen4_moe` (Qwen4) config parsing. The fixture is the
 //! `text_config` of nvidia/Qwen3.8-Flash-Next-FP4-Local (revision b9ce18a6)
 //! with `layer_types` generated and the vision/quantization sections dropped.
 
@@ -109,7 +109,9 @@ fn parses_the_flash_next_text_config() {
     assert_eq!((q.ngram_heads(), q.ngram_head_dim()), (16, 160));
     assert_eq!((q.ple_conv_dilation(), q.ple_conv_state_len()), (3, 9));
     assert_eq!(q.indexer_top_blocks(), 512);
-    assert_eq!(q.index_block_bytes(16), (16 + 4) * 128 * 2);
+    // 4 raw keys (BF16) + 4 index keys per block of 16 tokens.
+    assert_eq!(q.index_block_bytes(16, false), (4 + 4) * 128 * 2);
+    assert_eq!(q.index_block_bytes(16, true), 4 * 128 * 2 + 4 * 128);
     // GDN history [10240, 4] plus the n-gram layer's [4 * 2560, 9], FP32.
     assert_eq!(cfg.gdn_conv_state_bytes(), 10240 * 4 * 4);
     assert_eq!(q.ple_conv_state_bytes(4 * 2560), 10240 * 9 * 4);
@@ -118,6 +120,103 @@ fn parses_the_flash_next_text_config() {
     assert_eq!((q.indexer_n_heads, q.indexer_head_dim), (4, 128));
     assert_eq!((q.split_ngram_parts, q.ngram_vocab_divisor), (128, 128));
     assert_eq!(q.ngram_vocab_size_base, 20_000_000);
+}
+
+/// `text_config` of RadixArk/Qwen4-35B-A3B-NVFP4 (revision 7d83fac3): the
+/// same family under `model_type` `qwen4_moe`, with other sizes and without
+/// `ple_embedding_dtype`.
+fn qwen4_moe_fixture() -> String {
+    fixture(|v| {
+        v["architectures"] = serde_json::json!(["Qwen4MoeForConditionalGeneration"]);
+        v["model_type"] = "qwen4_moe".into();
+        let layer_types: Vec<&str> = (0..40)
+            .map(|i| {
+                if i % 4 == 3 {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect();
+        let t = v["text_config"].as_object_mut().expect("object");
+        t.remove("ple_embedding_dtype");
+        for (key, value) in [
+            ("model_type", serde_json::json!("qwen4_moe_text")),
+            ("layer_types", serde_json::json!(layer_types)),
+            ("num_hidden_layers", serde_json::json!(40)),
+            ("hidden_size", serde_json::json!(2048)),
+            ("hc_lowrank", serde_json::json!(256)),
+            ("linear_num_value_heads", serde_json::json!(32)),
+            ("num_attention_heads", serde_json::json!(16)),
+            ("num_experts", serde_json::json!(256)),
+            ("num_experts_per_tok", serde_json::json!(8)),
+            ("moe_intermediate_size", serde_json::json!(512)),
+            ("shared_expert_intermediate_size", serde_json::json!(512)),
+            ("ple_embed_dim", serde_json::json!(2048)),
+            ("ngram_vocab_size_base", serde_json::json!(10_000_000)),
+            ("make_ngram_vocab_size_divisible_by", serde_json::json!(512)),
+            ("max_position_embeddings", serde_json::json!(1_048_576)),
+        ] {
+            t.insert(key.to_string(), value);
+        }
+    })
+}
+
+#[test]
+fn parses_the_qwen4_moe_text_config() {
+    let cfg = parse_config(&qwen4_moe_fixture()).expect("qwen4_moe config parses");
+    assert_eq!(
+        cfg.model_type, "qwen4_moe",
+        "the checkpoint's model type selects the kernel target and the server defaults"
+    );
+    assert_eq!((cfg.hidden_size, cfg.num_hidden_layers), (2048, 40));
+    assert_eq!((cfg.num_ssm_layers(), cfg.num_attention_layers()), (30, 10));
+    assert_eq!(
+        (
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim
+        ),
+        (16, 2, 256)
+    );
+    assert_eq!(
+        (cfg.linear_num_key_heads, cfg.linear_num_value_heads),
+        (16, 32)
+    );
+    assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
+    assert_eq!(
+        (
+            cfg.moe_intermediate_size,
+            cfg.shared_expert_intermediate_size
+        ),
+        (512, 512)
+    );
+    assert_eq!(cfg.max_position_embeddings, 1_048_576);
+    assert_eq!(cfg.rotary_dim(), 64);
+    assert!(cfg.mrope_interleaved && cfg.attn_gated && cfg.norm_topk_prob);
+    assert_eq!(cfg.hc_mult, 4);
+    assert!(cfg.skip_lm_head_quantization());
+
+    let q = cfg.qwen4_exp.clone().expect("family parameters present");
+    assert_eq!(q.hc_lowrank, 256);
+    assert_eq!(q.ple_layers, vec![1]);
+    assert_eq!((q.ngram_heads(), q.ngram_head_dim()), (16, 128));
+    assert_eq!((q.split_ngram_parts, q.ngram_vocab_divisor), (128, 512));
+    assert_eq!(q.ngram_vocab_size_base, 10_000_000);
+    assert_eq!(q.indexer_top_blocks(), 512);
+    // GDN history [conv_dim = 2 * 16 * 128 + 32 * 128, 4] plus the n-gram
+    // layer's [4 * 2048, 9], FP32.
+    assert_eq!(cfg.gdn_conv_state_bytes(), 8192 * 4 * 4);
+    assert_eq!(cfg.ssm_conv_state_bytes(), 8192 * 4 * 4 + 8192 * 9 * 4);
+    assert_eq!(cfg.ssm_h_state_bytes(), 32 * 128 * 128 * 4);
+}
+
+#[test]
+fn the_family_parser_keeps_the_model_type_of_the_checkpoint() {
+    let exp = parse_config(&fixture(|_| {})).expect("parses");
+    assert_eq!(exp.model_type, "qwen4_exp");
+    let moe = parse_config(&qwen4_moe_fixture()).expect("parses");
+    assert_eq!(moe.model_type, "qwen4_moe");
 }
 
 #[test]
@@ -206,7 +305,11 @@ fn parses_the_downloaded_checkpoint_config() {
     let dir = std::env::var("ATLAS_QWEN4_SNAPSHOT").expect("ATLAS_QWEN4_SNAPSHOT is set");
     let json = std::fs::read_to_string(format!("{dir}/config.json")).expect("config.json reads");
     let cfg = parse_config(&json).expect("checkpoint config parses");
-    assert_eq!(cfg.model_type, "qwen4_exp");
+    assert!(
+        matches!(cfg.model_type.as_str(), "qwen4_exp" | "qwen4_moe"),
+        "unexpected model type {}",
+        cfg.model_type
+    );
     assert_eq!(cfg.layer_types.len(), cfg.num_hidden_layers);
     assert!(cfg.qwen4_exp.is_some());
     let quant = cfg

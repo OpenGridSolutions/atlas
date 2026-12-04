@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Parser for the `qwen4_exp` family (Qwen3.8-Flash-Next).
+//! Parser for the `qwen4_exp` family: Qwen3.8-Flash-Next (`qwen4_exp`) and
+//! Qwen4 (`qwen4_moe`), which share one architecture.
 //!
 //! The text tower sits under `text_config`. On top of the Qwen3-Next
 //! building blocks (GDN layers, gated attention, MoE) it has several
@@ -77,10 +78,13 @@ impl Qwen4ExpConfig {
     }
 
     /// Bytes of index data per KV block of `kv_block_size` tokens and
-    /// attention layer: the raw key of every token followed by the index
-    /// key of every `indexer_compress_ratio` tokens, BF16.
-    pub fn index_block_bytes(&self, kv_block_size: usize) -> usize {
-        (kv_block_size + kv_block_size / self.indexer_compress_ratio) * self.indexer_head_dim * 2
+    /// attention layer: the BF16 raw keys of the one group of
+    /// `indexer_compress_ratio` tokens that is being filled, followed by the
+    /// index key of every such group — FP8 (`fp8_keys`) or BF16.
+    pub fn index_block_bytes(&self, kv_block_size: usize, fp8_keys: bool) -> usize {
+        let key_bytes = if fp8_keys { 1 } else { 2 };
+        let groups = kv_block_size / self.indexer_compress_ratio;
+        (self.indexer_compress_ratio * 2 + groups * key_bytes) * self.indexer_head_dim
     }
 
     /// Blocks a query selects through the indexer.
@@ -96,13 +100,16 @@ fn required_usize(text: &serde_json::Value, key: &str) -> Result<usize> {
         .with_context(|| format!("qwen4_exp text_config: missing or non-integer `{key}`"))
 }
 
-pub fn parse_qwen4_exp(raw: &serde_json::Value) -> Result<ModelConfig> {
+/// Parses a config of the family. `model_type` is the checkpoint's top-level
+/// model type; it stays the config's model type, because the kernel target
+/// and the server defaults are selected by it.
+pub fn parse_qwen4_exp(raw: &serde_json::Value, model_type: &str) -> Result<ModelConfig> {
     let text = raw
         .get("text_config")
         .context("qwen4_exp config missing text_config")?;
     let mut config: ModelConfig =
         serde_json::from_value(text.clone()).context("Failed to parse qwen4_exp text_config")?;
-    config.model_type = "qwen4_exp".to_string();
+    config.model_type = model_type.to_string();
     config.nested_config = true;
     config.attn_gated = true;
 
