@@ -58,6 +58,10 @@ sampling_per_mode = true
 # stay BF16: --kv-high-precision-layers N keeps the first and the last N of
 # the 10 attention layers at full precision (the deployment passes 3).
 default_kv_dtype = "nvfp4"
+# Speculative decoding (only with --speculative): 3 drafts per step from the
+# MTP head, the model card's recipe (vLLM num_speculative_tokens 3). Not yet
+# measured on GB10; docs/design/qwen4-moe-port.md §5f.
+default_num_drafts = 3
 
 # The native window is 1048576 tokens (config.json); the server caps every
 # session's window there. A session's window is the KV pool divided by

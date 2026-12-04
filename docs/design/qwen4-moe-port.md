@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B (`qwen4_moe`) in Atlas
 
-Stand: 2026-12-04 — Text läuft am Server: Volltest bestanden, Messwerte in
-§5d. Offen: MTP, Vision, getrenntes Tokenisieren, `/v1/models`-Vertrag (§5a),
-Schwächen aus §6. Ziel-Checkpoint:
+Stand: 2026-12-05 — Text läuft am Server: Volltest bestanden, Messwerte in
+§5d. `/v1/models`-Vertrag umgesetzt (§5a). MTP geschrieben und ohne Modell
+getestet, Prüfung am Server offen (§5f). Offen: Vision, Prefill über 2051
+Token, Schwächen aus §6. Ziel-Checkpoint:
 `RadixArk/Qwen4-35B-A3B-NVFP4` (Revision `7d83fac3`, 11 Shards, 43,6 GiB,
 124 267 Tensoren). Basismodell: `Qwen/Qwen4-35B-A3B` (Apache-2.0).
 
@@ -399,6 +400,91 @@ Risiken: stiller Zustandsfehler nach Ablehnung (N-Gramm-Verlauf), Host-Arbeit
 der N-Gramm-Zeilen im aufgezeichneten Graphen, Speicher für die
 Zwischenzustände. Aufwand: mehrere PRs; vor dem ersten Code braucht es den
 Schichtentest um einen Fall „Entwurf abgelehnt → Zustand wie ohne Entwurf“.
+
+## 5f. MTP: Umsetzung (2026-12-05)
+
+Ziel: exakt dieselbe Ausgabe-Verteilung wie ohne Spekulation (Temperatur 0
+und Sampling), auch im Denkabschnitt; je Anfrage abschaltbar
+(`"speculative": false`). Die Annahme-Regel (Entwurf mit p(Entwurf)
+behalten, sonst aus der Restverteilung ziehen) steckt in
+`scheduler/verify_sampled.rs` und gilt für alle Modelle.
+
+**Prüflauf.** Der Scheduler nimmt für die Familie immer den Weg mit freier
+Entwurfslänge (`step_verify_dflash`). Das Modell rechnet `[letztes Token,
+Entwürfe]` als einen Prefill-Abschnitt der Familie (`prefill_rows`) und gibt
+die Logits jeder Zeile aus. Der Prefill-Weg skaliert mit der Zeilenzahl
+(Experten-GEMM je belegtem Experten, Projektionen BF16 direkt gelesen).
+
+**Rücknahme.** Rücknahme brauchen nur der GDN-Zustand und der
+Faltungszustand samt N-Gramm-Verlauf (der liegt hinter dem Faltungszustand im
+selben Slot). KV-Cache, Index-Keys und der Ring der Roh-Keys werden nach
+Position geschrieben; jeder spätere Lauf über dieselbe Position überschreibt
+sie, bevor eine Anfrage sie liest. Vor dem Prüflauf wird der Zustand aller
+GDN-Schichten in einen Sicherungsplatz kopiert (≈ 62 MiB, einer für das
+Modell, weil nur eine Sitzung spekuliert). Sind alle Entwürfe angenommen,
+bleibt der Zustand; sonst wird er zurückkopiert und die angenommenen Token
+laufen noch einmal durch denselben Prefill-Weg. Der Zustand ist danach der
+eines Laufs, der nur die angenommenen Token gesehen hat (bis auf Rundung, wie
+jeder Wechsel zwischen Prefill- und Dekodierweg). Kosten bei Teil-Ablehnung:
+ein zweiter, kürzerer Lauf.
+
+**Kopf.** Eine Schicht vom Attention-Typ (`Qwen4ExpLayer`, gleicher Code wie
+die Hauptschichten, mit eigenem Endmischer), davor die Eingangs-Normen und
+Projektionen (`pre_fc_norm_*`, `fc_embedding`, `fc_hidden`, Gewicht 1 + w).
+Eingang eines Paares: Mehrstrom-Zustand des Hauptmodells an Position p (nach
+der letzten Schicht, vor dem Endmischer) und das Token an p + 1; Position des
+Paares = p (wie vLLM). Die Experten (BF16 im Checkpoint, 1,5 GiB) werden beim
+Laden nach NVFP4 quantisiert (≈ 0,45 GiB); das betrifft nur die
+Entwurfsqualität, nicht die Ausgabe. Alle `mtp.*`-Tensoren bleiben auf der
+Platte und werden nur mit `--speculative` gelesen; Arena und Snapshot ändern
+sich nicht.
+
+**KV des Kopfes.** Eine zusätzliche Attention-Ebene im gemeinsamen KV-Cache
+(gleiche Blocktabelle, Format = Standard-KV-Format), nur wenn der Kopf gebaut
+wird. Der Kopf rechnet seine Ebene für jedes Token mit, das das Hauptmodell
+verarbeitet (Prefill-Abschnitte, Dekodierschritte, angenommene Prüfzeilen);
+Entwurfsschritte schreiben vorläufig an den Positionen dahinter. Kosten: eine
+Schicht von 41 im Prefill und im Dekodieren, ≈ 4 % weniger Token im KV-Pool.
+
+**Weitere Änderungen.** Das erste Token nach dem Start der Spekulation wird
+wie im normalen Dekodierschritt gezogen (`process_seq_logits`: min_p, Seed,
+Logit-Bias, Logprobs); bisher fehlten min_p und Seed. Der Weg mit freier
+Entwurfslänge liefert Logprobs. Die Sperre im Denkabschnitt fällt. Die
+Speicher-Vorabrechnung des Servers reserviert für die Familie keine
+GDN-Zwischenzustände mehr (die Familie nutzt sie nicht).
+
+**Einstellungen.** `MODEL.toml` `default_num_drafts = 3`; gilt je Modell,
+auch nach einem Modellwechsel (der Scheduler übernimmt MTP-Schalter,
+Entwurfszahl und Durchsatz-Gate jetzt je Modell; bisher galten die Werte des
+Boot-Modells). Spekuliert wird nur mit `--speculative` und nur, solange eine
+Sitzung aktiv ist; das Durchsatz-Gate (`mtp_gate`) schaltet MTP ab, wenn der
+Prüflauf mehr kostet, als die Entwürfe sparen.
+
+**Code.** `kernels/gb10/common/qwen4_mtp.cu` (Eingangs-Normen, Zusammenführen),
+`layers/qwen4_exp/mtp.rs` (Kopf), `weight_loader/qwen4_exp/mtp.rs` (Laden,
+Quantisieren der Experten), `serial_draft.rs` (Schnittstelle Modell–Kopf),
+`model/serial_spec.rs` (Prüflauf, Rücknahme, Mitrechnen, Entwurfsschritte),
+`model/token_serial.rs` (`prefill_rows` mit Logits je Zeile),
+`scheduler/{mtp_step,verify_dflash_step}.rs`.
+
+**Speicher.** Kopf ≈ 0,1 GiB BF16 (Attention, Mixer, Projektionen) + ≈ 0,45 GiB
+NVFP4-Experten + ≈ 50 MiB Eingangs-Arbeitsspeicher + 62 MiB Sicherungsplatz,
+alles vor der KV-Budgetierung angelegt; die KV-Ebene des Kopfs geht vom Pool
+ab. Beim Laden werden 1,6 GiB `mtp.*` von der Platte gelesen und die 768
+Experten-Matrizen quantisiert (geschätzt wenige Sekunden je Load, nicht
+gemessen).
+
+**Grenzen.** Ein Checkpoint der Familie mit anderen `mtp.*`-Formaten
+(Flash-Next) baut keinen Kopf: der Bau bricht mit einer Warnung ab, der Server
+läuft ohne Spekulation (die schon hochgeladenen Tensoren bleiben bis zum
+Entladen belegt). Entwürfe sind greedy; die Blockauswahl des Indexers wird
+nicht über die Entwurfsschritte geteilt (vLLM teilt sie).
+
+**Prüfung (nach dem nächsten Neustart, `logs/spec_check.py`):** Logprobs je
+Position mit und ohne Spekulation (nur numerische Abweichung, keine Sprünge),
+Chi²-Test der Antwortanfänge bei Temperatur 1.0, Durchsatz, Annahmequote.
+Ohne Modell geprüft: Kompilieren, Paar-Rechnung und Proposer-Zustand
+(Unit-Tests), Kernel übersetzt (`nvcc -arch=sm_121`).
 
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
