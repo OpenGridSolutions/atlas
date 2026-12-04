@@ -436,3 +436,135 @@ extern "C" __global__ void moe_topk_softmax_batched(
         }
     }
 }
+
+// FP32-input variant of moe_topk_softmax_batched (N tokens).
+//
+// Identical algorithm, but reads gate_logits as f32: the router GEMM keeps
+// its FP32 accumulators, so two experts whose logits differ by less than a
+// BF16 step are ranked by their real values, as in the single-token
+// moe_topk_softmax_f32. The bf16 entry point above is left untouched.
+//
+// Grid: (N, 1, 1)   Block: (256, 1, 1)
+extern "C" __global__ void moe_topk_softmax_batched_f32(
+    const float* __restrict__ gate_logits,           // [N, num_experts] f32
+    unsigned int* __restrict__ expert_indices,       // [N, top_k]
+    float* __restrict__ expert_weights,              // [N, top_k]
+    unsigned int num_experts,
+    unsigned int top_k,
+    unsigned int normalize
+) {
+    __shared__ float s_vals[MAX_EXPERTS];
+    __shared__ float s_top_vals[MAX_TOP_K];
+    __shared__ unsigned int s_top_idxs[MAX_TOP_K];
+    __shared__ float s_warp_val[8];
+    __shared__ unsigned int s_warp_idx[8];
+
+    const unsigned int token = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp_id = tid / 32;
+    const unsigned int lane = tid % 32;
+    const unsigned int num_warps = BLOCK_SIZE / 32;
+
+    // Per-token pointer offsets
+    const float* my_gate = gate_logits + token * num_experts;
+    unsigned int* my_indices = expert_indices + token * top_k;
+    float* my_weights = expert_weights + token * top_k;
+
+    unsigned int actual_n = num_experts < MAX_EXPERTS ? num_experts : MAX_EXPERTS;
+    for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
+        s_vals[i] = my_gate[i];
+    }
+    for (unsigned int i = actual_n + tid; i < MAX_EXPERTS; i += BLOCK_SIZE) {
+        s_vals[i] = -1e30f;
+    }
+    __syncthreads();
+
+    // Phase 2: Parallel top-K
+    for (unsigned int t = 0; t < top_k && t < actual_n; t++) {
+        float local_max = -1e30f;
+        unsigned int local_idx = 0;
+        for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
+            float v = s_vals[i];
+            if (v > local_max) {
+                local_max = v;
+                local_idx = i;
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float other_val = __shfl_down_sync(0xFFFFFFFF, local_max, offset);
+            unsigned int other_idx = __shfl_down_sync(0xFFFFFFFF, local_idx, offset);
+            if (other_val > local_max) {
+                local_max = other_val;
+                local_idx = other_idx;
+            }
+        }
+        if (lane == 0) {
+            s_warp_val[warp_id] = local_max;
+            s_warp_idx[warp_id] = local_idx;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float best_val = s_warp_val[0];
+            unsigned int best_idx = s_warp_idx[0];
+            for (unsigned int w = 1; w < num_warps; w++) {
+                if (s_warp_val[w] > best_val) {
+                    best_val = s_warp_val[w];
+                    best_idx = s_warp_idx[w];
+                }
+            }
+            s_top_vals[t] = best_val;
+            s_top_idxs[t] = best_idx;
+            s_vals[best_idx] = -1e30f;
+        }
+        __syncthreads();
+    }
+
+    // Phase 3: Full softmax
+    float global_max = s_top_vals[0];
+    {
+        float local_sum = 0.0f;
+        for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
+            local_sum += __expf(s_vals[i] - global_max);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
+        }
+        if (lane == 0) s_warp_val[warp_id] = local_sum;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < num_warps; w++) {
+                total += s_warp_val[w];
+            }
+            for (unsigned int t = 0; t < top_k && t < actual_n; t++) {
+                total += __expf(s_top_vals[t] - global_max);
+            }
+            s_warp_val[0] = total;
+        }
+        __syncthreads();
+    }
+
+    float exp_sum = s_warp_val[0];
+    if (tid == 0) {
+        for (unsigned int t = 0; t < top_k && t < actual_n; t++) {
+            my_indices[t] = s_top_idxs[t];
+            float softmax_weight = __expf(s_top_vals[t] - global_max) / exp_sum;
+            if (normalize) {
+                s_top_vals[t] = softmax_weight;
+            } else {
+                my_weights[t] = softmax_weight;
+            }
+        }
+        if (normalize) {
+            float topk_sum = 0.0f;
+            for (unsigned int t = 0; t < top_k && t < actual_n; t++) {
+                topk_sum += s_top_vals[t];
+            }
+            for (unsigned int t = 0; t < top_k && t < actual_n; t++) {
+                my_weights[t] = s_top_vals[t] / topk_sum;
+            }
+        }
+    }
+}

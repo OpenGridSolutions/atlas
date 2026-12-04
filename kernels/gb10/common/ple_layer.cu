@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// N-gram embedding layer (PLE) of Qwen3.8-Flash-Next (model_type qwen4_exp).
+// N-gram embedding layer (PLE) of the qwen4_exp family (Qwen3.8-Flash-Next,
+// Qwen4).
 //
 // At one decoder layer the model adds hashed n-gram features to every
 // residual stream. Per token:
-//   e       = 16 table rows of 160 values, concatenated            [E = 2560]
+//   e       = 16 table rows, concatenated     [E = 2560 (NVFP4) or 2048 (FP8)]
 //   key     = key_proj(e)   [hc, H]      value = value_proj(e)     [H]
 //   k_n     = group_rmsnorm(key),  q_n = group_rmsnorm(streams)    weight (1 + w)
 //   d_s     = sum(k_n[s] * q_n[s]) / sqrt(H)
@@ -71,6 +72,23 @@ extern "C" __global__ void ple_decode_rows(
     for (unsigned int j = threadIdx.x; j < E; j += PLE_BLOCK) {
         const unsigned int nib = (r[j / 2] >> (4 * (j & 1))) & 0xF;
         o[j] = __float2bfloat16(ple_e2m1(nib) * ple_e4m3(s[j / 16]) * scale2);
+    }
+}
+
+// ── ple_decode_rows_fp8 ──
+// FP8 table rows -> BF16 embedding. A token's rows are `width` consecutive
+// E4M3 bytes (heads * head_dim):  v[j] = e4m3(byte_j) * scale
+// Grid: (T,1,1)  Block: (256,1,1).
+extern "C" __global__ void ple_decode_rows_fp8(
+    const unsigned char* __restrict__ rows, // [T, width]
+    __nv_bfloat16* __restrict__ emb,        // [T, width]
+    const unsigned int width,
+    const float scale
+) {
+    const unsigned char* r = rows + (size_t)blockIdx.x * width;
+    __nv_bfloat16* o = emb + (size_t)blockIdx.x * width;
+    for (unsigned int j = threadIdx.x; j < width; j += PLE_BLOCK) {
+        o[j] = __float2bfloat16(ple_e4m3(r[j]) * scale);
     }
 }
 

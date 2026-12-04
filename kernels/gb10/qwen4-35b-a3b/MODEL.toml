@@ -1,0 +1,63 @@
+# Qwen4-35B-A3B (model_type `qwen4_moe`): the architecture of
+# Qwen3.8-Flash-Next at a smaller size — 30 GDN + 10 sparse-attention layers
+# over 4 residual streams, 256-expert MoE (8 routed + 1 shared), hashed
+# n-gram embedding. Routed experts NVFP4, n-gram table FP8 (read from disk),
+# everything else BF16. See docs/design/qwen4-moe-port.md.
+[model]
+name = "Qwen4-35B-A3B"
+hf_id = "RadixArk/Qwen4-35B-A3B-NVFP4"
+
+# Sampling: the base model card (Qwen/Qwen4-35B-A3B). Thinking mode
+# 1.0 / 0.95 / 20; non-thinking mode 0.7 / 0.80 / 20 with
+# presence_penalty 1.5. min_p 0 and repetition_penalty 1.0 are the
+# server's values without an entry.
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[sampling.non_thinking]
+temperature = 0.7
+top_p = 0.80
+top_k = 20
+presence_penalty = 1.5
+
+[sampling.tools]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[[model_types]]
+model_type = "qwen4_moe"
+
+[behavior]
+# The model thinks by default; the level a request gets without naming one
+# is `high`, the template's own default
+# (tool_defaults.toml, [template_reasoning_effort.qwen4_moe]).
+thinking_default = true
+thinking_in_tools = true
+# The card allows up to 262144 reasoning tokens. The ceiling here bounds a
+# single answer's thinking; a request's `thinking.budget_tokens` wins below
+# it, `--max-thinking-budget` overrides it.
+max_thinking_budget = 16384
+enable_loop_watchdog = true
+# The model is trained for an NVFP4 KV cache (quantisation-aware training;
+# vLLM serves it with --kv-cache-dtype nvfp4). The boundary attention layers
+# stay BF16: --kv-high-precision-layers N keeps the first and the last N of
+# the 10 attention layers at full precision (the deployment passes 3).
+default_kv_dtype = "nvfp4"
+
+# The native window is 1048576 tokens (config.json); the server caps every
+# session's window there. A session's window is the KV pool divided by
+# `sessions`. Measured on GB10 (2026-12-04, 6 of 10 attention layers BF16,
+# the rest NVFP4, index keys FP8): KV pool 77.68 GiB = 5363424 tokens
+# (15.6 KB per token), the native window fits 5.11 times. With 4 sessions
+# (the smallest count the deployment accepts, --max-batch-size 4) every
+# session gets the full 1048576 tokens.
+[serving]
+sessions = 4
