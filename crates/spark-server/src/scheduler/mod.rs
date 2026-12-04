@@ -837,7 +837,6 @@ pub fn run(
                 step_self_spec(&*model, &mut active, num_drafts, &verify_ctx);
             } else if use_mtp
                 && active.len() == 1
-                && !active[0].inside_thinking
                 && !active[0].suppress_tool_call
                 && !active[0].disable_mtp
             {

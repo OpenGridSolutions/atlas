@@ -55,51 +55,28 @@ pub fn step_mtp(
                 continue;
             }
         };
-        // Build the seq's configured penalties (rep/presence/frequency/LZ/DRY)
-        // so the MTP bootstrap token sees the SAME penalties+history the
-        // non-MTP path applies — the root-cause fix for repetition_penalty /
-        // dry_multiplier never reaching MTP-emitted tokens. Cloned before the
-        // mutable `grammar_state` borrow to satisfy the borrow checker.
-        let penalties = crate::scheduler::sample_step::penalty_params_for(
-            a,
-            crate::scheduler::sample_step::PositionKind::Verify,
-            0.0,
-            None,
-            Vec::new(),
-        );
-        // #192: same per-tool-call-segment scoping as the main pipeline
-        // (`penalty_history_scope`) so MTP bootstrap tokens see the identical
-        // penalty landscape.
-        let history = crate::scheduler::sample_step::penalty_history_scope(
-            &a.output_tokens,
-            a.tool_call_end_token,
-        )
-        .to_vec();
-        let tok = match sample_token_with_grammar(
+        // Sampled exactly as a plain decode step samples (logits pipeline,
+        // penalties, temperature / top-k / top-p / min-p, per-token seed,
+        // logprobs): the bootstrap token must not change the distribution.
+        let logits_fp32 = model.decode_logits_fp32();
+        let (vocab, elem) = (model.vocab_size(), if logits_fp32 { 4 } else { 2 });
+        let mut buf = vec![0u8; vocab * elem];
+        if let Err(e) = model.copy_logits_to_host(logits, &mut buf) {
+            tracing::error!("bootstrap copy_logits_to_host: {e:#}");
+            a.finished = true;
+            continue;
+        }
+        let (tok, lp) = crate::scheduler::decode_logits_seq::process_seq_logits(
             model,
-            logits,
-            a.temperature,
-            a.top_k,
-            a.top_p,
-            &[],
-            a.grammar_state.as_mut(),
-            &penalties,
-            &history,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("bootstrap sample error: {e:#}");
-                a.finished = true;
-                continue;
-            }
-        };
-
-        // Extract logprobs from bootstrap decode logits (single position).
-        let lp = if let Some(k) = a.top_logprobs {
-            extract_single_logprobs(model, logits, tok, k)
-        } else {
-            None
-        };
+            a,
+            &buf,
+            0,
+            vocab,
+            elem,
+            logits_fp32,
+            verify_ctx,
+            false,
+        );
 
         emit_token(a, tok, lp);
         if a.finished {
@@ -180,7 +157,7 @@ pub fn step_mtp(
         // K=4 cleanly, so γ-block verify routes through `step_verify_dflash`.
         // MTP keeps using the existing graphed paths; this dispatch is purely
         // additive.
-        if drafts.len() >= 4 {
+        if drafts.len() >= 4 || model.verifies_drafts_of_any_length() {
             step_verify_dflash(model, a, &drafts, num_drafts, verify_ctx);
         } else if num_drafts >= 3 && drafts.len() >= 3 {
             step_verify_k4(model, a, &drafts, num_drafts, verify_ctx);

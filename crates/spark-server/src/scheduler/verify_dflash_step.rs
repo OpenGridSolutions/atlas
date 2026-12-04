@@ -109,9 +109,16 @@ pub fn step_verify_dflash(
         }
     }
 
+    // Logprobs of the emitted positions (read before any later forward
+    // reuses the logits buffer).
+    let lps = match a.top_logprobs {
+        Some(k) => extract_verify_logprobs(model, &verified, k),
+        None => Vec::new(),
+    };
+
     // Emit accepted drafts.
     for i in 0..num_accepted {
-        emit_token(a, drafts[i], None);
+        emit_token(a, drafts[i], lps.get(i).cloned());
         if a.finished {
             return;
         }
@@ -122,7 +129,7 @@ pub fn step_verify_dflash(
     let bonus_idx = num_accepted;
     if bonus_idx < verified.len() {
         let bonus = verified[bonus_idx];
-        emit_token(a, bonus, None);
+        emit_token(a, bonus, lps.get(bonus_idx).cloned());
         if a.finished {
             return;
         }
@@ -140,8 +147,8 @@ pub fn step_verify_dflash(
         ])
         .inc();
 
-    tracing::info!(
-        "DFLASH K=γ verify: γ={} accepted={}/{} ({:.0}%) seq_len={}",
+    tracing::debug!(
+        "K=γ verify: γ={} accepted={}/{} ({:.0}%) seq_len={}",
         drafts.len(),
         num_accepted,
         drafts.len(),
@@ -179,8 +186,14 @@ pub fn step_verify_dflash(
         tracing::error!("trim_proposer_state: {e:#}");
     }
 
-    // Re-propose for next step.
+    // Re-propose for next step. Under a grammar one draft only, as in the
+    // bootstrap step (step_mtp, BUG#4): later drafts are not masked.
     let _mtp_grammar_mask = mtp_grammar_mask_for(a);
+    let num_drafts = if a.grammar_state.is_some() {
+        1
+    } else {
+        num_drafts
+    };
     match model.run_mtp_propose_multi(
         a.last_token,
         a.seq.seq_len,
