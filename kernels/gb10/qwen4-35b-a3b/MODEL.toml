@@ -9,28 +9,33 @@ hf_id = "RadixArk/Qwen4-35B-A3B-NVFP4"
 
 # Sampling: the base model card (Qwen/Qwen4-35B-A3B). Thinking mode
 # 1.0 / 0.95 / 20; non-thinking mode 0.7 / 0.80 / 20 with
-# presence_penalty 1.5. min_p 0 and repetition_penalty 1.0 are the
+# presence_penalty 1.5; min_p 0.0 in both modes (the server default of
+# 0.08 does not apply to this model). repetition_penalty 1.0 is the
 # server's values without an entry.
 [sampling.thinking_text]
 temperature = 1.0
 top_p = 0.95
 top_k = 20
+min_p = 0.0
 
 [sampling.thinking_coding]
 temperature = 1.0
 top_p = 0.95
 top_k = 20
+min_p = 0.0
 
 [sampling.non_thinking]
 temperature = 0.7
 top_p = 0.80
 top_k = 20
 presence_penalty = 1.5
+min_p = 0.0
 
 [sampling.tools]
 temperature = 1.0
 top_p = 0.95
 top_k = 20
+min_p = 0.0
 
 [[model_types]]
 model_type = "qwen4_moe"

@@ -68,8 +68,9 @@ Modelle außerhalb der Arena (Whisper, Bildgenerierung) haben nur `id`,
 - **Ohne `max_tokens`** darf das Modell bis zum Ende seines Fensters
   schreiben. Wer kürzere Antworten braucht, setzt `max_tokens`.
 - **Sampling ohne Angabe** folgt `default_parameters` bzw. dem Modus in
-  `atlas.sampling` (z. B. Qwen4 ohne Denken: 0.7 / 0.8 / 20,
-  `presence_penalty` 1.5).
+  `atlas.sampling` (z. B. Qwen4 ohne Denken: 0.7 / 0.8 / 20, `min_p` 0.0,
+  `presence_penalty` 1.5). Modelle ohne Kartenwerte je Modus nutzen
+  `generation_config.json` und den Server-Standard `min_p` 0.08.
 
 ## 4. Beispiel (Qwen4, nicht geladen, gekürzt)
 

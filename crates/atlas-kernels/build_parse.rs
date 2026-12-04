@@ -128,6 +128,7 @@ pub(super) fn parse_sampling_presets(
                     .get("lz_penalty")
                     .and_then(|t| t.as_float())
                     .unwrap_or(0.0) as f32,
+                min_p: v.get("min_p").and_then(|t| t.as_float()).map(|m| m as f32),
             },
             None => SamplingCat::default(),
         }

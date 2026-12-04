@@ -95,7 +95,10 @@ pub fn build(
             temperature,
             top_p,
             top_k,
-            min_p: defaults.min_p,
+            min_p: match (per_mode, preset.min_p) {
+                (true, Some(card)) => card,
+                _ => defaults.min_p,
+            },
             presence_penalty: preset.presence_penalty,
             frequency_penalty: preset.frequency_penalty,
             repetition_penalty: preset.repetition_penalty,

@@ -147,10 +147,14 @@ pub(super) fn build_sampling(
     } else {
         req.top_n_sigma.unwrap_or(rt.default_top_n_sigma)
     };
+    let default_min_p = match (rt.behavior.sampling_per_mode, preset.min_p) {
+        (true, Some(card)) => card,
+        _ => rt.default_min_p,
+    };
     let min_p = if force_temp_zero {
         0.0
     } else {
-        req.min_p.unwrap_or(rt.default_min_p)
+        req.min_p.unwrap_or(default_min_p)
     };
     let repetition_penalty = if force_temp_zero {
         1.0
