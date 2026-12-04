@@ -46,6 +46,7 @@ mod verify_k2_step;
 mod verify_k3_step;
 mod verify_k4_step;
 mod verify_pipeline_helper;
+mod verify_sampled;
 
 use confidence::*;
 use decode_logits_content::*;

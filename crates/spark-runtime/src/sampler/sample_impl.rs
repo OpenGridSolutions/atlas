@@ -83,6 +83,24 @@ impl Distribution {
     }
 }
 
+/// Two uniform numbers in [0, 1) for one speculative verification
+/// (`Distribution::verify_draft`): from `seed` when the request has one,
+/// else from the thread RNG.
+pub fn uniform_pair(seed: Option<u64>) -> (f32, f32) {
+    use rand::Rng;
+    match seed {
+        Some(s) => {
+            use rand::SeedableRng;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(s ^ 0x5DEE_CE66_D1CE_4E5B);
+            (rng.r#gen::<f32>(), rng.r#gen::<f32>())
+        }
+        None => {
+            let mut rng = rand::thread_rng();
+            (rng.r#gen::<f32>(), rng.r#gen::<f32>())
+        }
+    }
+}
+
 /// Core sampling pipeline with explicit seed control.
 /// `seed` overrides the RNG for deterministic sampling. None = thread_rng.
 pub fn sample_with_params_seeded(

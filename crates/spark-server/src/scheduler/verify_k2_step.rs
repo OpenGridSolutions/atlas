@@ -115,9 +115,10 @@ pub fn step_verify_k2(
     // (~0.8ms for 256k vocab × K=2); not graph-captured. Acceptance
     // is decided against the *processed* argmax, not the raw GPU
     // argmax — the pipeline is what would have run if MTP were off.
-    let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+    let processed = crate::scheduler::verify_sampled::verify_tokens(
         model,
         &[v0_argmax, v1_argmax],
+        drafts,
         a,
         verify_ctx,
     );

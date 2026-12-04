@@ -60,9 +60,10 @@ pub fn step_verify_dflash(
     // `[tokens.len(), vocab]` BF16 into `logits_buffer`; the helper
     // reads it back, dequant + 8-stage pipeline + argmax per slot.
     // Fail-safe falls back to the raw GPU argmax on D2H failure.
-    let verified = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+    let verified = crate::scheduler::verify_sampled::verify_tokens(
         model,
         &verified_argmax,
+        drafts,
         a,
         verify_ctx,
     );

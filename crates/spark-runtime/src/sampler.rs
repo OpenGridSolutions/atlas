@@ -455,6 +455,7 @@ pub fn apply_penalties_and_bias(
 mod sample_impl;
 pub use sample_impl::{
     Distribution, sample_with_params_history, sample_with_params_seeded, sampling_distribution,
+    uniform_pair,
 };
 
 /// Convenience wrapper: sample without token history (no repetition penalty).

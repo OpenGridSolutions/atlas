@@ -106,9 +106,10 @@ pub fn step_self_spec(
     // the helper copies it D2H and applies the same 8-stage pipeline
     // used in the non-MTP path. Falls back to the raw argmax on D2H
     // failure (see helper).
-    let verified = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+    let verified = crate::scheduler::verify_sampled::verify_tokens(
         model,
         &verified_argmax,
+        &draft_tokens,
         a,
         verify_ctx,
     );
@@ -281,9 +282,10 @@ pub fn step_ngram_verify(
     // tokens escape mid-word / forced-think-end / pin-to-tool-call /
     // grammar masks — see `verify_pipeline_helper` for the root-
     // cause analysis.
-    let processed = crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+    let processed = crate::scheduler::verify_sampled::verify_tokens(
         model,
         &[v0_argmax, v1_argmax],
+        drafts,
         a,
         verify_ctx,
     );
