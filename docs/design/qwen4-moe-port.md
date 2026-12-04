@@ -469,7 +469,8 @@ Quantisieren der Experten), `serial_draft.rs` (Schnittstelle Modell–Kopf),
 
 **Speicher.** Kopf ≈ 0,1 GiB BF16 (Attention, Mixer, Projektionen) + ≈ 0,45 GiB
 NVFP4-Experten + ≈ 50 MiB Eingangs-Arbeitsspeicher + 62 MiB Sicherungsplatz,
-alles vor der KV-Budgetierung angelegt; die KV-Ebene des Kopfs geht vom Pool
+alles vor der KV-Budgetierung angelegt (dazu 248 MiB Plätze je Token statt
+des Sicherungsplatzes und ≈ 0,29 GiB NVFP4-Entwurfs-LM-Kopf); die KV-Ebene des Kopfs geht vom Pool
 ab. Beim Laden werden 1,6 GiB `mtp.*` von der Platte gelesen und die 768
 Experten-Matrizen quantisiert (geschätzt wenige Sekunden je Load, nicht
 gemessen).
@@ -479,6 +480,25 @@ gemessen).
 läuft ohne Spekulation (die schon hochgeladenen Tensoren bleiben bis zum
 Entladen belegt). Entwürfe sind greedy; die Blockauswahl des Indexers wird
 nicht über die Entwurfsschritte geteilt (vLLM teilt sie).
+
+**Erste Messung am Server und Optimierung (2026-12-05).** Mit dem
+Prefill-Weg kostete ein Spekulationsschritt 336 ms gegen 48 ms je
+Dekodierschritt; das Durchsatz-Gate schaltete MTP ab. Die Zeitmessung je
+Teilschritt (`ATLAS_QWEN4_STAGE_TIMING=1`, `examples/qwen4_prefill_timing`,
+4 Schichten) zeigte: 4 Token über den Prefill-Weg 19,9 ms gegen 4,1 ms für
+einen Dekodierschritt, davon Mixer 36 %, gruppierter Experten-GEMM 33 %
+(die Kachel-GEMMs sind für 64 Zeilen gebaut). Umgesetzt:
+
+| Änderung | Wirkung (4 Schichten) |
+|---|---|
+| Abschnitte bis 4 Token: jede Gewichtszeile einmal gelesen (`qwen4_rows.cu`: BF16-GEMV für bis zu 4 Zeilen; Experten je (Token, Experte) im Dekodier-Kernel) | Prüflauf 19,9 → 3,6 ms (Dekodierschritt 3,2 ms) |
+| GDN in solchen Abschnitten Token für Token mit den Dekodier-Kernels; Zustand nach jedem Token in Plätze der Sitzung (4 × 62 MiB) | Teil-Ablehnung übernimmt den Platz, kein zweiter Lauf (Test: bitgleich, `qwen4_verify_rows_microtest`) |
+| Entwurfsschritte über eine NVFP4-Kopie des BF16-LM-Kopfs | ≈ 0,29 statt 1 GB je Entwurfsschritt |
+| N-Gramm-Zeilen eines Prefill-Abschnitts vor dem Hochladen der Metadaten lesen | Lesen überlappt den vorigen Abschnitt (bisher 276 ms je 512 Token mit wartender GPU) |
+
+Nicht umgesetzt: CUDA-Graph für den Prüflauf (der Attention-Prefill bekommt
+Positionen als feste Kernel-Argumente), geteilte Indexer-Auswahl über die
+Entwurfsschritte (nur Trefferquote ab ≈ 8000 Token).
 
 **Prüfung (nach dem nächsten Neustart, `logs/spec_check.py`):** Logprobs je
 Position mit und ohne Spekulation (nur numerische Abweichung, keine Sprünge),
