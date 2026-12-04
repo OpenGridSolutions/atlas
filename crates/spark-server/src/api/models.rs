@@ -44,8 +44,9 @@ const GENERATIVE_PARAMETERS: [&str; 15] = [
 ];
 
 /// Atlas request fields beyond OpenRouter's vocabulary.
-const ATLAS_PARAMETERS: [&str; 6] = [
+const ATLAS_PARAMETERS: [&str; 7] = [
     "max_completion_tokens",
+    "speculative",
     "top_n_sigma",
     "reasoning_effort",
     "chat_template_kwargs",
@@ -186,7 +187,10 @@ fn atlas_block(card: &ModelCard, loaded: bool, window: Option<usize>) -> Value {
         "tool_choice": ["auto", "none", "required", "function"],
         "parallel_tool_calls": false,
     });
-    block["speculative"] = json!({ "available": card.speculative });
+    block["speculative"] = json!({
+        "available": card.speculative,
+        "request_field": "speculative",
+    });
     block
 }
 

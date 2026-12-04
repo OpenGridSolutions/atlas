@@ -47,7 +47,7 @@ was es dort nicht gibt, steht im Block `atlas`.
 | `max_tokens_default` | `rest_of_context`: ohne `max_tokens` gilt das restliche Fenster. |
 | `reasoning` | Schalter (`chat_template_kwargs.enable_thinking`, `reasoning.effort: "none"`), ob Stufen die Vorlage ändern, wann Denken erzwungen endet. |
 | `tools` | `supported`, `parser`, erlaubte `tool_choice`, `parallel_tool_calls` (immer `false`: ein Aufruf je Antwort). |
-| `speculative.available` | Spekulatives Dekodieren (MTP) ist für das Modell gebaut. Der Schalter je Anfrage folgt mit MTP. |
+| `speculative.available` / `.request_field` | Spekulatives Dekodieren (MTP) ist für das Modell gebaut; mit `"speculative": false` in der Anfrage schaltet der Client es für diese Anfrage ab (ohne Angabe: an, wo verfügbar). |
 
 Modelle außerhalb der Arena (Whisper, Bildgenerierung) haben nur `id`,
 `endpoints` und `atlas.category`.

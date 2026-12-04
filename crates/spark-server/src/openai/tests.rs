@@ -411,3 +411,17 @@ fn absent_max_tokens_means_no_client_limit() {
     .expect("valid chat request");
     assert_eq!((req.max_tokens, req.output_tokens_estimate()), (300, 300));
 }
+
+#[test]
+fn speculation_is_allowed_unless_the_request_turns_it_off() {
+    assert!(empty_chat_request().speculation_allowed());
+    for (value, allowed) in [(true, true), (false, false)] {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "speculative": value,
+        }))
+        .expect("valid chat request");
+        assert_eq!(req.speculation_allowed(), allowed);
+    }
+}

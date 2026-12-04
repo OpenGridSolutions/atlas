@@ -74,6 +74,7 @@ fn a_text_only_thinking_model_reports_what_it_takes_and_its_defaults() {
         serde_json::Value::Null
     );
     assert_eq!(v["atlas"]["speculative"]["available"], false);
+    assert_eq!(v["atlas"]["speculative"]["request_field"], "speculative");
 }
 
 #[test]

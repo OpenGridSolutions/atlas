@@ -114,6 +114,7 @@ pub(super) async fn dispatch_streaming(
         req_metadata,
         ctx_for_stream,
         dump_seq,
+        !req.speculation_allowed(),
     )
     .await
     {

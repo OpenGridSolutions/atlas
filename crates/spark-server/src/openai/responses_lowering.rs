@@ -151,6 +151,7 @@ pub fn lower_responses_to_chat(
         model: r.model,
         messages,
         max_tokens: r.max_output_tokens.unwrap_or_else(default_max_tokens),
+        speculative: None,
         temperature: r.temperature,
         top_k: None,
         top_p: r.top_p,

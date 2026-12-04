@@ -86,6 +86,7 @@ pub(crate) async fn chat_completions_stream(
     req_metadata: Option<std::collections::HashMap<String, String>>,
     req_ctx: Option<crate::rate_limiter::RequestContext>,
     dump_seq: Option<u64>,
+    disable_mtp: bool,
 ) -> Result<Response, (StatusCode, String)> {
     // service_tier + metadata are request echoes only; the chat-completion-
     // chunk schema doesn't carry them, but we surface them via the final
@@ -144,7 +145,7 @@ pub(crate) async fn chat_completions_stream(
         require_tool_call: tool_choice_required,
         tools_present: tools_active,
         suppress_tool_call,
-        disable_mtp: false,
+        disable_mtp,
         grammar_spec,
         seed,
         top_logprobs,

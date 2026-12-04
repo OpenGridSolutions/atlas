@@ -67,6 +67,11 @@ pub struct ChatCompletionRequest {
     /// `max_thinking_tokens` is accepted as an alias — it's the intuitive
     /// name several clients send, and silently dropping it left the budget
     /// unenforced (reasoning ran unbounded). See community report 2026-06.
+    /// `false` turns speculative decoding (MTP, draft heads) off for this
+    /// request; absent or `true`: used where the model has a draft head
+    /// (`GET /v1/models` → `atlas.speculative.available`).
+    #[serde(default)]
+    pub speculative: Option<bool>,
     #[serde(default, alias = "max_thinking_tokens")]
     pub thinking_token_budget: Option<u32>,
     /// Per-request override for the vLLM-anchored token-loop detector
@@ -342,6 +347,12 @@ impl ChatCompletionRequest {
         } else {
             self.max_tokens
         }
+    }
+
+    /// Speculative decoding may serve this request (`"speculative": false`
+    /// turns it off; absent or `true`: on where the model has a draft head).
+    pub fn speculation_allowed(&self) -> bool {
+        self.speculative != Some(false)
     }
 
     pub fn thinking_explicitly_requested(&self) -> bool {
