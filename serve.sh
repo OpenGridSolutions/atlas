@@ -49,7 +49,8 @@ export ATLAS_PRESEED_GENERATIVE="${ATLAS_PRESEED_GENERATIVE:-[
   \"vincentzed-hf/Qwen3-Coder-Next-NVFP4\",
   \"Qwen/Qwen3-VL-30B-A3B-Instruct-FP8\",
   \"nvidia/Qwen3.8-27B-NVFP4\",
-  \"nvidia/Qwen3.8-Flash-Next-FP4-Local\"
+  \"nvidia/Qwen3.8-Flash-Next-FP4-Local\",
+  \"RadixArk/Qwen4-35B-A3B-NVFP4\"
 ]}"
 export ATLAS_PRESEED_EMBED="${ATLAS_PRESEED_EMBED:-[
   \"Qwen/Qwen3-Embedding-8B\",
