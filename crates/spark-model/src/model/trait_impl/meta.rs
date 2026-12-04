@@ -107,7 +107,9 @@ impl TransformerModel {
         self.ssm_pool.zero_slot(slot, self.gpu.as_ref(), stream)?;
         // Ensure zero completes before any prefill kernels touch this slot.
         self.gpu.synchronize(stream)?;
-        let has_mtp = self.proposer.is_some() || self.self_speculative;
+        // The pool's own flag: a token-serial draft head has a proposer but
+        // no checkpoint or intermediate pools (it keeps its own backup).
+        let has_mtp = self.ssm_pool.has_mtp;
 
         // Build layer states: SSM layers point into the pool (fixed addresses),
         // attention layers use their own alloc_state (EmptyLayerState).
