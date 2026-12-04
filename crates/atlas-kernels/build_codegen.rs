@@ -166,6 +166,7 @@ pub(super) fn generate_target_ptx_rs(
              \x20               enable_loop_watchdog: {},\n\
              \x20               min_p_floor: {:?},\n\
              \x20               temperature_max: {:?},\n\
+             \x20               sampling_per_mode: {},\n\
              \x20               think_loop_min_repeats: {},\n\
              \x20               think_loop_scan_window: {},\n\
              \x20               confidence_early_stop: {},\n\
@@ -203,6 +204,7 @@ pub(super) fn generate_target_ptx_rs(
             target.behavior_enable_loop_watchdog,
             target.behavior_min_p_floor,
             target.behavior_temperature_max,
+            target.behavior_sampling_per_mode,
             target.behavior_think_loop_min_repeats,
             target.behavior_think_loop_scan_window,
             target.behavior_confidence_early_stop,

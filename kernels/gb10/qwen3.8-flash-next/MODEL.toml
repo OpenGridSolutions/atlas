@@ -38,6 +38,10 @@ model_type = "qwen4_exp"
 # thinking that never terminates, so the budget is capped and the loop
 # watchdog stays on.
 enable_loop_watchdog = true
+# Temperature, top_p and top_k come from the [sampling.*] sections per
+# mode (the model card gives values for thinking and for no thinking),
+# not from generation_config.json, which holds the thinking values only.
+sampling_per_mode = true
 thinking_default = true
 thinking_in_tools = true
 max_thinking_budget = 4096

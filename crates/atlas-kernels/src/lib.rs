@@ -192,6 +192,11 @@ pub struct ModelBehavior {
     /// AFTER resolution — defense-in-depth net against a client sending a high
     /// temperature; min_p_floor is the dominant lever. Set in MODEL.toml.
     pub temperature_max: f32,
+    /// Default temperature, top_p and top_k per mode from the `[sampling.*]`
+    /// sections (thinking -> `thinking_text`, no thinking -> `non_thinking`)
+    /// instead of `generation_config.json`, for models whose card gives
+    /// values per mode. Set in MODEL.toml `[behavior] sampling_per_mode`.
+    pub sampling_per_mode: bool,
     /// Thinking-loop watchdog: substring-occurrence count that trips a
     /// forced `</think>`. Default 3 (historical `THINK_LOOP_MIN_REPEATS`).
     pub think_loop_min_repeats: u32,
@@ -296,6 +301,7 @@ impl Default for ModelBehavior {
             enable_loop_watchdog: false,
             min_p_floor: 0.0,
             temperature_max: 0.0,
+            sampling_per_mode: false,
             think_loop_min_repeats: 3,
             think_loop_scan_window: 160,
             confidence_early_stop: true,

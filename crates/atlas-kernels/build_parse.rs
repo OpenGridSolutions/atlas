@@ -158,6 +158,7 @@ pub(super) struct ParsedBehavior {
     pub enable_loop_watchdog: bool,
     pub min_p_floor: f32,
     pub temperature_max: f32,
+    pub sampling_per_mode: bool,
     pub think_loop_min_repeats: u32,
     pub think_loop_scan_window: u32,
     pub confidence_early_stop: bool,
@@ -187,6 +188,7 @@ impl Default for ParsedBehavior {
             enable_loop_watchdog: false,
             min_p_floor: 0.0,
             temperature_max: 0.0,
+            sampling_per_mode: false,
             think_loop_min_repeats: 3,
             think_loop_scan_window: 160,
             confidence_early_stop: true,
@@ -272,6 +274,10 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.get("temperature_max"))
         .and_then(|v| v.as_float())
         .unwrap_or(0.0) as f32;
+    let sampling_per_mode = b
+        .and_then(|v| v.get("sampling_per_mode"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let think_loop_min_repeats = b
         .and_then(|v| v.get("think_loop_min_repeats"))
         .and_then(|v| v.as_integer())
@@ -340,6 +346,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         enable_loop_watchdog,
         min_p_floor,
         temperature_max,
+        sampling_per_mode,
         think_loop_min_repeats,
         think_loop_scan_window,
         confidence_early_stop,

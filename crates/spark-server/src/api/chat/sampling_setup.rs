@@ -59,6 +59,38 @@ fn tool_choice_required_for_parser(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)]
+/// The `[sampling.*]` preset for a request. Normally tools, then thinking,
+/// then no thinking. A model with `sampling_per_mode` follows its card,
+/// which gives values for thinking and no thinking only: the thinking state
+/// decides, tools or not.
+pub(crate) fn select_preset<'a>(
+    rt: &'a ModelRuntime,
+    enable_thinking: bool,
+    tools_active: bool,
+) -> &'a atlas_kernels::SamplingCategory {
+    select_preset_from(
+        &rt.sampling_presets,
+        rt.behavior.sampling_per_mode,
+        enable_thinking,
+        tools_active,
+    )
+}
+
+pub(crate) fn select_preset_from(
+    presets: &atlas_kernels::SamplingPresets,
+    per_mode: bool,
+    enable_thinking: bool,
+    tools_active: bool,
+) -> &atlas_kernels::SamplingCategory {
+    if tools_active && !per_mode {
+        &presets.tools
+    } else if enable_thinking {
+        &presets.thinking_text
+    } else {
+        &presets.non_thinking
+    }
+}
+
 pub(super) fn build_sampling(
     state: &Arc<AppState>,
     rt: &ModelRuntime,
@@ -68,14 +100,7 @@ pub(super) fn build_sampling(
     suppress_tool_call: bool,
     tool_call_repeat_count: usize,
 ) -> Result<SamplingSetup, Response> {
-    // Preset selection.
-    let preset = if tools_active {
-        &rt.sampling_presets.tools
-    } else if enable_thinking {
-        &rt.sampling_presets.thinking_text
-    } else {
-        &rt.sampling_presets.non_thinking
-    };
+    let preset = select_preset(rt, enable_thinking, tools_active);
     // ATLAS_FORCE_TEMP_ZERO=1 — diagnostic override that forces fully greedy
     // deterministic decoding, ignoring client params AND MODEL.toml presets.
     // Used for layer-by-layer cosine comparison against vLLM (same env-var
@@ -95,20 +120,27 @@ pub(super) fn build_sampling(
     // tool" far more consistently. The selected preset still drives the
     // penalties below (generation_config doesn't define those); min_p and
     // top_n_sigma already default to generation_config.
+    // A model whose card gives values per mode (`[behavior]
+    // sampling_per_mode`) takes them from the selected preset instead.
+    let (default_temperature, default_top_k, default_top_p) = if rt.behavior.sampling_per_mode {
+        (preset.temperature, preset.top_k, preset.top_p)
+    } else {
+        (rt.default_temperature, rt.default_top_k, rt.default_top_p)
+    };
     let temperature = if force_temp_zero {
         0.0
     } else {
-        req.temperature.unwrap_or(rt.default_temperature)
+        req.temperature.unwrap_or(default_temperature)
     };
     let top_k = if force_temp_zero {
         0
     } else {
-        req.top_k.unwrap_or(rt.default_top_k)
+        req.top_k.unwrap_or(default_top_k)
     };
     let top_p = if force_temp_zero {
         1.0
     } else {
-        req.top_p.unwrap_or(rt.default_top_p)
+        req.top_p.unwrap_or(default_top_p)
     };
     let top_n_sigma = if force_temp_zero {
         0.0
@@ -403,5 +435,39 @@ mod tests {
             None,
             Some("bare_json")
         ));
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::select_preset_from;
+    use atlas_kernels::{SamplingCategory, SamplingPresets};
+
+    fn presets() -> SamplingPresets {
+        let mut p = SamplingPresets::default();
+        let set = |c: &mut SamplingCategory, t: f32| c.temperature = t;
+        set(&mut p.thinking_text, 1.0);
+        set(&mut p.thinking_coding, 0.6);
+        set(&mut p.non_thinking, 0.7);
+        set(&mut p.tools, 0.5);
+        p
+    }
+
+    #[test]
+    fn per_mode_models_follow_the_thinking_state_with_or_without_tools() {
+        let p = presets();
+        for tools in [false, true] {
+            assert_eq!(select_preset_from(&p, true, true, tools).temperature, 1.0);
+            assert_eq!(select_preset_from(&p, true, false, tools).temperature, 0.7);
+        }
+    }
+
+    #[test]
+    fn other_models_keep_tools_then_thinking_then_no_thinking() {
+        let p = presets();
+        assert_eq!(select_preset_from(&p, false, true, true).temperature, 0.5);
+        assert_eq!(select_preset_from(&p, false, false, true).temperature, 0.5);
+        assert_eq!(select_preset_from(&p, false, true, false).temperature, 1.0);
+        assert_eq!(select_preset_from(&p, false, false, false).temperature, 0.7);
     }
 }

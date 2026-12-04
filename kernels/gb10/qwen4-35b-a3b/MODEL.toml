@@ -46,6 +46,10 @@ thinking_in_tools = true
 # it, `--max-thinking-budget` overrides it.
 max_thinking_budget = 16384
 enable_loop_watchdog = true
+# Temperature, top_p and top_k come from the [sampling.*] sections per
+# mode (the model card gives values for thinking and for no thinking),
+# not from generation_config.json, which holds the thinking values only.
+sampling_per_mode = true
 # The model is trained for an NVFP4 KV cache (quantisation-aware training;
 # vLLM serves it with --kv-cache-dtype nvfp4). The boundary attention layers
 # stay BF16: --kv-high-precision-layers N keeps the first and the last N of
