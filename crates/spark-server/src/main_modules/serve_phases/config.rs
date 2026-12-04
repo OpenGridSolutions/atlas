@@ -121,15 +121,30 @@ pub(crate) fn apply_model_default_num_drafts(
     args: &mut cli::ServeArgs,
     ptx_set: &atlas_kernels::TargetPtxSet,
 ) {
-    if ptx_set.behavior.default_num_drafts > 0 && args.num_drafts == 1 {
-        let model_default = ptx_set.behavior.default_num_drafts as usize;
-        if model_default != args.num_drafts {
-            tracing::info!(
-                "num_drafts: using MODEL.toml default_num_drafts={} (K={}) — pass --num-drafts to override",
-                model_default,
-                model_default + 1,
-            );
-            args.num_drafts = model_default;
-        }
+    let n = num_drafts_for(args, ptx_set);
+    if n != args.num_drafts {
+        tracing::info!(
+            "num_drafts: using MODEL.toml default_num_drafts={n} (K={}) — pass --num-drafts to override",
+            n + 1,
+        );
+        args.num_drafts = n;
+    }
+}
+
+/// Drafts per speculative step for the model of `ptx_set`: its MODEL.toml
+/// `default_num_drafts` unless `--num-drafts` was given (any value but the
+/// CLI default 1); DFlash drafts its block length minus one.
+pub(crate) fn num_drafts_for(
+    args: &cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+) -> usize {
+    if args.dflash {
+        return args.dflash_gamma.saturating_sub(1).max(1);
+    }
+    let model_default = ptx_set.behavior.default_num_drafts as usize;
+    if model_default > 0 && args.num_drafts == 1 {
+        model_default
+    } else {
+        args.num_drafts
     }
 }

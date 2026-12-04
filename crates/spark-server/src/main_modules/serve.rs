@@ -1055,7 +1055,9 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // dispatches both MTP and DFlash proposers via the shared `DraftProposer`
     // trait + the `drafts.len() ≥ 4` ladder route to `step_verify_dflash`
     // (scheduler.rs:3013). So `--dflash` enables `use_speculative` too.
-    let use_speculative = (args.speculative || args.dflash) && scheduler_model.has_proposer();
+    // Per model: the scheduler enables MTP for every loaded model that built
+    // a proposer, including models loaded later by a hot-swap.
+    let use_speculative = args.speculative || args.dflash;
     let use_self_spec = args.self_speculative && scheduler_model.has_self_speculative();
     let use_ngram_spec = args.ngram_speculative;
     // For DFlash, force `num_drafts = γ - 1` so the scheduler asks the
@@ -1083,8 +1085,12 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         tracing::info!(
             "Self-speculative decoding: ENABLED ({num_drafts} drafts/step, layer-skipping)"
         );
-    } else if use_speculative {
+    } else if use_speculative && scheduler_model.has_proposer() {
         tracing::info!("Speculative decoding: ENABLED ({num_drafts} drafts/step)");
+    } else if use_speculative {
+        tracing::info!(
+            "Speculative decoding requested; this model has no draft head (models loaded later may)"
+        );
     } else if scheduler_model.has_proposer() {
         tracing::info!(
             "MTP proposer available but speculative decoding disabled (use --speculative to enable)"
@@ -1159,6 +1165,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         tool_call_end_token,
         grammar_engine,
         spontaneous_think_budget: scheduler_spontaneous_think_budget,
+        num_drafts,
     };
     let scheduler_run_handle = scheduler_handle.clone();
     let scheduler_hotswap = hotswap_ctx.clone();
@@ -1174,7 +1181,6 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
             scheduler_params,
             max_batch_size,
             use_speculative,
-            num_drafts,
             policy,
             max_prefill_tokens,
             max_batch_tokens,

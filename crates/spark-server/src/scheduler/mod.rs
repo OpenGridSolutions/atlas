@@ -154,6 +154,9 @@ pub struct SchedulerModelParams {
     pub tool_call_end_token: Option<u32>,
     pub grammar_engine: Option<GrammarEngine>,
     pub spontaneous_think_budget: u32,
+    /// Drafts per speculative step for this model (MODEL.toml
+    /// `default_num_drafts` unless `--num-drafts` is given).
+    pub num_drafts: usize,
 }
 
 /// Result of a hot-swap load: the rebuilt model, its scheduler params, and
@@ -204,6 +207,34 @@ impl SchedulerHandle {
     }
 }
 
+/// Drafts per speculative step: the model's count, at least 1, when any
+/// speculation is on.
+fn drafts_per_step(speculating: bool, model_num_drafts: usize) -> usize {
+    if speculating {
+        model_num_drafts.max(1)
+    } else {
+        0
+    }
+}
+
+/// Throughput-aware MTP gate: when MTP is on, measure the verify-step cost
+/// multiplier over the first decode steps of the first lone-sequence session
+/// and auto-disable MTP if it is provably net-negative. Only armed for the
+/// pure-MTP path (not ngram/self/dflash, which have their own economics and
+/// proposers).
+fn new_mtp_gate(use_mtp: bool, num_drafts: usize) -> Option<mtp_gate::MtpGate> {
+    if use_mtp && !mtp_timing::gate_forced() {
+        return Some(mtp_gate::MtpGate::new(num_drafts));
+    }
+    if use_mtp {
+        tracing::warn!(
+            "ATLAS_MTP_GATE_FORCE=1: MTP throughput gate DISARMED (diagnostic; \
+             verify runs even where the gate would measure it net-negative)"
+        );
+    }
+    None
+}
+
 /// Run the scheduler loop on the current thread.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -216,7 +247,6 @@ pub fn run(
     params: SchedulerModelParams,
     max_batch_size: usize,
     use_speculative: bool,
-    num_drafts: usize,
     policy: Box<dyn SchedulingPolicy>,
     max_prefill_tokens: usize,
     max_batch_tokens: usize,
@@ -250,34 +280,18 @@ pub fn run(
         mut tool_call_end_token,
         mut grammar_engine,
         mut spontaneous_think_budget,
+        num_drafts: model_num_drafts,
     } = params;
     let mut model = model;
     model
         .bind_gpu_to_thread()
         .expect("Failed to bind CUDA context to scheduler thread");
-    let use_mtp = use_speculative && model.has_proposer();
-    let num_drafts = if use_mtp || use_self_speculative || use_ngram_speculative {
-        num_drafts.max(1)
-    } else {
-        0
-    };
+    // MTP and the drafts per step belong to the model: rebound on hot-swap.
+    let mut use_mtp = use_speculative && model.has_proposer();
+    let spec_on = |mtp: bool| mtp || use_self_speculative || use_ngram_speculative;
+    let mut num_drafts = drafts_per_step(spec_on(use_mtp), model_num_drafts);
     let chunked = max_prefill_tokens > 0;
-    // Throughput-aware MTP gate: when MTP is requested, measure the verify-step
-    // cost multiplier over the first decode steps of the first lone-sequence
-    // session and auto-disable MTP if it is provably net-negative. Only armed
-    // for the pure-MTP path (not ngram/self/dflash, which have their own
-    // economics and proposers).
-    let mut mtp_gate = if use_mtp && !mtp_timing::gate_forced() {
-        Some(mtp_gate::MtpGate::new(num_drafts))
-    } else {
-        if use_mtp && mtp_timing::gate_forced() {
-            tracing::warn!(
-                "ATLAS_MTP_GATE_FORCE=1: MTP throughput gate DISARMED (diagnostic; \
-                 verify runs even where the gate would measure it net-negative)"
-            );
-        }
-        None
-    };
+    let mut mtp_gate = new_mtp_gate(use_mtp, num_drafts);
     let mut ngram_proposer = if use_ngram_speculative {
         Some(NgramProposer::new(4)) // 4-gram context
     } else {
@@ -416,6 +430,9 @@ pub fn run(
                     tool_call_end_token = p.tool_call_end_token;
                     grammar_engine = p.grammar_engine;
                     spontaneous_think_budget = p.spontaneous_think_budget;
+                    use_mtp = use_speculative && model.has_proposer();
+                    num_drafts = drafts_per_step(spec_on(use_mtp), p.num_drafts);
+                    mtp_gate = new_mtp_gate(use_mtp, num_drafts);
                     model
                         .bind_gpu_to_thread()
                         .expect("Failed to re-bind CUDA context after hot-swap load");

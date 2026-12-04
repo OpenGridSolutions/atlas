@@ -26,10 +26,15 @@ pub(crate) fn preflight_reserve(
     let conv_state_bytes = config.ssm_conv_state_bytes();
     // SSOT: the pool's own byte formula (it allocates max_batch_size + 1
     // slots — the dummy slot was missing from this estimate).
+    // Token-serial families roll back through their own backup (allocated
+    // with the draft head, before the KV pool is sized); their pool gets no
+    // speculative copies.
+    let token_serial =
+        spark_model::factory::loader_for_config(config).is_ok_and(|loader| loader.token_serial());
     let ssm_pool_bytes = spark_model::model::ssm_state_pool_bytes(
         config,
         args.max_batch_size,
-        args.speculative || args.self_speculative || args.ngram_speculative,
+        (args.speculative && !token_serial) || args.self_speculative || args.ngram_speculative,
         args.num_drafts + 1,
     );
     let spec_tokens_pre = if args.speculative || args.self_speculative || args.ngram_speculative {

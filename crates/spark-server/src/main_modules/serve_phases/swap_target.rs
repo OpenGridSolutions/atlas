@@ -192,6 +192,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         tool_call_end_token: tr.tool_call_end_token,
         grammar_engine: tr.grammar_engine,
         spontaneous_think_budget,
+        num_drafts: super::config::num_drafts_for(args, &ptx_set),
     };
 
     Ok(PreparedSwap {
