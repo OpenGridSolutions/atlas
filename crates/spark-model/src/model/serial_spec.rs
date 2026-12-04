@@ -33,6 +33,7 @@ use crate::serial_draft::{
     SERIAL_VERIFY_ROWS, SerialDraftHead, SerialDraftProposer, SerialDraftState,
 };
 use crate::traits::{Model, SequenceState};
+use crate::weight_map::QuantizedWeight;
 
 /// A token-serial draft head and the per-row state slots of a verify step.
 pub(crate) struct SerialDraft {
@@ -40,6 +41,9 @@ pub(crate) struct SerialDraft {
     /// [`SERIAL_VERIFY_ROWS`] slots of one sequence's recurrent state,
     /// [`serial_row_state_bytes`] in all.
     pub rows: DevicePtr,
+    /// NVFP4 copy of a BF16 main LM head for the draft steps (a quarter of
+    /// its bytes); drafts are always verified with the main head.
+    pub lm_head_nvfp4: Option<QuantizedWeight>,
 }
 
 /// Bytes of one sequence's recurrent state: every GDN layer's state and
@@ -86,10 +90,20 @@ fn set_carry_pos(seq: &mut SequenceState, pos: usize) {
 
 impl TransformerModel {
     /// Installs a token-serial draft head; `rows` holds
-    /// [`serial_row_state_bytes`].
-    pub fn install_serial_draft(&mut self, head: Arc<dyn SerialDraftHead>, rows: DevicePtr) {
+    /// [`serial_row_state_bytes`]; `lm_head_nvfp4`: the draft steps' LM head
+    /// when the main one is BF16.
+    pub fn install_serial_draft(
+        &mut self,
+        head: Arc<dyn SerialDraftHead>,
+        rows: DevicePtr,
+        lm_head_nvfp4: Option<QuantizedWeight>,
+    ) {
         self.proposer = Some(Arc::new(SerialDraftProposer { head: head.clone() }));
-        self.serial_draft = Some(SerialDraft { head, rows });
+        self.serial_draft = Some(SerialDraft {
+            head,
+            rows,
+            lm_head_nvfp4,
+        });
     }
 
     pub(crate) fn has_serial_draft(&self) -> bool {
@@ -396,7 +410,25 @@ impl TransformerModel {
                 self.config.rms_norm_eps as f32,
                 stream,
             )?;
-            let logits = self.lm_head(normed, stream)?;
+            let logits = match &d.lm_head_nvfp4 {
+                Some(q) => {
+                    let (v, h) = (self.config.vocab_size, self.config.hidden_size);
+                    let out = self.buffers.logits();
+                    let k = self.w4a16_gemv_kernel;
+                    ops::w4a16_gemv(
+                        self.gpu.as_ref(),
+                        k,
+                        normed,
+                        q,
+                        out,
+                        v as u32,
+                        h as u32,
+                        stream,
+                    )?;
+                    out
+                }
+                None => self.lm_head(normed, stream)?,
+            };
             prev = self.argmax_on_device(logits, stream)?;
             drafts.push(prev);
         }

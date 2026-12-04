@@ -218,7 +218,7 @@ pub fn build_model(
         &config,
         gpu.as_ref(),
         use_speculative,
-        !mtp_weights.is_empty(),
+        !mtp_weights.is_empty() || serial_draft.is_some(),
     )?;
 
     // Capture the shared embed + resolved draft NVFP4 head for the DeepSeek-V4
@@ -232,6 +232,9 @@ pub fn build_model(
     // same BF16 head via dense_gemv (drafts are re-verified by the target, so the
     // draft head only affects acceptance). DenseWeight is Copy.
     let v4_mtp_lm_head = lm_head;
+    // The token-serial draft head drafts through the NVFP4 copy when the
+    // main head stays BF16 (`None`: the main head's own format).
+    let serial_draft_lm_head = mtp_lm_head_nvfp4;
 
     // ── Step 3b: Post-load MoE prefill transpose (MiniMax EP=2 TTFT fix) ──
     //
@@ -624,8 +627,8 @@ pub fn build_model(
     )?;
 
     model.set_family_traits(token_serial, serial_prefill_rows, final_norm_kernel);
-    if let Some((head, backup)) = serial_draft {
-        model.install_serial_draft(head, backup);
+    if let Some((head, rows)) = serial_draft {
+        model.install_serial_draft(head, rows, serial_draft_lm_head);
         tracing::info!("MTP speculative decoding: ENABLED (token-serial draft head)");
     }
 
