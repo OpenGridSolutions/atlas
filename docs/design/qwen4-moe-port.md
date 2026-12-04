@@ -500,6 +500,28 @@ Nicht umgesetzt: CUDA-Graph für den Prüflauf (der Attention-Prefill bekommt
 Positionen als feste Kernel-Argumente), geteilte Indexer-Auswahl über die
 Entwurfsschritte (nur Trefferquote ab ≈ 8000 Token).
 
+**Ergebnis am Server (2026-12-05, `logs/spec_accept.py`, `logs/spec_drift.py`,
+`logs/spec_check.py`).** Der Prüflauf rechnet jede Zeile wie ein
+Dekodierschritt (Mixer FP32 mit den Dekodier-Kernels, GEMV mit derselben
+Summenreihenfolge, Top-k/Zusammenführen/Attention je Token, LM-Kopf über den
+Mehrzeilen-GEMV), wählt und meldet jede Position wie der Dekodierschritt
+(`verify_tokens_exact`). Schichten-Test: Abschnitte mit 4 und mit 1 Token
+gleich Dekodieren (Abweichung 0). Am Server: Temperatur 0 mit und ohne
+Spekulation 3/3 identisch, Logprob-Abweichung 0,000 je Position (mit und
+ohne `presence_penalty`), Temperatur 1.0 Chi² p = 0,73. Prüfschritt = 1,54
+Dekodierschritte.
+
+| Aufgabe (Temperatur 0) | Token je Prüfschritt | ohne MTP | mit MTP |
+|---|---|---|---|
+| Zählen bis 60 | 3,77 | 21,5 tok/s | 47,9 tok/s (2,23×) |
+| Rechnen mit Denken (low) | 2,94 | 21,2 | 37,1 (1,75×) |
+| Hash-Map mit Python-Beispiel | 2,36 | 21,4 | 31,7 (1,48×) |
+| Absatz über Rom | 2,13 | 21,1 | 28,2 (1,33×) |
+
+Behobener Fehler auf dem Weg: der Eingang des nächsten Entwurfs (die Ströme
+der letzten Zeile) wurde gesichert, nachdem der Kopf den gemeinsamen
+Prefill-Puffer überschrieben hatte (1,2 statt 2,1 Token je Schritt).
+
 **Prüfung (nach dem nächsten Neustart, `logs/spec_check.py`):** Logprobs je
 Position mit und ohne Spekulation (nur numerische Abweichung, keine Sprünge),
 Chi²-Test der Antwortanfänge bei Temperatur 1.0, Durchsatz, Annahmequote.
