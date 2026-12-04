@@ -190,6 +190,21 @@ impl WeightStore {
             .ok_or_else(|| anyhow::anyhow!("Tensor '{name}' is not registered as on-disk"))
     }
 
+    /// Names of the tensors left on disk.
+    pub fn on_disk_names(&self) -> impl Iterator<Item = &str> {
+        self.on_disk.keys().map(String::as_str)
+    }
+
+    /// Adds a tensor that was put on the device after loading (e.g. read
+    /// from disk on demand). A name may be added once.
+    pub fn insert(&mut self, name: String, tensor: WeightTensor) -> Result<()> {
+        if self.weights.contains_key(&name) || self.on_disk.contains_key(&name) {
+            bail!("tensor '{name}' is already in the store");
+        }
+        self.weights.insert(name, tensor);
+        Ok(())
+    }
+
     /// Get a weight tensor by name. Fails fast if not found.
     pub fn get(&self, name: &str) -> Result<&WeightTensor> {
         self.weights
