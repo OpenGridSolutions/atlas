@@ -26,6 +26,7 @@ mod qwen35;
 mod qwen35_dense;
 mod qwen3_dense;
 mod qwen3_vl;
+pub(crate) mod qwen3_vl_tower;
 pub mod qwen4_exp;
 mod step3p7;
 
