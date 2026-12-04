@@ -12,8 +12,9 @@
 //! expert of a token. It is therefore checked in three ways:
 //!   * one layer at a time on identical inputs: a one-token prefill, and
 //!     decode steps continuing from prefilled state, against decode;
-//!   * chunking: one chunk, two chunks and token-by-token give the same
-//!     streams exactly;
+//!   * chunking: one chunk and two chunks give the same streams exactly;
+//!     token by token (the few-row kernels of a verify step) within the
+//!     loose bound;
 //!   * end to end against the CPU reference, with a loose bound.
 //! A last pass shrinks the attention budget so the short sequence outgrows
 //! full attention, and repeats the comparison with decode there.
@@ -371,11 +372,23 @@ fn main() -> Result<()> {
             seq.prefill(&mut kv, start, len, &mut same)?;
         }
     }
+    ok &= q.done("two chunks against one chunk");
+    // One-token chunks take the few-row kernels (speculative verify size),
+    // which round differently from the tiled GEMM: same bound as the
+    // reference comparison.
+    let mut q = Quiet::new();
     let mut seq = new_seq(5)?;
     for pos in 0..n {
-        seq.prefill(&mut kv, pos, 1, &mut same)?;
+        seq.prefill(&mut kv, pos, 1, |i, pos, got| {
+            q.add(
+                &format!("token {pos} layer {i}"),
+                got,
+                &one[pos * n_layers + i],
+                LOOSE,
+            )
+        })?;
     }
-    ok &= q.done("two chunks and token by token against one chunk");
+    ok &= q.done("token by token (few-row kernels) against one chunk");
 
     // ── beyond full attention: prefill against decode ──
     let ratio = q_cfg.indexer_compress_ratio;

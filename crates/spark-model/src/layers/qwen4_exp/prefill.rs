@@ -8,6 +8,7 @@
 //! projections are expanded to BF16 into a scratch matrix for the duration
 //! of their GEMM; the resident weights stay in checkpoint format.
 
+mod moe;
 mod scratch;
 mod sublayers;
 pub mod timing;
@@ -16,9 +17,10 @@ use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
+pub(super) use self::moe::moe;
 pub use self::scratch::PREFILL_ROWS;
 pub(super) use self::scratch::PrefillScratch;
-pub(super) use self::sublayers::{attention, gdn, moe};
+pub(super) use self::sublayers::{attention, gdn};
 use super::kernels::StreamDims;
 use super::weights::{Linear, Mixer};
 use crate::layers::ops;
@@ -48,6 +50,10 @@ pub(super) struct PrefillKernels {
     pub moe_grouped: KernelHandle,
     pub moe_unpermute: KernelHandle,
     pub moe_blend: KernelHandle,
+    // few-row chunks (verify), qwen4_rows.cu
+    pub rows_gemv: KernelHandle,
+    pub rows_gemv_f32: KernelHandle,
+    pub moe_gate_up_rows: KernelHandle,
 }
 
 impl PrefillKernels {
@@ -76,9 +82,18 @@ impl PrefillKernels {
             moe_grouped: k("moe_w4a16", "moe_w4a16_grouped_gemm_ptrtable")?,
             moe_unpermute: k("moe", "moe_unpermute_reduce_indexed")?,
             moe_blend: k("moe", "moe_batched_blend")?,
+            rows_gemv: k("qwen4_rows", "dense_gemv_bf16_rows")?,
+            rows_gemv_f32: k("qwen4_rows", "dense_gemv_bf16_rows_f32out")?,
+            moe_gate_up_rows: k("qwen4_rows", "moe_gate_up_rows")?,
         })
     }
 }
+
+/// Chunks of at most this many tokens (a speculative verify step: the last
+/// token and up to three drafts) read every weight once through few-row
+/// GEMVs instead of the tiled prefill GEMM, which is built for 64-row tiles
+/// and cost about four decode steps at this size.
+pub(super) const FEW_ROWS: u32 = 4;
 
 /// What every prefill step needs: the device, the kernels, the working
 /// memory, the stream and the number of tokens.
@@ -104,6 +119,9 @@ impl Pass<'_> {
         n: u32,
         k: u32,
     ) -> Result<()> {
+        if self.n <= FEW_ROWS {
+            return self.rows_gemv(self.pk.rows_gemv, x, w, out, n, k);
+        }
         let w = DenseWeight { weight: w };
         ops::dense_gemm_bf16_pipelined(
             self.gpu,
@@ -116,6 +134,29 @@ impl Pass<'_> {
             k,
             self.stream,
         )
+    }
+
+    /// `out[t, n] = sum_k x[t, k] * w[n, k]` for `t < self.n <= FEW_ROWS`:
+    /// every weight row is read once (`kernel`: BF16 or FP32 output).
+    pub(super) fn rows_gemv(
+        &self,
+        kernel: KernelHandle,
+        x: DevicePtr,
+        w: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([n.div_ceil(2), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(x)
+            .arg_ptr(w)
+            .arg_ptr(out)
+            .arg_u32(n)
+            .arg_u32(k)
+            .arg_u32(self.n)
+            .launch(self.stream)
     }
 
     /// The same for a checkpoint linear; an MXFP8 weight is expanded into
