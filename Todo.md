@@ -263,6 +263,9 @@ Kernel-Microbenches (`crates/atlas-spark-bench/benches`).
 
 ### 3.1 nvidia/Qwen3.8-27B-NVFP4 (Text+Vision-Generativ, 262K Kontext)
 
+**Entfernt am 2026-12-04** (vom User entschieden, nicht mehr gebraucht): Kernel-Target,
+Preseed-Eintrag, Gewichte, Snapshot und NVMe-KV gelöscht. Die Punkte unten sind Historie.
+
 Architektur `Qwen3_5ForConditionalGeneration` — die Familie ist im Repo schon
 angelegt (`weight_map/ssm_qwen35/fused_vl.rs`, Kernel-Targets `qwen3.5-27b` /
 `qwen3.6-27b` unter `kernels/gb10/`), aber dieses Checkpoint hat ein NEUES

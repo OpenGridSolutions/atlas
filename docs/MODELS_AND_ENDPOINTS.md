@@ -48,7 +48,7 @@ Endpunkt ergibt `400 model_wrong_category`; ein unbekanntes Modell ergibt
 | `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell, Boot-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode. |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | 80B MoE (3B aktiv), Coding-Spezialist | Tool-Calling mit `qwen3_coder`-Parser. Agentische Qualität sinkt nach ca. 5–8 Tool-Runden (Modell-Eigenschaft). |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | 30B MoE (3B aktiv), **Vision** | Bild-Eingabe über `image_url` in den Messages. Kein Thinking. |
-| `nvidia/Qwen3.8-27B-NVFP4` | 27B dense, Reasoning + Vision | Thinking standardmäßig an (Budget 2048), FP8-KV. Langsamer (~10 tok/s), höhere Qualität pro Token. |
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B MoE (3B aktiv), Reasoning, 1M Kontext | Denkt per Default (Stufe `high`, `reasoning.effort` wählt die Stufe), NVFP4-KV, nur Text. |
 
 **Lazy Swap:** Es ist immer nur **ein** Modell im Speicher — über alle
 Kategorien hinweg, Whisper und Qwen-Image eingeschlossen.
@@ -135,10 +135,10 @@ gegen den Modell-Default aus `MODEL.toml`):
 | Atlas-legacy | `"enable_thinking": true` (Default-Budget 256 Tokens) |
 
 Das 80B-Thinking-Modell denkt template-bedingt immer; ein Budget begrenzt
-nur die Länge. Qwen3.8-27B denkt per Default, lässt sich aber mit
+nur die Länge. Qwen4-35B-A3B denkt per Default, lässt sich aber mit
 `"chat_template_kwargs": {"enable_thinking": false}` abschalten.
 
-**Vision** (Qwen3-VL-30B, Qwen3.8-27B): Bild als `image_url` im Content-Array,
+**Vision** (Qwen3-VL-30B): Bild als `image_url` im Content-Array,
 **nur** als `data:`-URI oder rohes Base64 (JPEG/PNG). Externe http(s)-URLs
 werden nicht abgerufen; der Client muss das Bild selbst einbetten.
 
@@ -188,7 +188,7 @@ Beispiel Anthropic-Format:
 ```bash
 curl -s "$ATLAS_BASE_URL/v1/messages" \
   -H "Authorization: Bearer $ATLAS_TOKEN" -H "Content-Type: application/json" \
-  -d '{"model": "nvidia/Qwen3.8-27B-NVFP4", "max_tokens": 400,
+  -d '{"model": "RadixArk/Qwen4-35B-A3B-NVFP4", "max_tokens": 400,
        "thinking": {"type": "enabled", "budget_tokens": 1024},
        "messages": [{"role": "user", "content": "Nenne drei Risiken bei FP8-KV-Caches."}]}'
 ```

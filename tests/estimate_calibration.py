@@ -20,7 +20,7 @@ requests arrive, so one run covers every preseeded model.
 
 Usage:
   python3 tests/estimate_calibration.py --base-url http://127.0.0.1:11434 \
-      --model nvidia/Qwen3.8-27B-NVFP4 --model Qwen/Qwen3-VL-30B-A3B-Instruct-FP8 \
+      --model RadixArk/Qwen4-35B-A3B-NVFP4 --model Qwen/Qwen3-VL-30B-A3B-Instruct-FP8 \
       --ocr tests/fixtures/sample.pdf
 """
 

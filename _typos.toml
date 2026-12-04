@@ -122,7 +122,6 @@ extend-exclude = [
     # (`n_leafs`, `GGML_OP_CPY`, `ggml_arange`, ...) read as typos but are
     # canonical; we don't ship typo fixes upstream from here, like `vendor/`.
     "kernels/gb10/qwen3.6-27b/nvfp4/q4k_vendor/",
-    "kernels/gb10/qwen3.8-27b/nvfp4/q4k_vendor/",
     # German-language working documents (architecture notes, task lists,
     # design analyses). The checker has no German dictionary and flags
     # ordinary words (`ist`, `als`, `ein`, ...) on every line.

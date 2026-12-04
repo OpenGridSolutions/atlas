@@ -55,8 +55,8 @@ pub(super) fn parse_kernel_toml(
 /// Parse `[model].hf_id` from MODEL.toml. Empty string when the file or
 /// key is absent. Used for exact-id kernel-target selection at runtime —
 /// several targets can declare the same `(model_type, hidden_size)` pair
-/// (the dense 27B family: qwen3.5-27b / qwen3.6-27b / qwen3.8-27b all
-/// match (qwen3_5, 5120)), and the hf_id is the only unambiguous key.
+/// (the dense 27B family: qwen3.5-27b / qwen3.6-27b both match
+/// (qwen3_5, 5120)), and the hf_id is the only unambiguous key.
 pub(super) fn parse_hf_id(model_dir: &std::path::Path) -> String {
     let model_toml_path = model_dir.join("MODEL.toml");
     if !model_toml_path.exists() {

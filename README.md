@@ -286,7 +286,7 @@ agreed to within a second everywhere).
 | `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | reasoning chat | 47.3 GiB | **9.3 s** / 9.4 s | 0 (previous model idle) | 9.3 s |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | coding, tools | 44.2 GiB | **25.1 s** / 25.2 s | 16.5 s | 8.6 s |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | vision chat | 30.0 GiB | **33.5 s** / 33.5 s | 23.3 s | 10.2 s |
-| `nvidia/Qwen3.8-27B-NVFP4` | dense reasoning + vision | 20.4 GiB | **70.4 s** / 71.0 s | 45.6 s | 24.8 s |
+| `nvidia/Qwen3.8-27B-NVFP4` (removed 2026-12-04) | dense reasoning + vision | 20.4 GiB | **70.4 s** / 71.0 s | 45.6 s | 24.8 s |
 | `Qwen/Qwen3-Embedding-8B` | embeddings | 14.1 GiB | **9.9 s** / 10.2 s | 6.3 s | 3.6 s |
 | `Qwen/Qwen3-VL-Embedding-8B` | text + image embeddings | 15.2 GiB | **3.8 s** / 3.8 s | 0 (idle) | 3.8 s |
 | `Qwen/Qwen3-Reranker-8B` | rerank | 15.3 GiB | **3.7 s** / 3.7 s | 0 (idle) | 3.7 s |
@@ -333,7 +333,7 @@ The engine's own decomposition of those costs, as it uses them for scheduling
 | Qwen3-Next-80B-A3B-Thinking-NVFP4 | 47.3 GiB | 7.0 s | 1.8 s | 0.6 s | 7.0 GiB/s |
 | Qwen3-Coder-Next-NVFP4 | 44.2 GiB | 5.8 s | 1.7 s | 0.1 s | 7.6 GiB/s |
 | Qwen3-VL-30B-A3B-Instruct-FP8 | 30.0 GiB | 3.9 s | 5.8 s | 0.9 s | 7.6 GiB/s |
-| Qwen3.8-27B-NVFP4 (dense hybrid) | 20.4 GiB | 2.7 s | 23.0 s | 0.1 s | 7.7 GiB/s |
+| Qwen3.8-27B-NVFP4 (dense hybrid, removed 2026-12-04) | 20.4 GiB | 2.7 s | 23.0 s | 0.1 s | 7.7 GiB/s |
 | TranslateGemma-12B | 22.7 GiB | 3.0 s | 3.5 s | 0.1 s | 7.7 GiB/s |
 | Chandra-OCR-2 | 9.9 GiB | 1.3 s | 4.6 s | 0.2 s | 7.6 GiB/s |
 | Qwen3-Embedding-8B | 14.1 GiB | 1.8 s | 1.9 s | < 0.1 s | 7.6 GiB/s |
@@ -360,7 +360,7 @@ visit, after six other models had been resident in between, the old sessions wer
 | `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` (hybrid SSM) | 3.15 s | 0.48 s | **0.69 s** / 0.70 s | 2712 | 2 / 0 |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` (hybrid SSM) | 3.19 s | 0.51 s | **0.57 s** / 0.69 s | 2728 | 2 / 0 |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | 2.41 s | 0.32 s | **0.64 s** / 0.69 s | 2720 | 2 / 0 |
-| `nvidia/Qwen3.8-27B-NVFP4` (dense hybrid) | 3.53 s | 0.81 s | **1.09 s** / 1.12 s | 2712 | 2 / 0 |
+| `nvidia/Qwen3.8-27B-NVFP4` (dense hybrid, removed 2026-12-04) | 3.53 s | 0.81 s | **1.09 s** / 1.12 s | 2712 | 2 / 0 |
 
 A restored session costs roughly a fifth of a cold prefill and sits within 0.2–0.3 s of a
 RAM hit, for every model family including the SSM hybrids (whose recurrent state is resumed
@@ -491,7 +491,7 @@ Honest status, newest first. "Done" means merged and verified on the box, nothin
 | Context compaction (synchronous path, `.cmp` records in the store) | done | background compaction jobs still open |
 | Write-through persistence, copy-on-write for partial blocks | open | today: persist on release only |
 | Dual residency (two arenas, pointer-flip switch < 100 ms for a hot pair) | open | seams exist, memory budget is the blocker on 128 GB |
-| Snapshot the derived tensors of dense hybrids | open | the 27B's 23 s per-load requantisation is the worst switch cost we have, and it inflates its scheduler wait |
+| Snapshot the derived tensors of dense hybrids | dropped | the 27B, the only dense hybrid deployed, was removed on 2026-12-04 |
 | **Grid: node discovery and capacity announcement** | not started | |
 | **Grid: overflow routing when local admission would reject** | not started | builds on deadline admission |
 | **Grid: end-to-end encryption of foreign-node requests, key custody at the requester** | not started | execution-side shielding (GPU confidential computing, attestation) to be evaluated |

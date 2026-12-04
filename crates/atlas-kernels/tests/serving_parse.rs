@@ -84,7 +84,6 @@ fn deployment_targets_declare_sessions() {
     for model in [
         "qwen3-next-80b-a3b",
         "qwen3-vl-30b-a3b",
-        "qwen3.8-27b",
         "qwen3.8-flash-next",
         "qwen4-35b-a3b",
         "chandra-ocr-2",
