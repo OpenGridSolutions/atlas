@@ -172,6 +172,7 @@ pub(super) struct ParsedBehavior {
     pub rollback_resteer: bool,
     pub rom_head: String,
     pub tool_retry: bool,
+    pub suppress_cjk_tokens: bool,
 }
 
 impl Default for ParsedBehavior {
@@ -202,6 +203,7 @@ impl Default for ParsedBehavior {
             rollback_resteer: true,
             rom_head: String::new(),
             tool_retry: true,
+            suppress_cjk_tokens: false,
         }
     }
 }
@@ -219,19 +221,18 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         Err(_) => return ParsedBehavior::default(),
     };
     let b = toml.get("behavior");
-    let thinking_in_tools = b
-        .and_then(|v| v.get("thinking_in_tools"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let flag = |key: &str, default: bool| {
+        b.and_then(|v| v.get(key))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    };
+    let thinking_in_tools = flag("thinking_in_tools", true);
     let max_thinking_budget = b
         .and_then(|v| v.get("max_thinking_budget"))
         .and_then(|v| v.as_integer())
         .map(|v| v as u32)
         .unwrap_or(256);
-    let thinking_default = b
-        .and_then(|v| v.get("thinking_default"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let thinking_default = flag("thinking_default", false);
     let fp8_kv_calibration_tokens = b
         .and_then(|v| v.get("fp8_kv_calibration_tokens"))
         .and_then(|v| v.as_integer())
@@ -252,19 +253,13 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.as_integer())
         .map(|v| v as u32)
         .unwrap_or(0);
-    let disable_tool_steering = b
-        .and_then(|v| v.get("disable_tool_steering"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let disable_tool_steering = flag("disable_tool_steering", false);
     let tool_call_parser = b
         .and_then(|v| v.get("tool_call_parser"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let enable_loop_watchdog = b
-        .and_then(|v| v.get("enable_loop_watchdog"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let enable_loop_watchdog = flag("enable_loop_watchdog", false);
     // Server-side sampling safety floor/ceiling (0.0 = disabled). See
     // ModelBehavior::{min_p_floor,temperature_max} for rationale.
     let min_p_floor = b
@@ -275,10 +270,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.get("temperature_max"))
         .and_then(|v| v.as_float())
         .unwrap_or(0.0) as f32;
-    let sampling_per_mode = b
-        .and_then(|v| v.get("sampling_per_mode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let sampling_per_mode = flag("sampling_per_mode", false);
     let think_loop_min_repeats = b
         .and_then(|v| v.get("think_loop_min_repeats"))
         .and_then(|v| v.as_integer())
@@ -289,10 +281,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.as_integer())
         .map(|v| v as u32)
         .unwrap_or(160);
-    let confidence_early_stop = b
-        .and_then(|v| v.get("confidence_early_stop"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let confidence_early_stop = flag("confidence_early_stop", true);
     let confidence_run_length = b
         .and_then(|v| v.get("confidence_run_length"))
         .and_then(|v| v.as_integer())
@@ -313,27 +302,16 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.as_integer())
         .map(|v| v as u32)
         .unwrap_or(100_000);
-    let tscg = b
-        .and_then(|v| v.get("tscg"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let disable_tool_grammar = b
-        .and_then(|v| v.get("disable_tool_grammar"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let rollback_resteer = b
-        .and_then(|v| v.get("rollback_resteer"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let tscg = flag("tscg", false);
+    let disable_tool_grammar = flag("disable_tool_grammar", false);
+    let rollback_resteer = flag("rollback_resteer", true);
     let rom_head = b
         .and_then(|v| v.get("rom_head"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let tool_retry = b
-        .and_then(|v| v.get("tool_retry"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let tool_retry = flag("tool_retry", true);
+    let suppress_cjk_tokens = flag("suppress_cjk_tokens", false);
     ParsedBehavior {
         thinking_in_tools,
         max_thinking_budget,
@@ -360,6 +338,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         rollback_resteer,
         rom_head,
         tool_retry,
+        suppress_cjk_tokens,
     }
 }
 

@@ -64,7 +64,8 @@ pub fn process_decode_logits(
         .iter()
         .any(|a| a.inside_thinking || a.think_ended || a.grammar_state.is_some())
         || any_logprobs
-        || model_logits_fp32;
+        || model_logits_fp32
+        || crate::scheduler::cjk_mask::active();
 
     let new_tokens: Vec<(u32, Option<crate::api::TokenLogprobs>)> =
         if active.iter().all(|a| a.temperature == 0.0) && !any_grammar && !needs_host_logits {

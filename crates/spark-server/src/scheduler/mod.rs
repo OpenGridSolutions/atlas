@@ -12,6 +12,7 @@
 //! When busy: drains pending queue (mutex lock) after each decode step.
 
 // ── Submodules (split for ≤500 LoC files) ──────────────────────────────────
+pub mod cjk_mask;
 mod confidence;
 mod decode_logits_content;
 mod decode_logits_seq;

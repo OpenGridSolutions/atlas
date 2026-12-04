@@ -597,6 +597,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         &tokenizer,
         &mut eos_tokens,
         supports_thinking,
+        ptx_set.behavior.suppress_cjk_tokens,
     );
 
     // 7. Create scheduler channel + spawn scheduler

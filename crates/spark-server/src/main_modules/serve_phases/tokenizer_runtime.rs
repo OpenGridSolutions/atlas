@@ -48,6 +48,7 @@ pub(crate) fn resolve_tokenizer_runtime(
     tokenizer: &crate::tokenizer::ChatTokenizer,
     eos_tokens: &mut Vec<u32>,
     supports_thinking: bool,
+    suppress_cjk_tokens: bool,
 ) -> TokenizerRuntime {
     use crate::{grammar, reasoning_parser};
 
@@ -218,6 +219,20 @@ pub(crate) fn resolve_tokenizer_runtime(
             "Mid-word token mask: {mid_word_count}/{vocab_size} ids end in alphanumeric \
              (mid-word </think> defer active during thinking)"
         );
+    }
+
+    // CJK suppression (MODEL.toml `suppress_cjk_tokens`): installed or
+    // cleared on every boot and swap, so model B never inherits model A's.
+    {
+        let mask = suppress_cjk_tokens.then(|| crate::scheduler::cjk_mask::build_mask(tokenizer));
+        if let Some(m) = &mask {
+            tracing::info!(
+                "CJK suppression: {}/{} ids carry CJK text and are never sampled",
+                m.iter().filter(|&&x| x).count(),
+                m.len()
+            );
+        }
+        crate::scheduler::cjk_mask::install(mask.map(std::sync::Arc::from));
     }
 
     if let Some(tid) = think_end_token {

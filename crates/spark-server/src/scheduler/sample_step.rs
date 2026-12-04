@@ -335,7 +335,7 @@ pub fn sample_token(
     top_p: f32,
     suppress_ids: &[u32],
 ) -> Result<u32> {
-    if temperature == 0.0 && suppress_ids.is_empty() {
+    if temperature == 0.0 && suppress_ids.is_empty() && !crate::scheduler::cjk_mask::active() {
         return model.argmax_on_device(logits, 0);
     }
     let mut f32_logits: Vec<f32> = read_logits_f32(model, logits)?;
@@ -346,6 +346,7 @@ pub fn sample_token(
             f32_logits[id as usize] = f32::NEG_INFINITY;
         }
     }
+    crate::scheduler::cjk_mask::apply(&mut f32_logits);
     if temperature == 0.0 {
         // Greedy argmax over FP32
         let best = f32_logits
@@ -451,7 +452,7 @@ pub fn sample_token_with_grammar(
                     }
                     None => true,
                 };
-                if allowed {
+                if allowed && crate::scheduler::cjk_mask::allows(top1) {
                     return Ok(top1);
                 }
             }
@@ -473,6 +474,7 @@ pub fn sample_token_with_grammar(
             f32_logits[id as usize] = f32::NEG_INFINITY;
         }
     }
+    crate::scheduler::cjk_mask::apply(&mut f32_logits);
     // Apply grammar bitmask (when a grammar is active).
     if let Some(gs) = grammar_state {
         gs.fill_bitmask();

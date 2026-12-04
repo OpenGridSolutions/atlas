@@ -288,7 +288,7 @@ pub fn verify_pick_all_with_pipeline(
                     gs.fill_bitmask();
                     gs.is_token_allowed(tok)
                 };
-                if !allowed {
+                if !allowed || !crate::scheduler::cjk_mask::allows(tok) {
                     all_allowed = false;
                     break;
                 }

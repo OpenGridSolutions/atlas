@@ -144,6 +144,13 @@ pub struct ModelBehavior {
     /// specific model is known to ALWAYS get tool args right on the
     /// first attempt (extra inference round-trip cost is wasted there).
     pub tool_retry: bool,
+    /// Take every token whose text contains a CJK character (Han,
+    /// Hiragana/Katakana, Hangul, Bopomofo, CJK and full-width
+    /// punctuation) out of the distribution at every position, answer and
+    /// thinking alike. For models that drift into Chinese inside other
+    /// languages (Qwen4 on German prompts: about 4 of 10 answers). Default
+    /// `false`: a model with the flag cannot write in these scripts at all.
+    pub suppress_cjk_tokens: bool,
 }
 
 /// Phase-C: maximum number of watchdog-triggered rollbacks a single
@@ -193,6 +200,7 @@ impl Default for ModelBehavior {
             rollback_resteer: true,
             rom_head: "",
             tool_retry: true,
+            suppress_cjk_tokens: false,
         }
     }
 }

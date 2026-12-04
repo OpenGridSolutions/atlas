@@ -133,6 +133,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         &tokenizer,
         &mut eos_tokens,
         supports_thinking,
+        ptx_set.behavior.suppress_cjk_tokens,
     );
     super::cap_vocab_size_to_tokenizer(&model_dir, &mut config);
     let kv = super::resolve_kv_cache_config(args, &config, ptx_set.behavior.default_kv_dtype)?;

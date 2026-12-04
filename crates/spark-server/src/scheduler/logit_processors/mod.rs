@@ -44,6 +44,7 @@ use spark_runtime::sampler::{SamplingParams, apply_penalties_and_bias};
 
 pub mod adadec_diag;
 mod b1_margin;
+pub mod cjk;
 pub mod f2_confidence;
 pub mod forced_think_end;
 pub mod forced_token;
@@ -128,7 +129,7 @@ pub fn run_pipeline_with_path(
     ctx: &LogitsContext,
     path: &'static str,
 ) -> Option<u32> {
-    let stages: [&dyn LogitsProcessor; 8] = [
+    let stages: [&dyn LogitsProcessor; 9] = [
         &f2_confidence::F2ConfidenceEarlyStop,
         &mid_word::MidWordThinkEndMask,
         &post_close::PostCloseThinkMask,
@@ -137,6 +138,7 @@ pub fn run_pipeline_with_path(
         &pin_tool_call::PinToToolCallStart,
         &forced_token::ForcedTokenFastPath,
         &grammar_bitmask::GrammarBitmaskApply,
+        &cjk::CjkSuppress,
     ];
     for stage in stages.iter() {
         match stage.apply(logits, seq, ctx) {
