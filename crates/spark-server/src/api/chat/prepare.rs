@@ -82,7 +82,11 @@ pub(super) fn prepare_prompt(
         req.tool_choice,
         req.stream,
         req.temperature,
-        req.max_tokens,
+        if req.max_tokens == crate::openai::NO_CLIENT_LIMIT {
+            "none".to_string()
+        } else {
+            req.max_tokens.to_string()
+        },
         req.frequency_penalty,
         req.repetition_penalty,
     );
