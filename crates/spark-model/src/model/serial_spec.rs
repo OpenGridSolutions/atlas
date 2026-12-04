@@ -200,6 +200,13 @@ impl TransformerModel {
                 let dst = ps.offset((1 - skip) * rb);
                 self.gpu.copy_d2d_async(rows, dst, (n - 1) * rb, stream)?;
             }
+        }
+        // The last row becomes the carry now: for prefill and verify rows
+        // `rows` is the family's shared prefill buffer, which the head's
+        // layer overwrites below.
+        self.gpu
+            .copy_d2d_async(rows.offset((n - 1) * rb), carry, rb, stream)?;
+        if pairs > 0 {
             for (j, &token) in tokens.iter().enumerate().skip(skip) {
                 self.embed(
                     token,
@@ -230,8 +237,6 @@ impl TransformerModel {
                 stream,
             )?;
         }
-        self.gpu
-            .copy_d2d_async(rows.offset((n - 1) * rb), carry, rb, stream)?;
         set_carry_pos(seq, first_pos + n - 1);
         Ok(())
     }
