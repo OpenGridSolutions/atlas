@@ -161,8 +161,16 @@ möglich ist; ein Agent liest es aus und hält sich daran.
 - Felder je Modell (Entwurf, zusätzliche Schlüssel neben den
   OpenAI-Feldern, damit bestehende Clients nichts merken):
   - `context_window`, `max_output_tokens`, `sessions`;
-  - `modalities` (Text, Bild, Audio), Art des Modells (generativ,
-    Embedding, Reranker, OCR, …);
+  - `modalities` — vom Betreiber ausdrücklich verlangt (2026-12-05): für
+    generative Modelle muss sichtbar sein, ob Bild- und Video-Eingaben
+    möglich sind. Je Eingabeart (Text, Bild, Video, Audio) ein Eintrag mit
+    dem, was der Server wirklich annimmt: ob unterstützt, Formate,
+    Obergrenzen (Bilder je Anfrage, Auflösung bzw. Patches, Frames und
+    Abtastrate bei Video), Token-Kosten je Bild. Quelle: was der Loader
+    für das Modell tatsächlich gebaut hat (Vision-Turm geladen oder nicht),
+    nicht `config.json` allein — Qwen4 hat einen Vision-Turm im Checkpoint,
+    den Atlas noch nicht lädt, und muss deshalb „nur Text“ melden;
+  - Art des Modells (generativ, Embedding, Reranker, OCR, …);
   - `sampling`: die Voreinstellungen je Modus (Denken Text/Code, ohne
     Denken, Tools) und die erlaubten Bereiche;
   - `reasoning`: ob vorhanden, Standard an/aus, wählbare Stufen und
