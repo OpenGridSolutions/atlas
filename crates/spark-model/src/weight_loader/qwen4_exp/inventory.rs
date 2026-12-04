@@ -31,11 +31,11 @@ pub fn on_disk_tensor(name: &str) -> bool {
 /// * the n-gram table rows and the draft head (read from disk on demand);
 /// * `*.input_scale` — activation scales for 4-bit activations. Atlas runs
 ///   the experts with BF16 activations, as the model card's recipes do
-///   (`FORCE_A16`), so they are never read;
-/// * `model.visual.*` — the vision tower is not implemented for this
-///   family yet.
+///   (`FORCE_A16`), so they are never read.
+///
+/// The vision tower (`model.visual.*`, BF16) is loaded.
 pub fn skip_tensor(name: &str) -> bool {
-    on_disk_tensor(name) || name.ends_with(".input_scale") || name.starts_with("model.visual.")
+    on_disk_tensor(name) || name.ends_with(".input_scale")
 }
 
 /// The family's filter for the weight loaders.
@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_and_unimplemented_parts_are_skipped() {
+    fn unused_parts_are_skipped() {
         let e = "model.language_model.layers.0.mlp.experts.3.gate_proj";
         assert!(skip_tensor(&format!("{e}.input_scale")));
         assert!(!skip_tensor(&format!("{e}.weight")));
@@ -76,7 +76,7 @@ mod tests {
             "{e}.weight_scale.nvfp4_csf_exceptions"
         )));
         assert!(skip_tensor("mtp.layers.0.mlp.experts.0.gate_proj.weight"));
-        assert!(skip_tensor("model.visual.blocks.0.attn.qkv.weight"));
+        assert!(!skip_tensor("model.visual.blocks.0.attn.qkv.weight"));
         assert!(!skip_tensor("lm_head.weight"));
         assert!(!skip_tensor("model.language_model.embed_tokens.weight"));
         assert!(!skip_tensor(

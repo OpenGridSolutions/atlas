@@ -212,6 +212,36 @@ fn parses_the_qwen4_moe_text_config() {
 }
 
 #[test]
+fn reads_the_vision_tower_of_the_checkpoint() {
+    let text_only = parse_config(&qwen4_moe_fixture()).expect("parses");
+    assert!(text_only.vision.is_none());
+    // vision_config and image token of RadixArk/Qwen4-35B-A3B-NVFP4.
+    let json = {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&qwen4_moe_fixture()).expect("fixture is JSON");
+        v["image_token_id"] = 248_056.into();
+        v["vision_config"] = serde_json::json!({
+            "deepstack_visual_indexes": [], "depth": 27, "hidden_size": 1152,
+            "intermediate_size": 4304, "model_type": "qwen4_moe_vision",
+            "num_heads": 16, "num_position_embeddings": 2304,
+            "out_hidden_size": 2048, "patch_size": 16,
+            "spatial_merge_size": 2, "temporal_patch_size": 2
+        });
+        v.to_string()
+    };
+    let cfg = parse_config(&json).expect("parses");
+    let vision = cfg.vision.expect("vision tower present");
+    assert_eq!(
+        (vision.depth, vision.hidden_size, vision.num_heads),
+        (27, 1152, 16)
+    );
+    assert_eq!((vision.patch_size, vision.spatial_merge_size), (16, 2));
+    assert_eq!(vision.out_hidden_size, cfg.hidden_size);
+    assert!(vision.deepstack_visual_indexes.is_empty());
+    assert_eq!(vision.image_pad_token_id, 248_056);
+}
+
+#[test]
 fn the_family_parser_keeps_the_model_type_of_the_checkpoint() {
     let exp = parse_config(&fixture(|_| {})).expect("parses");
     assert_eq!(exp.model_type, "qwen4_exp");

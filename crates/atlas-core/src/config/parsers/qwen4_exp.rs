@@ -207,6 +207,9 @@ pub fn parse_qwen4_exp(raw: &serde_json::Value, model_type: &str) -> Result<Mode
         bail!("qwen4_exp text_config: unsupported indexer geometry {q:?}");
     }
     config.qwen4_exp = Some(q);
+    // The vision tower is Qwen3-VL's (vLLM builds Qwen3_VisionTransformer);
+    // image tokens take plain sequential positions, so no MRoPE grid.
+    config.vision = super::parse_vision_config(raw);
 
     finalize_config(&mut config, raw)?;
     Ok(config)

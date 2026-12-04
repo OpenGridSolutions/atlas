@@ -319,7 +319,7 @@ impl TransformerModel {
             );
         }
         self.set_row_slots(seq, true)?;
-        let run = self.prefill_rows(tokens, seq, RowLogits::All, false);
+        let run = self.prefill_rows(tokens, seq, RowLogits::All, false, None);
         self.set_row_slots(seq, false)?;
         run?;
         let stream = self.gpu.default_stream();

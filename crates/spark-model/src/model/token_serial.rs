@@ -142,12 +142,16 @@ impl TransformerModel {
     /// Appends `tokens` to the sequence through the layers' `prefill` in one
     /// chunk; `logits` selects the rows the LM head runs on. With
     /// `feed_draft` the rows also go to the draft head (`serial_spec`).
+    /// `image_rows_before`: for prompt chunks, the image placeholders of the
+    /// prompt before this chunk (their rows are taken); `None` for generated
+    /// tokens, whose placeholders are never replaced.
     pub(super) fn prefill_rows(
         &self,
         tokens: &[u32],
         seq: &mut SequenceState,
         logits: RowLogits,
         feed_draft: bool,
+        image_rows_before: Option<usize>,
     ) -> Result<()> {
         // The stream decode uses, so chunks and decode steps stay in order.
         let stream = self.gpu.default_stream();
@@ -172,6 +176,9 @@ impl TransformerModel {
         let meta = self.upload_rows_meta(seq, start, n, bs, stream)?;
         for (i, &token) in tokens.iter().enumerate() {
             self.embed(token, hidden.offset(i * h * 2), stream)?;
+        }
+        if let Some(before) = image_rows_before {
+            self.overlay_image_rows(tokens, before, hidden, stream)?;
         }
         let ctx = self.serial_ctx(Some(meta));
         for (i, layer) in self.layers.iter().enumerate() {
@@ -229,6 +236,59 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Replaces the embeddings of the chunk's image placeholder tokens by
+    /// the vision tower's rows (unscaled; the layers copy them into every
+    /// residual stream as they do token embeddings). The k-th placeholder
+    /// of the prompt takes row `vision_row_base + k`, `before` placeholders
+    /// precede the chunk, so an image may span chunks.
+    fn overlay_image_rows(
+        &self,
+        tokens: &[u32],
+        before: usize,
+        hidden: spark_runtime::gpu::DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let Some(pad) = self.image_pad_id() else {
+            return Ok(());
+        };
+        let Some(ve) = &self.vision_encoder else {
+            return Ok(());
+        };
+        if !tokens.contains(&pad) {
+            return Ok(());
+        }
+        let encoded = *self.vision_embed_patches.lock();
+        let base = *self.vision_row_base.lock();
+        let h = self.config.hidden_size;
+        anyhow::ensure!(
+            ve.out_hidden_size == h,
+            "vision rows of width {} for hidden size {h}",
+            ve.out_hidden_size
+        );
+        let mut row = before;
+        for (i, _) in tokens.iter().enumerate().filter(|(_, t)| **t == pad) {
+            anyhow::ensure!(
+                row < encoded,
+                "image placeholder {row} of the prompt, but {encoded} image rows encoded"
+            );
+            self.gpu.copy_d2d_async(
+                ve.buf_out.offset((base + row) * h * 2),
+                hidden.offset(i * h * 2),
+                h * 2,
+                stream,
+            )?;
+            row += 1;
+        }
+        Ok(())
+    }
+
+    /// The image placeholder token, when the model has a vision tower.
+    fn image_pad_id(&self) -> Option<u32> {
+        self.vision_encoder.as_ref()?;
+        let pad = self.config.vision.as_ref()?.image_pad_token_id;
+        (pad != 0).then_some(pad)
+    }
+
     /// Prefill of `tokens[start..start + len]` in prompt order; `tokens` is
     /// the whole prompt. Returns the logits of the last token processed.
     pub(crate) fn prefill_token_serial(
@@ -243,10 +303,16 @@ impl TransformerModel {
             seq.cached_prefix_tokens = 0;
             seq.prompt_len = tokens.len();
         }
+        let pad = self.image_pad_id();
+        let is_pad = |t: &u32| Some(*t) == pad;
+        let mut image_rows = tokens[..start].iter().filter(|t| is_pad(t)).count();
         let (mut at, end) = (start, start + len);
         while at < end {
             let n = (end - at).min(self.serial_prefill_rows);
-            if n == 1 {
+            let chunk = &tokens[at..at + n];
+            // A lone image placeholder needs the chunk path (decode embeds
+            // the token itself).
+            if n == 1 && !is_pad(&chunk[0]) {
                 self.decode(tokens[at], seq, stream)?;
             } else {
                 let logits = if at + n == end {
@@ -254,8 +320,9 @@ impl TransformerModel {
                 } else {
                     RowLogits::None
                 };
-                self.prefill_rows(&tokens[at..at + n], seq, logits, true)?;
+                self.prefill_rows(chunk, seq, logits, true, Some(image_rows))?;
             }
+            image_rows += chunk.iter().filter(|t| is_pad(t)).count();
             at += n;
         }
         seq.kv_valid_tokens = seq.kv_valid_tokens.max(start + len);

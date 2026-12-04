@@ -136,6 +136,17 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         true
     }
 
+    /// The Qwen3-VL tower (vLLM builds `Qwen3_VisionTransformer` for this
+    /// family); `None` for a checkpoint without one.
+    fn load_vision_encoder(
+        &self,
+        store: &WeightStore,
+        config: &ModelConfig,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Option<crate::layers::VisionEncoder>> {
+        crate::weight_loader::qwen3_vl_tower::load_qwen3_vl_tower(store, config, gpu)
+    }
+
     /// The MTP head is built from the checkpoint's `mtp.*` tensors
     /// ([`super::mtp`]).
     fn supports_draft_head(&self) -> bool {
