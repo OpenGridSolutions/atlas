@@ -66,6 +66,16 @@ pub struct ModelCard {
     pub speculative: bool,
 }
 
+/// The checkpoint carries an MTP head. The loaders decide on the tensor
+/// (`load_mtp_weights` checks `mtp.fc.weight`), not on the config: some
+/// checkpoints ship the head without `mtp_num_hidden_layers` (e.g.
+/// Qwen3-Next-80B). Only the shard headers are read.
+fn has_mtp_weights(model_dir: &Path, config: &ModelConfig) -> bool {
+    config.capabilities().has_mtp
+        || spark_runtime::fast_weights::locate_tensors(model_dir, |n| n == "mtp.fc.weight")
+            .is_ok_and(|found| !found.is_empty())
+}
+
 /// A minimal card for a model served outside the arena (transcription,
 /// image generation sidecars).
 pub fn sidecar_category(category: ModelCategory) -> serde_json::Value {
@@ -127,7 +137,7 @@ pub fn build(
         .flatten()
         .map(|p| p.name().to_string());
     let speculative = (args.speculative || args.dflash)
-        && (config.capabilities().has_mtp || ptx_set.dflash.is_some())
+        && (has_mtp_weights(model_dir, config) || ptx_set.dflash.is_some())
         && spark_model::factory::loader_for_config(config)
             .is_ok_and(|loader| loader.supports_draft_head());
     ModelCard {
@@ -143,5 +153,46 @@ pub fn build(
         sampling_non_thinking: card_for(false, false),
         sampling_tools: (!per_mode).then(|| card_for(false, true)),
         speculative,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-tensor checkpoint (`model.safetensors`) in a temp dir.
+    fn checkpoint_with(tensor: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let header =
+            format!(r#"{{"{tensor}":{{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}}}"#);
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend([0u8, 0]);
+        std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mtp_head_in_the_checkpoint_counts_without_the_config_field() {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.mtp_num_hidden_layers = 0;
+        assert!(has_mtp_weights(
+            checkpoint_with("mtp.fc.weight").path(),
+            &config
+        ));
+        assert!(!has_mtp_weights(
+            checkpoint_with("lm_head.weight").path(),
+            &config
+        ));
+    }
+
+    #[test]
+    fn config_field_alone_counts() {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.mtp_num_hidden_layers = 1;
+        assert!(has_mtp_weights(
+            checkpoint_with("lm_head.weight").path(),
+            &config
+        ));
     }
 }
