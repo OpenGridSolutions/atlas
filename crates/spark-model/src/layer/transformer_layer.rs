@@ -402,16 +402,8 @@ pub trait TransformerLayer: Send + Sync {
     /// per layer with GEMM for weight-heavy projections (amortizes bandwidth)
     /// and sequential ops for stateful/recurrent components.
     ///
-    /// # Arguments
-    /// * `hidden` - [K, hidden_size] BF16, read and written (K tokens contiguous)
-    /// * `residual` - [K, hidden_size] BF16, scratch for residual stream
-    /// * `num_tokens` - Number of tokens (K)
-    /// * `state` - Per-layer state
-    /// * `kv_cache` - Paged KV cache
-    /// * `seq_len` - Starting sequence length (before these tokens)
-    /// * `block_table` - Block table for KV cache
-    /// * `ctx` - Shared context
-    /// * `stream` - CUDA stream
+    /// `hidden` / `residual`: `[K, hidden_size]` BF16 (K = `num_tokens`
+    /// contiguous tokens); `seq_len`: sequence length before these tokens.
     ///
     /// Default: falls back to sequential single-token decode calls.
     #[allow(clippy::too_many_arguments)]
@@ -493,6 +485,12 @@ pub trait TransformerLayer: Send + Sync {
     /// - `EmptyLayerState` for pure attention layers
     /// - `SsmLayerState` for SSM/recurrent layers
     fn alloc_state(&self, gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>>;
+    /// The concrete layer, for family code that assembles parts from it
+    /// (a draft head reusing the layers' shared working memory). Default:
+    /// not exposed.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
     /// Host work before a decode step's kernels run; see [`DecodePrep`].
     fn prepare_decode(&self, _prep: &DecodePrep) -> Result<()> {
         Ok(())

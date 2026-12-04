@@ -103,8 +103,8 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         })
     }
 
-    /// The draft head is not implemented for this family; its tensors are
-    /// not loaded ([`inventory::skip_tensor`]).
+    /// The family's draft head is not the Qwen-shaped `MtpWeights`; it is
+    /// built by [`Self::build_serial_draft_head`].
     fn load_mtp_weights(
         &self,
         _store: &WeightStore,
@@ -136,10 +136,29 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         true
     }
 
-    /// The MTP head is not implemented for this family yet
-    /// ([`inventory::skip_tensor`] skips `mtp.*`).
+    /// The MTP head is built from the checkpoint's `mtp.*` tensors
+    /// ([`super::mtp`]).
     fn supports_draft_head(&self) -> bool {
-        false
+        true
+    }
+
+    fn build_serial_draft_head(
+        &self,
+        store: &WeightStore,
+        config: &ModelConfig,
+        gpu: &dyn GpuBackend,
+        layers: &[Box<dyn TransformerLayer>],
+        kv_layer: usize,
+    ) -> Result<Option<std::sync::Arc<dyn crate::serial_draft::SerialDraftHead>>> {
+        if !super::mtp::has_draft_head(store) {
+            return Ok(None);
+        }
+        let head = super::mtp::build_draft_head(store, config, gpu, layers, kv_layer)?;
+        tracing::info!(
+            "qwen4_exp: MTP draft head built (KV layer {kv_layer}, {:.1} MiB input working memory)",
+            head.scratch_bytes() as f64 / (1024.0 * 1024.0)
+        );
+        Ok(Some(std::sync::Arc::new(head)))
     }
 
     fn serial_prefill_rows(&self) -> usize {

@@ -29,13 +29,13 @@ pub fn has_compressed_expert_scales(store: &WeightStore, layer: usize) -> bool {
     ))
 }
 
-fn upload(gpu: &dyn GpuBackend, bytes: &[u8]) -> Result<DevicePtr> {
+pub(super) fn upload(gpu: &dyn GpuBackend, bytes: &[u8]) -> Result<DevicePtr> {
     let p = gpu.alloc(bytes.len())?;
     gpu.copy_h2d(bytes, p)?;
     Ok(p)
 }
 
-fn u64_table(gpu: &dyn GpuBackend, v: &[u64]) -> Result<DevicePtr> {
+pub(super) fn u64_table(gpu: &dyn GpuBackend, v: &[u64]) -> Result<DevicePtr> {
     upload(
         gpu,
         &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
@@ -198,7 +198,7 @@ fn gdn(store: &WeightStore, config: &ModelConfig, p: &str) -> Result<GdnWeights>
     })
 }
 
-fn attention(
+pub(super) fn attention(
     store: &WeightStore,
     config: &ModelConfig,
     p: &str,

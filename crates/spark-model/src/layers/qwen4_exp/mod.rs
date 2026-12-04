@@ -19,6 +19,7 @@
 
 mod attention;
 mod kernels;
+pub mod mtp;
 mod ple;
 mod prefill;
 mod scratch;
@@ -33,6 +34,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kv_cache::PagedKvCache;
 
 use self::kernels::{Kernels, StreamDims};
+pub use self::mtp::{MtpInputWeights, Qwen4MtpHead};
 pub use self::ple::Ple;
 pub use self::prefill::PREFILL_ROWS;
 use self::prefill::{Pass, PrefillKernels, PrefillScratch};
@@ -337,6 +339,10 @@ impl TransformerLayer for Qwen4ExpLayer {
 
     fn prepare_decode(&self, p: &DecodePrep) -> Result<()> {
         self.prepare(p)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn alloc_state(&self, _gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {

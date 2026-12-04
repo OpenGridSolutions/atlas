@@ -7,6 +7,7 @@ pub mod csf;
 pub mod inventory;
 pub mod layers;
 mod loader;
+pub mod mtp;
 pub mod ngram;
 mod tensors;
 

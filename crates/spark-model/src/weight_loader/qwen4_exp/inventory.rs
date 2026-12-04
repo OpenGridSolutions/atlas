@@ -14,25 +14,34 @@ pub fn is_ngram_table_row_tensor(name: &str) -> bool {
     name.contains(".ple_embedding.ngram_embedding.shard_")
 }
 
+/// True for the draft head's tensors (`mtp.*`). They stay on disk and are
+/// read only when a server builds the head (`--speculative`), so the
+/// weights arena does not carry them.
+pub fn is_draft_head_tensor(name: &str) -> bool {
+    name.starts_with("mtp.")
+}
+
+/// Tensors the weight loaders read from the checkpoint files on demand.
+pub fn on_disk_tensor(name: &str) -> bool {
+    is_ngram_table_row_tensor(name) || is_draft_head_tensor(name)
+}
+
 /// Tensors the weight loaders must not put on the device:
 ///
-/// * the n-gram table rows (read from disk on demand);
+/// * the n-gram table rows and the draft head (read from disk on demand);
 /// * `*.input_scale` — activation scales for 4-bit activations. Atlas runs
 ///   the experts with BF16 activations, as the model card's recipes do
 ///   (`FORCE_A16`), so they are never read;
-/// * `mtp.*` and `model.visual.*` — the draft head and the vision tower are
-///   not implemented for this family yet.
+/// * `model.visual.*` — the vision tower is not implemented for this
+///   family yet.
 pub fn skip_tensor(name: &str) -> bool {
-    is_ngram_table_row_tensor(name)
-        || name.ends_with(".input_scale")
-        || name.starts_with("mtp.")
-        || name.starts_with("model.visual.")
+    on_disk_tensor(name) || name.ends_with(".input_scale") || name.starts_with("model.visual.")
 }
 
 /// The family's filter for the weight loaders.
 pub const FILTER: TensorFilter = TensorFilter {
     skip: skip_tensor,
-    on_disk: is_ngram_table_row_tensor,
+    on_disk: on_disk_tensor,
 };
 
 #[cfg(test)]
@@ -46,7 +55,8 @@ mod tests {
         assert!((FILTER.on_disk)(&format!(
             "{p}.ngram_embedding.shard_3.weight_scale"
         )));
-        assert!((FILTER.skip)("mtp.fc_hidden.weight") && !(FILTER.on_disk)("mtp.fc_hidden.weight"));
+        assert!((FILTER.skip)("mtp.fc_hidden.weight") && (FILTER.on_disk)("mtp.fc_hidden.weight"));
+        assert!((FILTER.on_disk)("mtp.layers.0.mlp.experts.gate_up_proj"));
         assert!(!skip_tensor(&format!("{p}.ngram_embedding.weight_scale_2")));
         assert!(!skip_tensor(&format!("{p}.layer_multipliers")));
         assert!(!skip_tensor(&format!("{p}.ngram_heads_offsets")));
