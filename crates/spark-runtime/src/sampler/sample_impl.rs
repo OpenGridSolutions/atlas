@@ -14,6 +14,75 @@ pub fn sample_with_params_history(
     sample_with_params_seeded(data, params, token_history, params.seed)
 }
 
+/// The distribution a token is drawn from, after penalties, bias,
+/// top-n-sigma, temperature, top-k, min-p and top-p.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Distribution {
+    /// Temperature 0 (or nothing survived filtering): this token.
+    Greedy(u32),
+    /// Token ids with unnormalized weights, in the sampler's order.
+    Weighted(Vec<(u32, f32)>),
+}
+
+impl Distribution {
+    /// Probability of `token`.
+    pub fn prob(&self, token: u32) -> f32 {
+        match self {
+            Self::Greedy(t) => f32::from(u8::from(*t == token)),
+            Self::Weighted(w) => {
+                let sum: f32 = w.iter().map(|p| p.1).sum();
+                if sum <= 0.0 {
+                    return 0.0;
+                }
+                w.iter().find(|p| p.0 == token).map_or(0.0, |p| p.1 / sum)
+            }
+        }
+    }
+
+    /// The token at cumulative probability `u` (`0 <= u < 1`).
+    pub fn draw(&self, u: f32) -> u32 {
+        match self {
+            Self::Greedy(t) => *t,
+            Self::Weighted(probs) => {
+                let sum: f32 = probs.iter().map(|p| p.1).sum();
+                let threshold = u * sum;
+                let mut cumsum = 0.0f32;
+                for &(idx, prob) in probs {
+                    cumsum += prob;
+                    if cumsum >= threshold {
+                        return idx;
+                    }
+                }
+                probs.last().map_or(0, |p| p.0)
+            }
+        }
+    }
+
+    /// Speculative sampling with a fixed draft token (Leviathan et al.,
+    /// with a one-hot draft distribution): the draft is kept with
+    /// probability p(draft) (`u_accept`); otherwise the emitted token is
+    /// drawn from p with the draft removed (`u_resample`). Either way the
+    /// emitted token is distributed exactly as p. Returns the token and
+    /// whether it is the draft.
+    pub fn verify_draft(&self, draft: u32, u_accept: f32, u_resample: f32) -> (u32, bool) {
+        if u_accept < self.prob(draft) {
+            return (draft, true);
+        }
+        let residual = match self {
+            // p(draft) = 0 here, so the residual is p itself.
+            Self::Greedy(t) => return (*t, false),
+            Self::Weighted(w) => {
+                Self::Weighted(w.iter().copied().filter(|p| p.0 != draft).collect())
+            }
+        };
+        match &residual {
+            Self::Weighted(w) if !w.is_empty() => (residual.draw(u_resample), false),
+            // p was concentrated on the draft; u_accept fell on the boundary.
+            _ => (draft, true),
+        }
+    }
+}
+
 /// Core sampling pipeline with explicit seed control.
 /// `seed` overrides the RNG for deterministic sampling. None = thread_rng.
 pub fn sample_with_params_seeded(
@@ -22,6 +91,24 @@ pub fn sample_with_params_seeded(
     token_history: &[u32],
     seed: Option<u64>,
 ) -> u32 {
+    let random_val: f32 = if let Some(s) = seed {
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(s);
+        rng.r#gen::<f32>()
+    } else {
+        rand::random::<f32>()
+    };
+    sampling_distribution(data, params, token_history).draw(random_val)
+}
+
+/// The distribution `sample_with_params_seeded` draws from: FP32 logits
+/// `data` (4 bytes each) through the whole pipeline.
+pub fn sampling_distribution(
+    data: &[u8],
+    params: &SamplingParams,
+    token_history: &[u32],
+) -> Distribution {
     let n = data.len() / 4;
     let top_k = params.top_k as usize;
     let top_p = params.top_p;
@@ -57,12 +144,14 @@ pub fn sample_with_params_seeded(
     // penalties + logit_bias actually re-order logits, so as long as those
     // ran first, this argmax is correct AND respects caller config.
     if params.temperature <= 0.0 {
-        return raw_logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0);
+        return Distribution::Greedy(
+            raw_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0),
+        );
     }
     let temperature = params.temperature;
 
@@ -93,12 +182,14 @@ pub fn sample_with_params_seeded(
 
     if logits.is_empty() {
         // Fallback: if top-n-sigma filtered everything, use argmax of original
-        return raw_logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0);
+        return Distribution::Greedy(
+            raw_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0),
+        );
     }
 
     // ── 3. Rank-dependent filtering (top-k / min-p / top-p) ──
@@ -181,23 +272,5 @@ pub fn sample_with_params_seeded(
         probs.truncate(cutoff);
     }
 
-    // Multinomial sample from the filtered distribution.
-    let sum: f32 = probs.iter().map(|p| p.1).sum();
-    let random_val: f32 = if let Some(s) = seed {
-        use rand::Rng;
-        use rand::SeedableRng;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(s);
-        rng.r#gen::<f32>()
-    } else {
-        rand::random::<f32>()
-    };
-    let threshold = random_val * sum;
-    let mut cumsum = 0.0f32;
-    for &(idx, prob) in &probs {
-        cumsum += prob;
-        if cumsum >= threshold {
-            return idx;
-        }
-    }
-    probs.last().map_or(0, |p| p.0)
+    Distribution::Weighted(probs)
 }
