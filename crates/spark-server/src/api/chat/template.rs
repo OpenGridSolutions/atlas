@@ -36,6 +36,7 @@ pub(super) fn render_template(
     enable_thinking: bool,
     thinking_budget: Option<u32>,
     tools_active: bool,
+    trusted_system_prefix: Option<&str>,
 ) -> Result<TemplateOut, Response> {
     // Use closed thinking when client doesn't explicitly enable it.
     let template_thinking = enable_thinking;
@@ -103,6 +104,7 @@ pub(super) fn render_template(
         template_thinking,
         effort,
         rt.behavior.disable_tool_steering,
+        trusted_system_prefix,
     ) {
         Ok(t) => t,
         Err(e) => {

@@ -51,11 +51,22 @@ impl ChatTokenizer {
         // Load OpenAI-variant template if it exists (jinja-templates/openai/{model_type}.jinja).
         // This variant gates historical <think> wrappers on enable_thinking, preventing
         // spontaneous thinking during tool-use when thinking is disabled.
-        let openai_jinja_env = super::jinja_helpers::load_openai_template(model_type, repo_root)
-            .and_then(|tmpl| {
-                tracing::info!("Loaded OpenAI-variant Jinja template for {model_type}");
-                super::jinja_helpers::build_jinja_env(&tmpl).ok()
-            });
+        let openai_template = super::jinja_helpers::load_openai_template(model_type, repo_root);
+        let openai_jinja_env = openai_template.as_ref().and_then(|tmpl| {
+            tracing::info!("Loaded OpenAI-variant Jinja template for {model_type}");
+            super::jinja_helpers::build_jinja_env(tmpl).ok()
+        });
+
+        let tokenizer_json = std::fs::read_to_string(&tokenizer_path)
+            .with_context(|| format!("reading {}", tokenizer_path.display()))?;
+        let mut templates = vec![chat_template.as_str()];
+        templates.extend(openai_template.as_deref());
+        let guard = super::data_guard::DataGuard::new(&tokenizer_json, &templates)?;
+        tracing::info!(
+            "Request data is tokenized without these {} control tokens: {:?}",
+            guard.spellings().len(),
+            guard.spellings()
+        );
 
         tracing::info!("Loaded tokenizer from {}", tokenizer_path.display());
         Ok(Self {
@@ -66,6 +77,7 @@ impl ChatTokenizer {
             jinja_env,
             openai_jinja_env,
             thinking_effort: super::effort::TemplateEffort::for_model_type(model_type),
+            guard,
         })
     }
 
@@ -126,6 +138,7 @@ impl ChatTokenizer {
             enable_thinking,
             None,
             disable_tool_steering,
+            None,
         )
     }
 
@@ -138,6 +151,7 @@ impl ChatTokenizer {
         enable_thinking: bool,
         effort: Option<&str>,
         disable_tool_steering: bool,
+        trusted_system_prefix: Option<&str>,
     ) -> Result<Vec<u32>> {
         let tmpl = self
             .jinja_env
@@ -154,9 +168,12 @@ impl ChatTokenizer {
         // template's iteration sees a dict. Other templates (Qwen,
         // Mistral, Hermes) typically wrap with `tojson` and don't
         // depend on `.items()`, so the parsed dict round-trips fine.
-        let messages_for_render = normalize_tool_call_arguments(messages);
+        let (messages_for_render, tools_for_render) =
+            self.request_data(messages, tools, trusted_system_prefix);
         let messages_val = minijinja::Value::from_serialize(&messages_for_render);
-        let tools_val = tools.map(minijinja::Value::from_serialize);
+        let tools_val = tools_for_render
+            .as_ref()
+            .map(minijinja::Value::from_serialize);
 
         // Diagnostic "continue final message" mode: when the LAST message is an
         // assistant turn, render WITHOUT a generation prompt and strip the
@@ -217,7 +234,38 @@ impl ChatTokenizer {
             );
         }
 
-        self.encode(&rendered)
+        self.guard.encode(&self.tokenizer, &rendered)
+    }
+
+    /// Messages and tool definitions as a template gets them: tool-call
+    /// arguments parsed to JSON values (F76), and every data string marked
+    /// so it cannot become a control token (`data_guard`).
+    fn request_data(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        trusted_system_prefix: Option<&str>,
+    ) -> (Vec<serde_json::Value>, Option<Vec<serde_json::Value>>) {
+        let messages = normalize_tool_call_arguments(messages);
+        (
+            super::guard_request::guard_messages(&self.guard, &messages, trusted_system_prefix),
+            tools.map(|t| super::guard_request::guard_tools(&self.guard, t)),
+        )
+    }
+
+    /// `value` with every string in it marked as request data, for text the
+    /// server builds from request data outside the template (the tool
+    /// definitions inside a parser's instructions). A value that does not
+    /// survive the round trip is returned unchanged.
+    pub fn guarded<T>(&self, value: &T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + Clone,
+    {
+        let Ok(mut json) = serde_json::to_value(value) else {
+            return value.clone();
+        };
+        super::guard_request::mark_tree(&self.guard, &mut json);
+        serde_json::from_value(json).unwrap_or_else(|_| value.clone())
     }
 
     /// Apply the OpenAI-variant template (if available), falling back to the default.
@@ -236,11 +284,14 @@ impl ChatTokenizer {
             enable_thinking,
             None,
             disable_tool_steering,
+            None,
         )
     }
 
     /// [`Self::apply_chat_template_openai`] with the reasoning effort the
-    /// request names (`None`: the model type's default level).
+    /// request names (`None`: the model type's default level) and the text
+    /// the server itself put at the start of the first message
+    /// (`trusted_system_prefix`, see `guard_request::guard_messages`).
     pub fn apply_chat_template_openai_effort(
         &self,
         messages: &[serde_json::Value],
@@ -248,6 +299,7 @@ impl ChatTokenizer {
         enable_thinking: bool,
         effort: Option<&str>,
         disable_tool_steering: bool,
+        trusted_system_prefix: Option<&str>,
     ) -> Result<Vec<u32>> {
         if let Some(ref env) = self.openai_jinja_env {
             let tmpl = env
@@ -256,9 +308,12 @@ impl ChatTokenizer {
             // F76: pre-parse tool_call argument strings into dicts. See
             // apply_chat_template_jinja above for the failure mode
             // (`map has no method named items` on the second turn).
-            let messages_for_render = normalize_tool_call_arguments(messages);
+            let (messages_for_render, tools_for_render) =
+                self.request_data(messages, tools, trusted_system_prefix);
             let messages_val = minijinja::Value::from_serialize(&messages_for_render);
-            let tools_val = tools.map(minijinja::Value::from_serialize);
+            let tools_val = tools_for_render
+                .as_ref()
+                .map(minijinja::Value::from_serialize);
             let reasoning_effort: minijinja::Value = if enable_thinking {
                 self.thinking_effort.level(effort).into()
             } else {
@@ -276,7 +331,7 @@ impl ChatTokenizer {
             let rendered = tmpl
                 .render(ctx)
                 .map_err(|e| anyhow::anyhow!("Failed to render OpenAI Jinja template: {e}"))?;
-            self.encode(&rendered)
+            self.guard.encode(&self.tokenizer, &rendered)
         } else {
             self.render_jinja(
                 messages,
@@ -284,6 +339,7 @@ impl ChatTokenizer {
                 enable_thinking,
                 effort,
                 disable_tool_steering,
+                trusted_system_prefix,
             )
         }
     }

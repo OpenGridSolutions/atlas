@@ -25,6 +25,10 @@ pub(super) struct Prepared {
     pub(super) loops: loop_detect::LoopDetectOut,
 }
 
+/// What separates the parser's tool instructions from the client's own
+/// system text.
+const TOOL_PROMPT_SEPARATOR: &str = "\n\n";
+
 #[allow(clippy::result_large_err)]
 pub(super) fn prepare_prompt(
     state: &Arc<AppState>,
@@ -40,17 +44,32 @@ pub(super) fn prepare_prompt(
     // (The 2026-05-25 attempt to inject the qwen3_coder prompt as well was
     // reverted: two competing tool-format guidances made the model emit
     // literal `<tool_call>` XML as content.)
+    // The instructions spell the model's tool-call tokens on purpose and
+    // keep them; the tool definitions inside are request data and are
+    // marked so their text cannot become control tokens. The client's own
+    // system text follows after `TOOL_PROMPT_SEPARATOR`.
+    let mut trusted_system_prefix: Option<String> = None;
     if tools_active && let Some(ref parser) = rt.tool_call_parser {
         let default_choice = crate::tool_parser::ToolChoice::Mode("auto".to_string());
         let tool_choice = req.tool_choice.as_ref().unwrap_or(&default_choice);
-        let tool_prompt = parser.system_prompt(req.tools.as_deref().unwrap_or(&[]), tool_choice);
+        let tools: Vec<crate::tool_parser::ToolDefinition> = req
+            .tools
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|t| rt.tokenizer.guarded(t))
+            .collect();
+        let tool_prompt = parser.system_prompt(&tools, tool_choice);
         if let Some(first) = req.messages.first_mut().filter(|m| m.role == "system") {
-            first.content.text = format!("{}\n\n{}", tool_prompt, first.content.text);
+            let prefix = format!("{tool_prompt}{TOOL_PROMPT_SEPARATOR}");
+            first.content.text = format!("{prefix}{}", first.content.text);
+            trusted_system_prefix = Some(prefix);
         } else {
             req.messages.insert(
                 0,
-                crate::openai::IncomingMessage::synthetic_system(tool_prompt),
+                crate::openai::IncomingMessage::synthetic_system(tool_prompt.clone()),
             );
+            trusted_system_prefix = Some(tool_prompt);
         }
     }
 
@@ -108,6 +127,7 @@ pub(super) fn prepare_prompt(
         enable_thinking,
         thinking_budget,
         tools_active,
+        trusted_system_prefix.as_deref(),
     )?;
 
     Ok(Prepared {

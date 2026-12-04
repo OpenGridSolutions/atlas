@@ -62,7 +62,9 @@ fn normalize_tool_call_arguments(messages: &[serde_json::Value]) -> Vec<serde_js
 
 /// Wraps a HuggingFace tokenizer with Jinja chat template support.
 mod chat_impl;
+mod data_guard;
 mod effort;
+mod guard_request;
 mod jinja_helpers;
 pub use jinja_helpers::tokenizer_dir;
 
@@ -81,6 +83,8 @@ pub struct ChatTokenizer {
     /// Levels of the template variable `reasoning_effort` while thinking is
     /// on (`tool_defaults.toml`, `[template_reasoning_effort]`).
     thinking_effort: effort::TemplateEffort,
+    /// Tokenizes request data without control tokens.
+    guard: data_guard::DataGuard,
 }
 
 /// Wrapper around tokenizers::DecodeStream that hides the generic parameters.
@@ -110,3 +114,6 @@ mod tests;
 
 #[cfg(test)]
 mod compat_tests;
+
+#[cfg(test)]
+mod guard_tests;
