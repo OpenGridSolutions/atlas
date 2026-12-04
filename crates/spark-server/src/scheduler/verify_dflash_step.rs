@@ -60,13 +60,27 @@ pub fn step_verify_dflash(
     // `[tokens.len(), vocab]` BF16 into `logits_buffer`; the helper
     // reads it back, dequant + 8-stage pipeline + argmax per slot.
     // Fail-safe falls back to the raw GPU argmax on D2H failure.
-    let verified = crate::scheduler::verify_sampled::verify_tokens(
-        model,
-        &verified_argmax,
-        drafts,
-        a,
-        verify_ctx,
-    );
+    // Models whose verify rows compute exactly what their decode steps
+    // compute also choose and report every position as decode does.
+    let (verified, exact_lps) = if model.verifies_drafts_of_any_length() {
+        crate::scheduler::verify_sampled::verify_tokens_exact(
+            model,
+            verified_argmax.len(),
+            drafts,
+            a,
+            verify_ctx,
+        )
+        .unwrap_or_else(|| (verified_argmax.clone(), Vec::new()))
+    } else {
+        let v = crate::scheduler::verify_sampled::verify_tokens(
+            model,
+            &verified_argmax,
+            drafts,
+            a,
+            verify_ctx,
+        );
+        (v, Vec::new())
+    };
 
     // `decode_verify` already advanced `seq.seq_len` by `tokens.len()` and
     // pushed all γ+1 tokens into `seq.tokens`. The accept-prefix logic below
@@ -111,14 +125,18 @@ pub fn step_verify_dflash(
 
     // Logprobs of the emitted positions (read before any later forward
     // reuses the logits buffer).
-    let lps = match a.top_logprobs {
-        Some(k) => extract_verify_logprobs(model, &verified, k),
+    let lps: Vec<Option<crate::api::TokenLogprobs>> = match a.top_logprobs {
+        Some(_) if !exact_lps.is_empty() => exact_lps,
+        Some(k) => extract_verify_logprobs(model, &verified, k)
+            .into_iter()
+            .map(Some)
+            .collect(),
         None => Vec::new(),
     };
 
     // Emit accepted drafts.
     for i in 0..num_accepted {
-        emit_token(a, drafts[i], lps.get(i).cloned());
+        emit_token(a, drafts[i], lps.get(i).cloned().flatten());
         if a.finished {
             return;
         }
@@ -129,7 +147,7 @@ pub fn step_verify_dflash(
     let bonus_idx = num_accepted;
     if bonus_idx < verified.len() {
         let bonus = verified[bonus_idx];
-        emit_token(a, bonus, lps.get(bonus_idx).cloned());
+        emit_token(a, bonus, lps.get(bonus_idx).cloned().flatten());
         if a.finished {
             return;
         }

@@ -40,38 +40,74 @@ pub fn verify_tokens(
             model, argmax_ids, a, ctx,
         );
     }
-    let k = argmax_ids.len();
+    match verify_positions(model, argmax_ids.len(), drafts, a, ctx, false) {
+        Some((picks, _)) => picks,
+        None => argmax_ids.to_vec(),
+    }
+}
+
+/// [`verify_tokens`] where every position, at every temperature, goes
+/// through the decode step's own processing and sampler
+/// (`decode_logits_seq::process_seq_logits`): exact ties are broken as
+/// decode breaks them, and each emitted token's logprobs are taken from the
+/// same processed logits decode reports them from. For models whose verify
+/// rows compute exactly what decode steps compute (token-serial families).
+/// `None` when the logits cannot be read.
+pub fn verify_tokens_exact(
+    model: &dyn Model,
+    rows: usize,
+    drafts: &[u32],
+    a: &mut ActiveSeq,
+    ctx: &LogitsContext,
+) -> Option<(Vec<u32>, Vec<Option<crate::api::TokenLogprobs>>)> {
+    verify_positions(model, rows, drafts, a, ctx, a.top_logprobs.is_some())
+}
+
+fn verify_positions(
+    model: &dyn Model,
+    k: usize,
+    drafts: &[u32],
+    a: &mut ActiveSeq,
+    ctx: &LogitsContext,
+    want_logprobs: bool,
+) -> Option<(Vec<u32>, Vec<Option<crate::api::TokenLogprobs>>)> {
+    if k == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
     let vocab = model.vocab_size();
     // `decode_verify_*` writes BF16 logits `[k, vocab]`.
     let mut buf = vec![0u8; k * vocab * 2];
-    if model
+    model
         .copy_logits_to_host(model.logits_buffer_ptr(), &mut buf)
-        .is_err()
-    {
-        return argmax_ids.to_vec();
-    }
+        .ok()?;
     let history_len = a.output_tokens.len();
     let grammar_before = a.grammar_state.as_ref().map(|gs| gs.num_history_steps());
     let mut picks = Vec::with_capacity(k);
-    let mut rejected = false;
+    let mut logprobs = Vec::with_capacity(k);
     for i in 0..k {
         let slice = &buf[i * vocab * 2..(i + 1) * vocab * 2];
         // Per-token seed as in the normal path (seed + tokens so far).
         let step_seed = a.seed.map(|s| s.wrapping_add(a.output_tokens.len() as u64));
-        let dist = position_distribution(slice, vocab, a, ctx, step_seed);
+        let (dist, processed) = position_distribution(slice, vocab, a, ctx, step_seed);
         let (u_accept, u_draw) = uniform_pair(step_seed);
+        let lp = |token: u32| {
+            a.top_logprobs
+                .filter(|_| want_logprobs)
+                .map(|n| super::logprobs::extract_logprobs_from_f32(&processed, token, n as usize))
+        };
         let token = match drafts.get(i) {
             Some(&draft) => {
                 let (token, kept) = dist.verify_draft(draft, u_accept, u_draw);
                 if !kept {
+                    logprobs.push(lp(token));
                     picks.push(token);
-                    rejected = true;
                     break;
                 }
                 token
             }
             None => dist.draw(u_draw),
         };
+        logprobs.push(lp(token));
         picks.push(token);
         if i + 1 == k {
             break;
@@ -87,11 +123,8 @@ pub fn verify_tokens(
         }
     }
     // Ended early without a rejection (the grammar refused a kept token):
-    // the remaining positions fall back to the argmax, as the greedy path
-    // does; `emit_token`'s own grammar check then ends the response.
-    while !rejected && picks.len() < k {
-        picks.push(argmax_ids[picks.len()]);
-    }
+    // the response ends there (`emit_token`'s own grammar check ends it on
+    // that token), so no further position is emitted.
     a.output_tokens.truncate(history_len);
     if let (Some(before), Some(gs)) = (grammar_before, a.grammar_state.as_mut()) {
         let advanced = gs.num_history_steps().saturating_sub(before);
@@ -99,18 +132,19 @@ pub fn verify_tokens(
             gs.rollback(advanced);
         }
     }
-    picks
+    Some((picks, logprobs))
 }
 
 /// The distribution the normal decode path would sample this position
-/// from (`decode_logits_seq::process_seq_logits`).
+/// from (`decode_logits_seq::process_seq_logits`), and the processed
+/// (masked, penalised) logits it reports logprobs from.
 fn position_distribution(
     bf16: &[u8],
     vocab: usize,
     a: &mut ActiveSeq,
     ctx: &LogitsContext,
     step_seed: Option<u64>,
-) -> Distribution {
+) -> (Distribution, Vec<f32>) {
     let mut logits: Vec<f32> = (0..vocab)
         .map(|j| bf16_to_f32(bf16[j * 2], bf16[j * 2 + 1]))
         .collect();
@@ -128,7 +162,7 @@ fn position_distribution(
         &params,
         PositionKind::FinalDecode,
     ) {
-        return Distribution::Greedy(forced);
+        return (Distribution::Greedy(forced), logits);
     }
     // Penalties and bias are already applied; the sampler only shapes.
     let shape = SamplingParams {
@@ -141,5 +175,5 @@ fn position_distribution(
         ..SamplingParams::greedy(0)
     };
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-    sampling_distribution(&bytes, &shape, &[])
+    (sampling_distribution(&bytes, &shape, &[]), logits)
 }
