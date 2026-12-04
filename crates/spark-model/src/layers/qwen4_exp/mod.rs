@@ -37,6 +37,9 @@ use self::kernels::{Kernels, StreamDims};
 pub use self::mtp::{MtpInputWeights, Qwen4MtpHead};
 pub use self::ple::Ple;
 pub use self::prefill::PREFILL_ROWS;
+pub use self::prefill::timing::{
+    StageTimes, enabled as stage_timing_enabled, take as take_stage_times,
+};
 use self::prefill::{Pass, PrefillKernels, PrefillScratch};
 use self::scratch::Scratch;
 use self::weights::{Mixer, MoeWeights, Sublayer};
@@ -302,6 +305,8 @@ impl TransformerLayer for Qwen4ExpLayer {
             n: num_tokens as u32,
         };
         let s = p.s;
+        let mark = |stage| prefill::timing::mark(p.gpu, stream, stage);
+        prefill::timing::start(p.gpu, stream)?;
 
         if self.is_first {
             p.expand(d, hidden)?;
@@ -312,9 +317,11 @@ impl TransformerLayer for Qwen4ExpLayer {
                 .conv_state
                 .offset(config.gdn_conv_state_bytes());
             ple.forward_prefill(&p, d, history, meta.positions)?;
+            mark("ple")?;
         }
 
         p.mix(d, &self.attn_mixer, s.inj_a, s.x)?;
+        mark("mix")?;
         match &self.sublayer {
             Sublayer::Gdn(w) => {
                 let sigmoid = self.shared.family.gdn_output_gate_sigmoid;
@@ -326,13 +333,17 @@ impl TransformerLayer for Qwen4ExpLayer {
             }
         }
         p.post(d, s.y, s.inj_a)?;
+        mark("post")?;
 
         p.mix(d, &self.mlp_mixer, s.inj_b, s.x)?;
+        mark("mix")?;
         prefill::moe(&p, config, &self.moe)?;
         p.post(d, s.y, s.inj_b)?;
+        mark("post")?;
 
         if let Some(m) = &self.final_mixer {
             p.mix(d, m, DevicePtr::NULL, hidden)?;
+            mark("mix_final")?;
         }
         Ok(())
     }

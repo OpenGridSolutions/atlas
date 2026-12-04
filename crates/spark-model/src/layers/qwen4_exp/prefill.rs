@@ -10,6 +10,7 @@
 
 mod scratch;
 mod sublayers;
+pub mod timing;
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};

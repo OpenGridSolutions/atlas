@@ -41,10 +41,12 @@ pub(in crate::layers::qwen4_exp) fn gdn(
     // wide = [q | k | v] per token, mid_a = z, mid_b = recurrence output.
     let (qkv, z, core, normed) = (s.wide, s.mid_a, s.mid_b, s.mid_c);
 
+    let mark = |stage| super::timing::mark(gpu, stream, stage);
     p.linear(s.x, &w.qkv, qkv)?;
     p.linear(s.x, &w.z, z)?;
     p.linear(s.x, &w.a, s.gdn_a)?;
     p.linear(s.x, &w.b, s.gdn_b)?;
+    mark("gdn_in_proj")?;
     KernelLaunch::new(gpu, p.k.gdn_gates_split)
         .grid([n, 1, 1])
         .block([64, 1, 1])
@@ -56,6 +58,7 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         .arg_ptr(s.beta)
         .arg_u32(nv)
         .launch(stream)?;
+    mark("gdn_gates")?;
     // Conv over [q | k | v] with SiLU, in place; then q and k heads are
     // L2-normalised.
     ops::conv1d_update_prefill(
@@ -73,6 +76,7 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         conv_dim,
         stream,
     )?;
+    mark("gdn_conv")?;
     ops::l2_norm(
         gpu,
         p.pk.l2_norm,
@@ -84,6 +88,7 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         conv_dim,
         stream,
     )?;
+    mark("gdn_l2")?;
     ops::gdn_prefill_persistent(
         gpu,
         p.pk.gdn,
@@ -105,6 +110,7 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         nv,
         stream,
     )?;
+    mark("gdn_kernel")?;
     KernelLaunch::new(gpu, p.pk.gdn_out_norm_bf16)
         .grid([n * nv, 1, 1])
         .block([128, 1, 1])
@@ -116,7 +122,9 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         .arg_f32(config.rms_norm_eps as f32)
         .arg_u32(u32::from(sigmoid_gate))
         .launch(stream)?;
-    p.linear(normed, &w.out, s.y)
+    mark("gdn_out_norm")?;
+    p.linear(normed, &w.out, s.y)?;
+    mark("gdn_out_proj")
 }
 
 /// Attention for tokens at positions `start..start + n`. K/V and index keys
@@ -140,6 +148,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
     // mid_b = attention output, mid_c = gated output.
     let (qg, queries, out, gated) = (s.wide, s.mid_a, s.mid_b, s.mid_c);
     let gates = qg.offset(q_dim as usize * 2);
+    let mark = |stage| super::timing::mark(gpu, stream, stage);
 
     p.linear(s.x, &w.q, qg)?;
     ops::deinterleave_qg_split(
@@ -155,6 +164,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
     )?;
     p.linear(s.x, &w.k, s.k)?;
     p.linear(s.x, &w.v, s.v)?;
+    mark("attn_qkv_proj")?;
     let (qn, kn) = (
         DenseWeight { weight: w.q_norm },
         DenseWeight { weight: w.k_norm },
@@ -186,7 +196,9 @@ pub(in crate::layers::qwen4_exp) fn attention(
         g.theta,
         stream,
     )?;
+    mark("attn_norm_rope")?;
     cache_write(gpu, p.k, &g, s.k, s.v, meta.slot, n, stream)?;
+    mark("attn_cache_write")?;
     p.linear(s.x, &w.index_qk, s.index_qk)?;
     index_write(
         gpu,
@@ -200,6 +212,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
         stream,
     )?;
 
+    mark("attn_index")?;
     let end = start + n as usize;
     let inv_sqrt_d = 1.0 / (g.hd as f32).sqrt();
     if end <= g.full_attention_tokens() {
@@ -262,6 +275,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
             )?;
         }
     }
+    mark("attn_core")?;
     ops::sigmoid_gate_mul_batched(
         gpu,
         p.pk.sigmoid_gate_mul,
@@ -273,7 +287,8 @@ pub(in crate::layers::qwen4_exp) fn attention(
         n,
         stream,
     )?;
-    p.linear(gated, &w.o, s.y)
+    p.linear(gated, &w.o, s.y)?;
+    mark("attn_out_proj")
 }
 
 /// MoE: tokens are grouped by expert, so each routed expert's weights are
@@ -290,6 +305,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
     let sh_inter = config.shared_expert_intermediate_size as u32;
     let [gate_up_dims, down_dims] = expert_scale_dims(config);
     let routed_rows = n * top_k;
+    let mark = |stage| super::timing::mark(gpu, stream, stage);
 
     // Router logits in FP32 (same tiles and launch as the BF16 GEMM).
     ops::dense_gemm_bf16_pipelined(
@@ -304,6 +320,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         stream,
     )
     .context("MoE router")?;
+    mark("moe_router")?;
     ops::moe_topk_softmax_batched(
         gpu,
         p.pk.moe_topk,
@@ -329,6 +346,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         top_k,
         stream,
     )?;
+    mark("moe_topk_sort")?;
     let routed = Routed::Offsets(s.expert_offsets, e);
     let mut scale_ptrs = [DevicePtr::NULL; 3];
     for (ptrs, (proj, slots, slot_ptrs, dims)) in scale_ptrs.iter_mut().zip([
@@ -339,6 +357,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         *ptrs = routed_scales(gpu, p.k, proj, routed, slots, slot_ptrs, dims, stream)?;
     }
     let [gate_scales, up_scales, down_scales] = scale_ptrs;
+    mark("moe_scales")?;
     // An expert serves at most every token of the chunk once.
     let m_tiles = n.div_ceil(64);
     for (proj, slot_ptrs, out) in [
@@ -372,6 +391,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
             .arg_u32(len)
             .launch(stream)
     };
+    mark("moe_gate_up")?;
     swiglu(s.expert_gate, s.expert_up, routed_rows * inter)?;
     ops::moe_w4a16_grouped_gemm_ptrtable(
         gpu,
@@ -389,6 +409,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         m_tiles,
         stream,
     )?;
+    mark("moe_down")?;
     ops::moe_unpermute_reduce_indexed(
         gpu,
         p.pk.moe_unpermute,
@@ -401,6 +422,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         top_k,
         stream,
     )?;
+    mark("moe_unpermute")?;
     // Shared expert: down(silu(gate(x)) * up(x)), blended in with its gate.
     p.linear(s.x, &w.sh_gate, s.sh_gate)?;
     p.linear(s.x, &w.sh_up, s.sh_up)?;
@@ -416,5 +438,6 @@ pub(in crate::layers::qwen4_exp) fn moe(
         h,
         n,
         stream,
-    )
+    )?;
+    mark("moe_shared")
 }
