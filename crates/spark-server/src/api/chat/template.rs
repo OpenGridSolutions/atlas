@@ -135,10 +135,9 @@ pub(super) fn render_template(
         if has_unclosed_think && !enable_thinking {
             tracing::info!(
                 "Template-forced thinking detected (unclosed \\<think\\> in prompt tail) — \
-                 overriding enable_thinking=true with budget={}",
-                rt.behavior.max_thinking_budget,
+                 overriding enable_thinking=true",
             );
-            (true, Some(rt.behavior.max_thinking_budget))
+            (true, thinking_budget)
         } else {
             (enable_thinking, thinking_budget)
         }

@@ -35,8 +35,8 @@ model_type = "qwen4_exp"
 [behavior]
 # The model thinks by default (base model card: enable_thinking on,
 # reasoning_effort xhigh). Reports on the checkpoint show occasional
-# thinking that never terminates, so the budget is capped and the loop
-# watchdog stays on.
+# thinking that never terminates; the loop watchdog is the guard against
+# it (no thinking budget since 2026-12-05: the model ends thinking itself).
 enable_loop_watchdog = true
 # Temperature, top_p and top_k come from the [sampling.*] sections per
 # mode (the model card gives values for thinking and for no thinking),
@@ -44,7 +44,8 @@ enable_loop_watchdog = true
 sampling_per_mode = true
 thinking_default = true
 thinking_in_tools = true
-max_thinking_budget = 4096
+# No thinking budget: the model ends its thinking itself (the server forces
+# </think> only for a budget the client or the operator names).
 # The attention kernels of this target read a BF16 KV cache.
 default_kv_dtype = "bf16"
 

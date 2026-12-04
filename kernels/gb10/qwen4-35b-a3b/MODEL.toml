@@ -41,10 +41,8 @@ model_type = "qwen4_moe"
 # (tool_defaults.toml, [template_reasoning_effort.qwen4_moe]).
 thinking_default = true
 thinking_in_tools = true
-# The card allows up to 262144 reasoning tokens. The ceiling here bounds a
-# single answer's thinking; a request's `thinking.budget_tokens` wins below
-# it, `--max-thinking-budget` overrides it.
-max_thinking_budget = 16384
+# No thinking budget: the model ends its thinking itself (the server forces
+# </think> only for a budget the client or the operator names).
 enable_loop_watchdog = true
 # Temperature, top_p and top_k come from the [sampling.*] sections per
 # mode (the model card gives values for thinking and for no thinking),

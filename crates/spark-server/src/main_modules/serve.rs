@@ -1256,6 +1256,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         request_tx,
         vision_max_pixels,
         tool_max_tokens: args.tool_max_tokens,
+        operator_max_thinking_budget: args.max_thinking_budget,
         compaction: crate::compaction::CompactionConfig::from_args(&args)?,
         compaction_index: std::sync::Arc::new(crate::compaction::CompactionIndex::new(
             crate::compaction::index::DEFAULT_RAM_ENTRIES,

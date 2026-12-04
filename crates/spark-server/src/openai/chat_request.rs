@@ -304,11 +304,6 @@ impl ChatTemplateKwargs {
     }
 }
 
-/// Default thinking budget when thinking is enabled but no explicit budget set.
-/// 256 tokens is enough for the model to plan without overthinking — longer
-/// budgets waste decode throughput on reasoning that rarely improves output.
-const DEFAULT_THINKING_BUDGET: u32 = 256;
-
 impl ChatCompletionRequest {
     /// Resolve thinking parameters from all supported request-body formats
     /// into a single `(enable_thinking: bool, thinking_budget: Option<u32>)`
@@ -337,6 +332,16 @@ impl ChatCompletionRequest {
     /// `None` = use the boot-global watchdog parameters.
     pub fn repetition_detection(&self) -> Option<RepetitionDetectionParams> {
         self.repetition_detection
+    }
+
+    /// Output tokens to assume for estimates: the request's `max_tokens`,
+    /// or [`OUTPUT_ESTIMATE_WITHOUT_LIMIT`] when it names none.
+    pub fn output_tokens_estimate(&self) -> usize {
+        if self.max_tokens == NO_CLIENT_LIMIT {
+            OUTPUT_ESTIMATE_WITHOUT_LIMIT
+        } else {
+            self.max_tokens
+        }
     }
 
     pub fn thinking_explicitly_requested(&self) -> bool {
@@ -391,16 +396,15 @@ impl ChatCompletionRequest {
         if let Some(ref rc) = self.reasoning
             && let Some(ref effort) = rc.effort
         {
-            let budget = match effort.as_str() {
-                "none" => 0,
-                "minimal" => 64,
-                "low" => 128,
-                "medium" => 256,
-                "high" => 512,
-                "xhigh" | "max" => 1024,
-                _ => DEFAULT_THINKING_BUDGET,
+            // The effort selects how much the model thinks (through the
+            // chat template's level, `tokenizer::effort`), not a token
+            // budget: the model ends its thinking itself. Only "none"
+            // switches thinking off.
+            return if effort == "none" {
+                (false, Some(0))
+            } else {
+                (true, None)
             };
-            return (budget > 0, Some(budget));
         }
 
         // 4. vLLM stable: chat_template_kwargs
@@ -444,9 +448,20 @@ impl ChatCompletionRequest {
     }
 }
 
+/// `max_tokens` when the request names none: no limit of its own. The
+/// chat path clamps every budget to the context left after the prompt, so
+/// the model may write until its window ends (vLLM's default). Estimates
+/// that need a number use [`ChatCompletionRequest::output_tokens_estimate`].
 pub(super) fn default_max_tokens() -> usize {
-    4096
+    NO_CLIENT_LIMIT
 }
+
+/// `max_tokens` of a request that names none.
+pub const NO_CLIENT_LIMIT: usize = usize::MAX;
+
+/// Output length assumed for admission estimates when the request names no
+/// `max_tokens` (the previous default).
+pub const OUTPUT_ESTIMATE_WITHOUT_LIMIT: usize = 4096;
 pub(super) fn default_n() -> usize {
     1
 }

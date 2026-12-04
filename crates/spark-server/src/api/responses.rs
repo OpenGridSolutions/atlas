@@ -137,7 +137,7 @@ pub async fn responses_endpoint(
         &chat_req.model,
         crate::arena_sched::WorkProfile {
             prompt_tokens: super::admission::prompt_tokens_guess(&chat_req.messages),
-            output_tokens: chat_req.max_tokens,
+            output_tokens: chat_req.output_tokens_estimate(),
             pages: 0,
         },
         chat_req.accepted_processing_time,

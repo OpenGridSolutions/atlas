@@ -350,3 +350,64 @@ fn server_default_not_merged_when_request_explicit() {
     assert!(req.chat_template_kwargs.is_none());
     assert!(req.resolve_thinking(false).0);
 }
+
+/// Effort levels choose how much the model thinks, they set no token
+/// budget: "high" used to force `</think>` after 512 tokens.
+#[test]
+fn reasoning_effort_sets_no_budget_none_turns_thinking_off() {
+    for effort in [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "unheard-of",
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": effort},
+        }))
+        .expect("valid chat request");
+        assert_eq!(req.resolve_thinking(false), (true, None), "{effort}");
+    }
+    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning": {"effort": "none"},
+    }))
+    .expect("valid chat request");
+    assert_eq!(req.resolve_thinking(true), (false, Some(0)));
+}
+
+/// A budget the client names is kept.
+#[test]
+fn an_explicit_client_budget_is_kept() {
+    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "enabled", "budget_tokens": 2000},
+    }))
+    .expect("valid chat request");
+    assert_eq!(req.resolve_thinking(false), (true, Some(2000)));
+}
+
+/// Without `max_tokens` a request has no limit of its own (the chat path
+/// clamps it to the context left); estimates assume the old default.
+#[test]
+fn absent_max_tokens_means_no_client_limit() {
+    let req = empty_chat_request();
+    assert_eq!(req.max_tokens, super::chat_request::NO_CLIENT_LIMIT);
+    assert_eq!(
+        req.output_tokens_estimate(),
+        super::chat_request::OUTPUT_ESTIMATE_WITHOUT_LIMIT
+    );
+    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 300,
+    }))
+    .expect("valid chat request");
+    assert_eq!((req.max_tokens, req.output_tokens_estimate()), (300, 300));
+}

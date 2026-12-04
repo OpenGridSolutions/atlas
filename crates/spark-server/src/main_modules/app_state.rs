@@ -83,8 +83,12 @@ pub struct AppState {
     pub request_tx: mpsc::Sender<InferenceRequest>,
     /// Optional vLLM-style image area cap applied before vision patching.
     pub vision_max_pixels: Option<usize>,
-    /// Max output tokens for tool-calling requests (CLI --tool-max-tokens).
-    pub tool_max_tokens: usize,
+    /// Max output tokens for tool-calling requests (CLI --tool-max-tokens);
+    /// `None`: no cap beyond the context window.
+    pub tool_max_tokens: Option<usize>,
+    /// Thinking budget the operator set (`--max-thinking-budget`), enforced
+    /// on requests that name none; `None`: the model ends thinking itself.
+    pub operator_max_thinking_budget: Option<u32>,
     /// E7 context compaction configuration (`--default-context-policy`,
     /// `--compaction-*`).
     pub compaction: crate::compaction::CompactionConfig,

@@ -110,10 +110,10 @@ pub struct ServeArgs {
     #[arg(long, visible_alias = "stupify", default_value_t = false)]
     pub disable_thinking: bool,
 
-    /// Override MODEL.toml's `[behavior].max_thinking_budget` (tokens).
-    /// Sets the per-request ceiling for thinking-block length. Per-request
-    /// `thinking.budget_tokens` (or `reasoning_effort`) still wins below
-    /// this ceiling; the (max_tokens * 9 / 10) safety cap is always enforced.
+    /// Thinking budget (tokens) enforced on requests that name none: after
+    /// it, `</think>` is forced. Unset (default): the model ends its thinking
+    /// itself. A request's own `thinking.budget_tokens` /
+    /// `thinking_token_budget` wins.
     #[arg(long)]
     pub max_thinking_budget: Option<u32>,
 
@@ -365,9 +365,10 @@ pub struct ServeArgs {
     /// Maximum output tokens per tool-calling request. Caps max_tokens from the
     /// client when tools are active to prevent unbounded generation if the model
     /// doesn't emit a </tool_call> stop token. Must be high enough for Write
-    /// tool calls with large file content. Default 8192.
-    #[arg(long, default_value_t = 8192)]
-    pub tool_max_tokens: usize,
+    /// tool calls with large file content. Unset (default): no cap beyond
+    /// the context window.
+    #[arg(long)]
+    pub tool_max_tokens: Option<usize>,
 
     /// Number of SSM state snapshot slots for Marconi prefix caching.
     /// Each slot stores SSM h_state + conv_state for all SSM layers,

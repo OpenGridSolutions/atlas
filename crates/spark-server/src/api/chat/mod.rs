@@ -87,7 +87,7 @@ pub async fn chat_completions(
         &req.model,
         crate::arena_sched::WorkProfile {
             prompt_tokens: super::admission::prompt_tokens_guess(&req.messages),
-            output_tokens: req.max_tokens,
+            output_tokens: req.output_tokens_estimate(),
             pages: 0,
         },
         req.accepted_processing_time,

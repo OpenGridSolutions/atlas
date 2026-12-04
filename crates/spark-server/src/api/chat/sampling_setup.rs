@@ -241,19 +241,12 @@ pub(super) fn build_sampling(
     }
 
     // max_tokens cap when tools are active.
-    let max_tokens = if tools_active {
-        let capped = req.max_tokens.min(state.tool_max_tokens);
-        if capped < req.max_tokens {
-            tracing::info!(
-                "Tool max_tokens cap: {} → {} (tool_max_tokens={})",
-                req.max_tokens,
-                capped,
-                state.tool_max_tokens
-            );
+    let max_tokens = match (tools_active, state.tool_max_tokens) {
+        (true, Some(cap)) if req.max_tokens > cap => {
+            tracing::info!("Tool max_tokens cap: {} → {cap}", req.max_tokens);
+            cap
         }
-        capped
-    } else {
-        req.max_tokens
+        _ => req.max_tokens,
     };
 
     // Stop tokens.
