@@ -86,6 +86,8 @@ pub struct AppState {
     /// Max output tokens for tool-calling requests (CLI --tool-max-tokens);
     /// `None`: no cap beyond the context window.
     pub tool_max_tokens: Option<usize>,
+    /// Card of the boot model (`GET /v1/models` without hot-swap).
+    pub boot_card: crate::main_modules::model_card::ModelCard,
     /// Thinking budget the operator set (`--max-thinking-budget`), enforced
     /// on requests that name none; `None`: the model ends thinking itself.
     pub operator_max_thinking_budget: Option<u32>,

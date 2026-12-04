@@ -219,12 +219,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // kernel target (qwen3.5-27b) ships no `vision_encoder` PTX module. Drop the
     // vision tower to text-only; image inputs are unsupported until the target
     // is rebuilt with vision.
-    if config.vision.is_some()
-        && !ptx_set
-            .modules
-            .iter()
-            .any(|(name, _)| *name == "vision_encoder")
-    {
+    if config.vision.is_some() && !serve_phases::serves_vision(&config, &ptx_set) {
         tracing::warn!(
             "Checkpoint declares a vision tower but kernel target {} ships no \
              vision_encoder module — serving TEXT-ONLY (image inputs ignored). \
@@ -676,11 +671,14 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         .find(|(_, ids)| ids.contains(&model_name))
         .map(|(cat, _)| *cat)
         .unwrap_or(ModelCategory::Generative);
+    let boot_card =
+        crate::main_modules::model_card::build(&args, boot_category, &model_dir, &config, &ptx_set);
     let mut model_registry = vec![crate::main_modules::hotswap::RegisteredModel {
         model_id: model_name.clone(),
         model_hash: spark_runtime::snapshot::model_version_hash(&model_name, &boot_revision),
         category: boot_category,
         estimate: ptx_set.estimate,
+        card: Some(boot_card.clone()),
     }];
     #[allow(unused_mut)]
     let mut transcribe_models: Vec<String> = Vec::new();
@@ -1256,6 +1254,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         request_tx,
         vision_max_pixels,
         tool_max_tokens: args.tool_max_tokens,
+        boot_card,
         operator_max_thinking_budget: args.max_thinking_budget,
         compaction: crate::compaction::CompactionConfig::from_args(&args)?,
         compaction_index: std::sync::Arc::new(crate::compaction::CompactionIndex::new(
@@ -1373,7 +1372,7 @@ fn build_auth_config(args: &cli::ServeArgs) -> Result<Option<Arc<crate::auth::Au
     Ok(Some(Arc::new(cfg)))
 }
 
-fn resolve_vision_max_pixels(args: &cli::ServeArgs) -> Result<Option<usize>> {
+pub(crate) fn resolve_vision_max_pixels(args: &cli::ServeArgs) -> Result<Option<usize>> {
     if args.vision_max_pixels > 0 {
         return Ok(Some(args.vision_max_pixels));
     }

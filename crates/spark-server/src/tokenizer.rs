@@ -66,6 +66,7 @@ mod data_guard;
 mod effort;
 mod guard_request;
 mod output_mark;
+pub use effort::TemplateEffort;
 pub use output_mark::unmark;
 mod jinja_helpers;
 pub use jinja_helpers::tokenizer_dir;

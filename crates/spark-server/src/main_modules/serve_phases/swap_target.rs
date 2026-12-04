@@ -90,12 +90,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
             ptx_set.target.quant,
         );
     }
-    if config.vision.is_some()
-        && !ptx_set
-            .modules
-            .iter()
-            .any(|(name, _)| *name == "vision_encoder")
-    {
+    if config.vision.is_some() && !super::serves_vision(&config, &ptx_set) {
         tracing::warn!(
             "swap target '{model_id}' declares a vision tower but kernel target {} ships no \
              vision_encoder module — serving TEXT-ONLY",

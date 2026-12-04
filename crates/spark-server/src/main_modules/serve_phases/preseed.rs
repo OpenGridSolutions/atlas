@@ -34,6 +34,7 @@ pub(crate) fn registered_model(
         model_hash: spark_runtime::snapshot::model_version_hash(model_id, &revision),
         category,
         estimate: None,
+        card: None,
     })
 }
 
@@ -92,6 +93,9 @@ pub(crate) fn registered_model_checked(
         );
     }
     reg.estimate = ptx_set.estimate;
+    reg.card = Some(crate::main_modules::model_card::build(
+        args, category, &model_dir, &config, &ptx_set,
+    ));
     Ok(reg)
 }
 

@@ -33,7 +33,7 @@ pub struct TemplateEffort {
 
 impl TemplateEffort {
     /// The entry of `model_type` in `tool_defaults.toml`.
-    pub(super) fn for_model_type(model_type: &str) -> Self {
+    pub fn for_model_type(model_type: &str) -> Self {
         let defaults: toml::Table = toml::from_str(include_str!("../../tool_defaults.toml"))
             .expect("invalid tool_defaults.toml");
         let entry = defaults
@@ -62,6 +62,23 @@ impl TemplateEffort {
             off,
             by_request,
         }
+    }
+
+    /// Whether the model type has its own table of levels.
+    pub fn has_levels(&self) -> bool {
+        !self.by_request.is_empty()
+    }
+
+    /// The effort names a request may give, sorted.
+    pub fn request_efforts(&self) -> Vec<String> {
+        let mut efforts: Vec<String> = self.by_request.keys().cloned().collect();
+        efforts.sort();
+        efforts
+    }
+
+    /// The level for requests that name no effort.
+    pub fn default_level(&self) -> &str {
+        &self.default
     }
 
     /// The template level while thinking is off.

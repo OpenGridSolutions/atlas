@@ -25,6 +25,23 @@ pub(crate) struct TokenizerRuntime {
     pub(crate) grammar_engine: Option<crate::grammar::GrammarEngine>,
 }
 
+/// The reasoning format of a model: the `[reasoning]` entry of
+/// tool_defaults.toml for its model type, else the Qwen `<think>` format for
+/// a thinking-capable architecture, else none (the model does not think).
+pub(crate) fn reasoning_format_for(
+    model_type: &str,
+    supports_thinking: bool,
+) -> Option<crate::reasoning_parser::ReasoningFormat> {
+    let defaults: toml::Value = toml::from_str(include_str!("../../../tool_defaults.toml"))
+        .unwrap_or(toml::Value::Table(Default::default()));
+    defaults
+        .get("reasoning")
+        .and_then(|t| t.get(model_type))
+        .and_then(|s| s.as_str())
+        .and_then(|s| s.parse::<crate::reasoning_parser::ReasoningFormat>().ok())
+        .or(supports_thinking.then_some(crate::reasoning_parser::ReasoningFormat::Qwen))
+}
+
 pub(crate) fn resolve_tokenizer_runtime(
     args: &cli::ServeArgs,
     config: &mut ModelConfig,
@@ -44,34 +61,16 @@ pub(crate) fn resolve_tokenizer_runtime(
         config.vocab_size = tokenizer_vocab;
     }
 
-    let reasoning_parser_box: Option<Box<dyn reasoning_parser::ReasoningParser>> = {
-        let defaults_toml = include_str!("../../../tool_defaults.toml");
-        let defaults: toml::Value =
-            toml::from_str(defaults_toml).unwrap_or(toml::Value::Table(Default::default()));
-        let auto_format = defaults
-            .get("reasoning")
-            .and_then(|t| t.get(config.model_type.as_str()))
-            .and_then(|s| s.as_str())
-            .and_then(|s| s.parse::<reasoning_parser::ReasoningFormat>().ok());
-        if let Some(fmt) = auto_format {
+    let reasoning_parser_box: Option<Box<dyn reasoning_parser::ReasoningParser>> =
+        reasoning_format_for(&config.model_type, supports_thinking).map(|fmt| {
             let p = fmt.into_parser();
             tracing::info!(
-                "Reasoning parser: {} (auto-detected from model_type '{}')",
+                "Reasoning parser: {} (model_type '{}')",
                 p.name(),
                 config.model_type
             );
-            Some(p)
-        } else if supports_thinking {
-            let p = reasoning_parser::ReasoningFormat::Qwen.into_parser();
-            tracing::info!(
-                "Reasoning parser: {} (default for thinking-capable model)",
-                p.name()
-            );
-            Some(p)
-        } else {
-            None
-        }
-    };
+            p
+        });
     let think_end_token = reasoning_parser_box
         .as_ref()
         .and_then(|p| p.end_token_id(tokenizer));

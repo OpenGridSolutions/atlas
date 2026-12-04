@@ -131,6 +131,9 @@ pub struct RegisteredModel {
     /// qwen3-next-80b-a3b) inherits that target's constants; an hf_id-only
     /// lookup would miss them. `None` = not calibrated.
     pub estimate: Option<atlas_kernels::EstimateProfile>,
+    /// What the model can do, for `GET /v1/models`; `None` until the model
+    /// passed the registration checks.
+    pub card: Option<crate::main_modules::model_card::ModelCard>,
 }
 
 /// Request-time lazy-swap coordination (Task 6 Phase 3.2). Concurrency

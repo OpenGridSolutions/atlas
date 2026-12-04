@@ -29,7 +29,7 @@ pub const VISION_MAX_PATCHES: usize = 16_384;
 /// clamped (buffer safety). Replaces the old 1280-px long-side cap,
 /// which silently starved wide document images (2500×1200 → 760 tokens
 /// instead of the 2964 the HF reference produces).
-const HARD_MAX_PIXELS: u32 = (VISION_MAX_PATCHES as u32) * 256;
+pub const HARD_MAX_PIXELS: u32 = (VISION_MAX_PATCHES as u32) * 256;
 
 /// Minimum pixel budget (OCR floor). The checkpoint's
 /// preprocessor_config ships `size.shortest_edge: 65536` (the HF
@@ -37,7 +37,7 @@ const HARD_MAX_PIXELS: u32 = (VISION_MAX_PATCHES as u32) * 256;
 /// screenshot lands at ~75 vision tokens — measured too coarse for OCR
 /// (2026-07-12: 264×86 formula read as a single glyph at the HF floor).
 /// 262144 px = 256 vision tokens minimum, the Qwen OCR guidance band.
-const MIN_PIXELS: u32 = 262_144;
+pub const MIN_PIXELS: u32 = 262_144;
 
 /// Sanity guard on a single side (pathological aspect ratios / u32
 /// arithmetic). Multiple of every grid_unit in the family.

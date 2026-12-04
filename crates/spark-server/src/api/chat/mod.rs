@@ -28,6 +28,7 @@ mod msg_entry;
 mod overflow;
 mod prepare;
 mod sampling_setup;
+pub(crate) use sampling_setup::select_preset_from;
 mod template;
 mod thinking;
 

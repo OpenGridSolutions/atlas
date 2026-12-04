@@ -272,6 +272,13 @@ pub trait ModelWeightLoader {
         false
     }
 
+    /// Whether this family can build a draft head for speculative decoding
+    /// from the checkpoint's draft weights (MTP). Families that skip those
+    /// weights say no.
+    fn supports_draft_head(&self) -> bool {
+        true
+    }
+
     /// With `token_serial`: the largest chunk of one sequence the layers'
     /// `prefill` takes. 1 means the layers only implement `decode`.
     fn serial_prefill_rows(&self) -> usize {

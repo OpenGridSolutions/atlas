@@ -16,6 +16,7 @@ mod runtime;
 mod swap_target;
 mod tokenizer_runtime;
 mod topology;
+mod vision_gate;
 mod weights;
 
 pub(super) use build::{
@@ -41,8 +42,11 @@ pub(super) use runtime::{
 };
 #[cfg(feature = "cuda")]
 pub(super) use swap_target::{prepare_swap_target, target_key};
-pub(super) use tokenizer_runtime::{TokenizerRuntime, resolve_tokenizer_runtime};
+pub(super) use tokenizer_runtime::{
+    TokenizerRuntime, reasoning_format_for, resolve_tokenizer_runtime,
+};
 pub(super) use topology::{Topology, init_nccl_comm, resolve_topology};
+pub(crate) use vision_gate::serves_vision;
 #[cfg(unix)]
 pub(super) use weights::migrate_weights_to_arena;
 pub(super) use weights::{

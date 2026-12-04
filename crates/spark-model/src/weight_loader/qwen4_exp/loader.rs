@@ -136,6 +136,12 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         true
     }
 
+    /// The MTP head is not implemented for this family yet
+    /// ([`inventory::skip_tensor`] skips `mtp.*`).
+    fn supports_draft_head(&self) -> bool {
+        false
+    }
+
     fn serial_prefill_rows(&self) -> usize {
         crate::layers::qwen4_exp::PREFILL_ROWS
     }

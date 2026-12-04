@@ -8,6 +8,7 @@ pub(crate) mod heartbeat;
 pub(crate) mod hotswap;
 pub(crate) mod kv_dtypes;
 pub(crate) mod middleware;
+pub(crate) mod model_card;
 pub(crate) mod serve;
 pub(crate) mod serve_phases;
 pub(crate) mod serve_router;
