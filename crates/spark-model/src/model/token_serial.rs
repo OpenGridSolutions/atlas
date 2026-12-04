@@ -154,6 +154,10 @@ impl TransformerModel {
         let (gpu, n, start) = (self.gpu.as_ref(), tokens.len(), seq.seq_len);
         let h = self.config.hidden_size;
         let hidden = self.buffers.hidden_states();
+        // Host work first (n-gram table rows from disk): it overlaps the GPU
+        // work still queued for the previous chunk. Every upload below from
+        // pageable memory waits for that work to finish.
+        self.prepare_layers(seq, tokens, true, stream)?;
         let mut kv_cache = self.kv_cache.lock();
         let bs = kv_cache.block_size();
         ensure_blocks_through_prefill(
@@ -169,7 +173,6 @@ impl TransformerModel {
         for (i, &token) in tokens.iter().enumerate() {
             self.embed(token, hidden.offset(i * h * 2), stream)?;
         }
-        self.prepare_layers(seq, tokens, true, stream)?;
         let ctx = self.serial_ctx(Some(meta));
         for (i, layer) in self.layers.iter().enumerate() {
             layer.prefill(
