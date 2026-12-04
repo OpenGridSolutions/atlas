@@ -316,6 +316,56 @@ pub(super) fn load_openai_template(model_type: &str, repo_root: Option<&Path>) -
     None
 }
 
+/// Sub-directory in which a checkpoint may ship `tokenizer.json` and its
+/// Jinja chat template when its own tokenizer is Python code (Qwen4).
+const COMPAT_TOKENIZER_DIR: &str = "tokenizer-compat";
+
+/// The directory holding `tokenizer.json`, its `tokenizer_config.json` and
+/// the chat template: the model directory, or its `tokenizer-compat/` when
+/// only that has a `tokenizer.json`.
+pub fn tokenizer_dir(model_dir: &Path) -> std::path::PathBuf {
+    let compat = model_dir.join(COMPAT_TOKENIZER_DIR);
+    if !model_dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+        compat
+    } else {
+        model_dir.to_path_buf()
+    }
+}
+
+/// Removes the `{% generation %}` / `{% endgeneration %}` tags of Hugging
+/// Face templates. They mark the assistant's text for a token mask and
+/// render nothing; minijinja rejects them as unknown tags. A tag written
+/// with `-` trims the adjacent whitespace, as it would when rendered.
+fn strip_generation_tags(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        let Some(len) = rest[start..].find("%}") else {
+            break;
+        };
+        let (tag, after) = (&rest[start..start + len + 2], &rest[start + len + 2..]);
+        let inner = tag[2..tag.len() - 2].trim_matches('-').trim();
+        if inner != "generation" && inner != "endgeneration" {
+            out.push_str(&rest[..start + len + 2]);
+            rest = after;
+            continue;
+        }
+        let before = &rest[..start];
+        out.push_str(if tag.starts_with("{%-") {
+            before.trim_end()
+        } else {
+            before
+        });
+        rest = if tag.ends_with("-%}") {
+            after.trim_start()
+        } else {
+            after
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Load template from tokenizer_config.json in the model directory.
 pub(super) fn load_config_template(model_dir: &Path) -> Result<Option<String>> {
     let config_path = model_dir.join("tokenizer_config.json");
@@ -371,7 +421,7 @@ pub(super) fn default_chatml_template(supports_thinking: bool) -> String {
 /// Convert Python Jinja2 syntax to minijinja-compatible syntax.
 /// Handles: slice reversal, string methods, etc.
 pub(super) fn convert_python_jinja_to_minijinja(template: &str) -> String {
-    let mut t = template.to_string();
+    let mut t = strip_generation_tags(template);
 
     // messages[::-1] → messages | reverse
     t = t.replace("messages[::-1]", "messages | reverse");

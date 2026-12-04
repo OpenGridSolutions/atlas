@@ -22,7 +22,8 @@ impl ChatTokenizer {
         model_type: &str,
         repo_root: Option<&Path>,
     ) -> Result<Self> {
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        let tokenizer_dir = super::jinja_helpers::tokenizer_dir(model_dir);
+        let tokenizer_path = tokenizer_dir.join("tokenizer.json");
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
         tokenizer
@@ -36,7 +37,9 @@ impl ChatTokenizer {
             super::jinja_helpers::load_override_template(model_type, repo_root)
         {
             override_tmpl
-        } else if let Some(config_tmpl) = super::jinja_helpers::load_config_template(model_dir)? {
+        } else if let Some(config_tmpl) =
+            super::jinja_helpers::load_config_template(&tokenizer_dir)?
+        {
             config_tmpl
         } else {
             tracing::warn!("No chat template found — using default ChatML");
@@ -176,7 +179,7 @@ impl ChatTokenizer {
         let reasoning_effort: minijinja::Value = if enable_thinking {
             self.thinking_effort.level(effort).into()
         } else {
-            "none".into()
+            self.thinking_effort.off_level().into()
         };
         let ctx = minijinja::context! {
             messages => messages_val,
@@ -259,7 +262,7 @@ impl ChatTokenizer {
             let reasoning_effort: minijinja::Value = if enable_thinking {
                 self.thinking_effort.level(effort).into()
             } else {
-                "none".into()
+                self.thinking_effort.off_level().into()
             };
             let ctx = minijinja::context! {
                 messages => messages_val,

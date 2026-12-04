@@ -64,6 +64,7 @@ fn normalize_tool_call_arguments(messages: &[serde_json::Value]) -> Vec<serde_js
 mod chat_impl;
 mod effort;
 mod jinja_helpers;
+pub use jinja_helpers::tokenizer_dir;
 
 pub struct ChatTokenizer {
     tokenizer: Tokenizer,
@@ -106,3 +107,6 @@ impl StreamingDecoder<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compat_tests;

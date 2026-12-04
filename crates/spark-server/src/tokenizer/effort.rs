@@ -5,8 +5,9 @@
 //! Templates differ in the levels they accept and reject unknown ones, so
 //! the value a template receives is chosen per model type in
 //! `tool_defaults.toml`, `[template_reasoning_effort]`: a default for
-//! requests that name no effort, and the template level for each effort a
-//! request may name.
+//! requests that name no effort, the template level for each effort a
+//! request may name, and optionally the level that stands for "thinking
+//! off" (`off`).
 
 use std::collections::HashMap;
 
@@ -14,12 +15,18 @@ use std::collections::HashMap;
 /// Mistral's template expects.
 const ESTABLISHED_LEVEL: &str = "high";
 
+/// What templates receive while thinking is off unless their model type
+/// names another level; the value Mistral's template expects.
+const ESTABLISHED_OFF_LEVEL: &str = "none";
+
 /// Template levels of one model type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemplateEffort {
     /// Level for requests that name no effort (or one the model type has no
     /// level for).
     default: String,
+    /// Level while thinking is off.
+    off: String,
     /// Request effort -> template level.
     by_request: HashMap<String, String>,
 }
@@ -36,6 +43,7 @@ impl TemplateEffort {
         let Some(entry) = entry else {
             return Self {
                 default: ESTABLISHED_LEVEL.to_string(),
+                off: ESTABLISHED_OFF_LEVEL.to_string(),
                 by_request: HashMap::new(),
             };
         };
@@ -46,10 +54,19 @@ impl TemplateEffort {
         let default = by_request
             .remove("default")
             .expect("tool_defaults.toml: [template_reasoning_effort.<type>] needs `default`");
+        let off = by_request
+            .remove("off")
+            .unwrap_or_else(|| ESTABLISHED_OFF_LEVEL.to_string());
         Self {
             default,
+            off,
             by_request,
         }
+    }
+
+    /// The template level while thinking is off.
+    pub(super) fn off_level(&self) -> &str {
+        &self.off
     }
 
     /// The template level for a request's effort (`None`: none named).
@@ -84,6 +101,40 @@ mod tests {
         assert_eq!(e.level(Some("high")), "xhigh");
         assert_eq!(e.level(Some("xhigh")), "xhigh");
         assert_eq!(e.level(Some("max")), "xhigh");
+    }
+
+    #[test]
+    fn qwen4_thinks_at_high_unless_the_request_names_an_effort() {
+        let e = TemplateEffort::for_model_type("qwen4_moe");
+        assert_eq!(e.level(None), "high");
+        assert_eq!(e.level(Some("minimal")), "low");
+        assert_eq!(e.level(Some("low")), "low");
+        // The template has no "medium" and rejects unknown levels.
+        assert_eq!(e.level(Some("medium")), "low");
+        assert_eq!(e.level(Some("high")), "high");
+        assert_eq!(e.level(Some("xhigh")), "xhigh");
+        assert_eq!(e.level(Some("max")), "xhigh");
+        assert_eq!(e.level(Some("unheard-of")), "high");
+    }
+
+    #[test]
+    fn thinking_off_is_the_level_the_template_accepts() {
+        // Qwen4's template rejects every level but xhigh/high/low/off.
+        assert_eq!(
+            TemplateEffort::for_model_type("qwen4_moe").off_level(),
+            "off"
+        );
+        // A request cannot select the off level as an effort.
+        assert_eq!(
+            TemplateEffort::for_model_type("qwen4_moe").level(Some("off")),
+            "high"
+        );
+        for model_type in ["mistral", "qwen4_exp", "qwen3_next"] {
+            assert_eq!(
+                TemplateEffort::for_model_type(model_type).off_level(),
+                "none"
+            );
+        }
     }
 
     #[test]

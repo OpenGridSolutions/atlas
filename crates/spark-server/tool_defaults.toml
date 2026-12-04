@@ -19,6 +19,7 @@ mistral     = "mistral"       # Mistral Small 4 — native [TOOL_CALLS]name[ARGS
 gemma4      = "gemma4"        # Gemma-4 — native format: <|tool_call>call:name{...}<tool_call|>
 minimax_m2  = "minimax_xml"    # MiniMax M2 — <minimax:tool_call><invoke name=""><parameter name="">...
 qwen4_exp   = "qwen3_xml"     # Qwen3.8-Flash-Next — XML format of the model card's serve command
+qwen4_moe   = "qwen3_xml"     # Qwen4 — the same XML format (tokenizer-compat/chat_template.jinja)
 
 # Default reasoning parser per model_type.
 # Override at runtime with --reasoning-parser <format>.
@@ -44,11 +45,13 @@ qwen3_vl_moe = "qwen"
 mistral     = "mistral"
 minimax_m2  = "minimax"        # MiniMax M2/M2.7 — <think>...</think>, own identity
 qwen4_exp   = "qwen"
+qwen4_moe   = "qwen"
 
 # Value of the chat-template variable `reasoning_effort` while thinking is
 # on. Templates accept different levels and reject unknown ones. Per model
 # type: `default` for requests that name no effort, then the template level
 # for each effort a request may name (`reasoning_effort` / `reasoning.effort`).
+# `off` (optional): the level while thinking is off; "none" without it.
 # Model types without an entry always get "high" (Mistral's level).
 #
 # Qwen3.8-Flash-Next: the template knows xhigh (its own default), medium, low.
@@ -58,5 +61,18 @@ minimal = "low"
 low     = "low"
 medium  = "medium"
 high    = "xhigh"
+xhigh   = "xhigh"
+max     = "xhigh"
+
+# Qwen4: the template knows xhigh, high (its own default), low and off; it
+# has no medium and rejects every other value, so `off` names what it gets
+# while thinking is off (other templates get "none").
+[template_reasoning_effort.qwen4_moe]
+default = "high"
+off     = "off"
+minimal = "low"
+low     = "low"
+medium  = "low"
+high    = "high"
 xhigh   = "xhigh"
 max     = "xhigh"

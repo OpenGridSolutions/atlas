@@ -101,7 +101,7 @@ pub(crate) fn resolve_model_dir(args: &cli::ServeArgs) -> Result<std::path::Path
 }
 
 pub(crate) fn cap_vocab_size_to_tokenizer(model_dir: &Path, config: &mut ModelConfig) {
-    let tok_path = model_dir.join("tokenizer.json");
+    let tok_path = crate::tokenizer::tokenizer_dir(model_dir).join("tokenizer.json");
     if tok_path.exists()
         && let Ok(tok) = tokenizers::Tokenizer::from_file(&tok_path)
     {

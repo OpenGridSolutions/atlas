@@ -11,11 +11,11 @@ use atlas_core::config::ModelConfig;
 use crate::cli;
 
 pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
-    // qwen4_exp computes every weight in its checkpoint format: no derived
-    // copies are built at load time.
+    // The qwen4_exp family computes every weight in its checkpoint format:
+    // no derived copies are built at load time.
     if config.model_type == "minimax_m2"
         || config.model_type == "step3p7"
-        || config.model_type == "qwen4_exp"
+        || config.qwen4_exp.is_some()
     {
         Some(1.02)
     } else if config
