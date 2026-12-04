@@ -12,7 +12,7 @@ use spark_runtime::buffers::BufferArena;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kv_cache::PagedKvCache;
 
-use super::support::reference::{self, H, HC};
+use super::support::reference::{self, dims};
 use super::support::{self, f32_to_bf16, f32s, le16};
 use super::{BLOCK, TOKENS};
 
@@ -80,7 +80,7 @@ impl<'a> Seq<'a> {
     /// the layers' host preparation and returns the forward context.
     pub fn stage(&self, start: usize, n: usize, prefill: bool) -> Result<ForwardContext<'_>> {
         let (gpu, meta) = (self.gpu, self.meta);
-        let mut emb_bf = Vec::with_capacity(n * H);
+        let mut emb_bf = Vec::with_capacity(n * dims().h);
         let (mut pos_b, mut slot_b) = (Vec::new(), Vec::new());
         for pos in start..start + n {
             let emb = reference::embedding(self.dir, TOKENS[pos])?;
@@ -159,7 +159,8 @@ impl<'a> Seq<'a> {
                 stream,
             )?;
             gpu.synchronize(stream)?;
-            let bytes = support::download(gpu, self.buffers.hc_streams(), HC * H * 4)?;
+            let bytes =
+                support::download(gpu, self.buffers.hc_streams(), dims().hc * dims().h * 4)?;
             seen(i, f32s(&bytes));
         }
         drop(ctx);
@@ -197,8 +198,12 @@ impl<'a> Seq<'a> {
                 stream,
             )?;
             gpu.synchronize(stream)?;
-            let bytes = support::download(gpu, self.shared.prefill_streams(), n * HC * H * 4)?;
-            for (t, row) in f32s(&bytes).chunks_exact(HC * H).enumerate() {
+            let bytes = support::download(
+                gpu,
+                self.shared.prefill_streams(),
+                n * dims().hc * dims().h * 4,
+            )?;
+            for (t, row) in f32s(&bytes).chunks_exact(dims().hc * dims().h).enumerate() {
                 seen(i, start + t, row);
             }
         }

@@ -1,27 +1,49 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Assembles the decoder layers of a `qwen4_exp` checkpoint.
+//! Assembles the decoder layers of a checkpoint of the `qwen4_exp` family.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use atlas_core::config::{LayerType, ModelConfig, Qwen4ExpConfig};
 use parking_lot::Mutex;
-use spark_runtime::gpu::GpuBackend;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::row_table::{DirectRows, RowPlane};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::inventory::LM;
 use super::ngram::NgramHasher;
-use super::tensors::{host_bytes, mixer, mxfp8, tensor};
+use super::tensors::{f32_vector, host_bytes, linear, mixer, tensor};
 use crate::layer::TransformerLayer;
 use crate::layers::qwen4_exp::weights::{
-    AttnWeights, ExpertProj, GdnWeights, MoeWeights, PleWeights, Sublayer,
+    AttnWeights, CsfScales, ExpertProj, ExpertScales, GdnWeights, MoeWeights, PleWeights, Sublayer,
+    TableFormat,
 };
 use crate::layers::qwen4_exp::{Ple, Qwen4ExpLayer, Qwen4ExpShared};
 
-/// Device tables of one routed-expert projection of one layer, with the
-/// compressed scales validated.
+/// True when the checkpoint compresses the block scales of the routed
+/// experts (csf); false when it stores them as plain E4M3 tensors.
+pub fn has_compressed_expert_scales(store: &WeightStore, layer: usize) -> bool {
+    store.contains(&format!(
+        "{LM}.layers.{layer}.mlp.experts.0.gate_proj.weight_scale.nvfp4_csf_fixed"
+    ))
+}
+
+fn upload(gpu: &dyn GpuBackend, bytes: &[u8]) -> Result<DevicePtr> {
+    let p = gpu.alloc(bytes.len())?;
+    gpu.copy_h2d(bytes, p)?;
+    Ok(p)
+}
+
+fn u64_table(gpu: &dyn GpuBackend, v: &[u64]) -> Result<DevicePtr> {
+    upload(
+        gpu,
+        &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+}
+
+/// Device tables of one routed-expert projection of one layer. Compressed
+/// scales are validated.
 #[allow(clippy::too_many_arguments)]
 fn expert_proj(
     store: &WeightStore,
@@ -34,9 +56,12 @@ fn expert_proj(
     in_dim: usize,
 ) -> Result<ExpertProj> {
     let cols = in_dim / 16; // one scale per 16 weights
+    let csf = store.contains(&format!(
+        "{mlp}.experts.0.{proj}.weight_scale.nvfp4_csf_fixed"
+    ));
     let fixed_shape = super::csf::fixed_shape(rows, cols);
     let (mut packed, mut fixed, mut exc) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut counts, mut scale2_src) = (Vec::new(), Vec::new());
+    let (mut counts, mut scale2_src, mut plain) = (Vec::new(), Vec::new(), Vec::new());
     for e in 0..num_experts {
         let p = format!("{mlp}.experts.{e}.{proj}");
         packed.push(
@@ -48,18 +73,23 @@ fn expert_proj(
             )?
             .0,
         );
-        let f = format!("{p}.weight_scale.nvfp4_csf_fixed");
-        fixed.push(tensor(store, &f, WeightDtype::UInt8, &fixed_shape)?.0);
-        let x = store.get(&format!("{p}.weight_scale.nvfp4_csf_exceptions"))?;
-        if x.dtype != WeightDtype::UInt32 || x.shape.len() != 1 {
-            bail!(
-                "{p}: csf exceptions must be a U32 vector, found {:?} {:?}",
-                x.dtype,
-                x.shape
-            );
+        if csf {
+            let f = format!("{p}.weight_scale.nvfp4_csf_fixed");
+            fixed.push(tensor(store, &f, WeightDtype::UInt8, &fixed_shape)?.0);
+            let x = store.get(&format!("{p}.weight_scale.nvfp4_csf_exceptions"))?;
+            if x.dtype != WeightDtype::UInt32 || x.shape.len() != 1 {
+                bail!(
+                    "{p}: csf exceptions must be a U32 vector, found {:?} {:?}",
+                    x.dtype,
+                    x.shape
+                );
+            }
+            exc.push(x.ptr.0);
+            counts.push(x.shape[0] as u32);
+        } else {
+            let name = format!("{p}.weight_scale");
+            plain.push(tensor(store, &name, WeightDtype::FP8E4M3, &[rows, cols])?.0);
         }
-        exc.push(x.ptr.0);
-        counts.push(x.shape[0] as u32);
         scale2_src.push(tensor(
             store,
             &format!("{p}.weight_scale_2"),
@@ -67,36 +97,40 @@ fn expert_proj(
             &[],
         )?);
     }
-    let bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let upload = |b: &[u8]| -> Result<_> {
-        let p = gpu.alloc(b.len())?;
-        gpu.copy_h2d(b, p)?;
-        Ok(p)
-    };
     let scale2 = gpu.alloc(num_experts * 4)?;
     let stream = gpu.default_stream();
     for (e, src) in scale2_src.iter().enumerate() {
         gpu.copy_d2d_async(*src, scale2.offset(e * 4), 4, stream)?;
     }
     gpu.synchronize(stream)?;
-    let out = ExpertProj {
-        packed_ptrs: upload(&bytes(&packed))?,
-        scale2,
-        fixed_ptrs: upload(&bytes(&fixed))?,
-        exc_ptrs: upload(&bytes(&exc))?,
-        exc_counts: upload(
-            &counts
-                .iter()
-                .flat_map(|c| c.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )?,
-        max_exc: counts.iter().copied().max().unwrap_or(0),
+    let scales = if csf {
+        let csf = CsfScales {
+            fixed_ptrs: u64_table(gpu, &fixed)?,
+            exc_ptrs: u64_table(gpu, &exc)?,
+            exc_counts: upload(
+                gpu,
+                &counts
+                    .iter()
+                    .flat_map(|c| c.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )?,
+            max_exc: counts.iter().copied().max().unwrap_or(0),
+        };
+        let errors = shared.csf_errors(gpu, &csf, num_experts, rows, cols)?;
+        if errors != 0 {
+            bail!(
+                "{mlp}.experts.*.{proj}: {errors} malformed entries in the compressed block scales"
+            );
+        }
+        ExpertScales::Csf(csf)
+    } else {
+        ExpertScales::Plain(u64_table(gpu, &plain)?)
     };
-    let errors = shared.csf_errors(gpu, &out, num_experts, rows, cols)?;
-    if errors != 0 {
-        bail!("{mlp}.experts.*.{proj}: {errors} malformed entries in the compressed block scales");
-    }
-    Ok(out)
+    Ok(ExpertProj {
+        packed_ptrs: u64_table(gpu, &packed)?,
+        scale2,
+        scales,
+    })
 }
 
 fn moe(
@@ -124,9 +158,9 @@ fn moe(
             WeightDtype::BF16,
             &[1, h],
         )?,
-        sh_gate: mxfp8(store, &format!("{mlp}.shared_expert.gate_proj"), sh, h)?,
-        sh_up: mxfp8(store, &format!("{mlp}.shared_expert.up_proj"), sh, h)?,
-        sh_down: mxfp8(store, &format!("{mlp}.shared_expert.down_proj"), h, sh)?,
+        sh_gate: linear(store, &format!("{mlp}.shared_expert.gate_proj"), sh, h)?,
+        sh_up: linear(store, &format!("{mlp}.shared_expert.up_proj"), sh, h)?,
+        sh_down: linear(store, &format!("{mlp}.shared_expert.down_proj"), h, sh)?,
         gate: expert_proj(store, gpu, shared, mlp, "gate_proj", e, inter, h)?,
         up: expert_proj(store, gpu, shared, mlp, "up_proj", e, inter, h)?,
         down: expert_proj(store, gpu, shared, mlp, "down_proj", e, h, inter)?,
@@ -142,11 +176,11 @@ fn gdn(store: &WeightStore, config: &ModelConfig, p: &str) -> Result<GdnWeights>
     let d_conv = config.linear_conv_kernel_dim;
     let bf16 = WeightDtype::BF16;
     Ok(GdnWeights {
-        qkv: mxfp8(store, &format!("{p}.in_proj_qkv"), conv_dim, h)?,
-        z: mxfp8(store, &format!("{p}.in_proj_z"), value_dim, h)?,
-        a: mxfp8(store, &format!("{p}.in_proj_a"), nv, h)?,
-        b: mxfp8(store, &format!("{p}.in_proj_b"), nv, h)?,
-        out: mxfp8(store, &format!("{p}.out_proj"), h, value_dim)?,
+        qkv: linear(store, &format!("{p}.in_proj_qkv"), conv_dim, h)?,
+        z: linear(store, &format!("{p}.in_proj_z"), value_dim, h)?,
+        a: linear(store, &format!("{p}.in_proj_a"), nv, h)?,
+        b: linear(store, &format!("{p}.in_proj_b"), nv, h)?,
+        out: linear(store, &format!("{p}.out_proj"), h, value_dim)?,
         conv: tensor(
             store,
             &format!("{p}.conv1d.weight"),
@@ -178,10 +212,10 @@ fn attention(
         config.num_key_value_heads * hd,
     );
     Ok(AttnWeights {
-        q: mxfp8(store, &format!("{p}.q_proj"), 2 * q_dim, h)?,
-        k: mxfp8(store, &format!("{p}.k_proj"), kv_dim, h)?,
-        v: mxfp8(store, &format!("{p}.v_proj"), kv_dim, h)?,
-        o: mxfp8(store, &format!("{p}.o_proj"), h, q_dim)?,
+        q: linear(store, &format!("{p}.q_proj"), 2 * q_dim, h)?,
+        k: linear(store, &format!("{p}.k_proj"), kv_dim, h)?,
+        v: linear(store, &format!("{p}.v_proj"), kv_dim, h)?,
+        o: linear(store, &format!("{p}.o_proj"), h, q_dim)?,
         q_norm: tensor(
             store,
             &format!("{p}.q_norm.weight"),
@@ -194,7 +228,7 @@ fn attention(
             WeightDtype::BF16,
             &[hd],
         )?,
-        index_qk: mxfp8(store, &format!("{p}.indexer.index_qk_proj"), ih * id, h)?,
+        index_qk: linear(store, &format!("{p}.indexer.index_qk_proj"), ih * id, h)?,
         index_q_norm: tensor(
             store,
             &format!("{p}.indexer.q_layernorm.weight"),
@@ -238,38 +272,55 @@ fn ple(
             &[n],
         )?))
     };
-    let scale2 = host_bytes(
-        store,
-        gpu,
-        &format!("{e}.ngram_embedding.weight_scale_2"),
-        WeightDtype::FP32,
-        &[1],
-    )?;
-
-    // The table: `split_ngram_parts` shards of packed rows and row scales.
-    let mut planes = Vec::with_capacity(2 * q.split_ngram_parts);
+    // The table: `split_ngram_parts` shards of rows, in the checkpoint's
+    // row format (the dtype of the row tensor tells which).
+    let scalar = |name: &str| -> Result<f32> {
+        let b = host_bytes(store, gpu, &format!("{e}.{name}"), WeightDtype::FP32, &[1])?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let first = store
+        .on_disk(&format!("{e}.ngram_embedding.shard_0.weight"))
+        .context("n-gram table rows")?;
+    let table = match first.dtype {
+        WeightDtype::UInt8 => TableFormat::Nvfp4 {
+            scale2: scalar("ngram_embedding.weight_scale_2")?,
+        },
+        WeightDtype::FP8E4M3 => TableFormat::Fp8 {
+            scale: scalar("ngram_embedding.weight_scale")?,
+        },
+        other => bail!("n-gram table: unsupported row dtype {other:?}"),
+    };
+    let plane_bytes = table.plane_row_bytes(head_dim);
+    let mut planes = Vec::with_capacity(plane_bytes.len() * q.split_ngram_parts);
     let mut shard_rows = None;
     for shard in 0..q.split_ngram_parts {
         let base = format!("{e}.ngram_embedding.shard_{shard}");
         let w = store
             .on_disk(&format!("{base}.weight"))
             .context("n-gram table rows")?;
-        let s = store
-            .on_disk(&format!("{base}.weight_scale"))
-            .context("n-gram table scales")?;
         let rows = *shard_rows.get_or_insert(w.shape[0]);
-        if w.dtype != WeightDtype::UInt8
-            || w.shape != [rows, head_dim / 2]
-            || s.dtype != WeightDtype::FP8E4M3
-            || s.shape != [rows, head_dim / 16]
-        {
-            bail!("{base}: unexpected table shard {:?}/{:?}", w.shape, s.shape);
+        if w.dtype != first.dtype || w.shape != [rows, plane_bytes[0]] {
+            bail!("{base}: unexpected table shard {:?} {:?}", w.dtype, w.shape);
         }
-        for (t, row_bytes) in [(w, head_dim / 2), (s, head_dim / 16)] {
+        let mut tensors = vec![w];
+        if let TableFormat::Nvfp4 { .. } = table {
+            let s = store
+                .on_disk(&format!("{base}.weight_scale"))
+                .context("n-gram table scales")?;
+            if s.dtype != WeightDtype::FP8E4M3 || s.shape != [rows, plane_bytes[1]] {
+                bail!(
+                    "{base}: unexpected table scales {:?} {:?}",
+                    s.dtype,
+                    s.shape
+                );
+            }
+            tensors.push(s);
+        }
+        for (t, row_bytes) in tensors.into_iter().zip(&plane_bytes) {
             planes.push(RowPlane {
                 path: t.path.clone(),
                 data_offset: t.data_offset,
-                row_bytes,
+                row_bytes: *row_bytes,
                 rows: rows as u64,
             });
         }
@@ -291,14 +342,7 @@ fn ple(
         rows.engine()
     );
 
-    let f32w = |name: &str| {
-        tensor(
-            store,
-            &format!("{p}.{name}.weight"),
-            WeightDtype::FP32,
-            &[wide],
-        )
-    };
+    let f32w = |name: &str| f32_vector(store, gpu, &format!("{p}.{name}.weight"), wide);
     Ok(Ple {
         weights: PleWeights {
             key_proj: tensor(
@@ -322,7 +366,7 @@ fn ple(
             w_key: f32w("norm_key")?,
             w_query: f32w("norm_query")?,
             w_conv: f32w("norm_conv")?,
-            scale2: f32::from_le_bytes([scale2[0], scale2[1], scale2[2], scale2[3]]),
+            table,
         },
         hasher,
         rows: Mutex::new(Box::new(rows)),
@@ -382,6 +426,7 @@ pub fn load_layers(
             },
             attn_mixer: mixer(
                 store,
+                gpu,
                 &format!("{lp}.attn_hyper_connection"),
                 h,
                 hc,
@@ -391,6 +436,7 @@ pub fn load_layers(
             sublayer,
             mlp_mixer: mixer(
                 store,
+                gpu,
                 &format!("{lp}.mlp_hyper_connection"),
                 h,
                 hc,
@@ -402,6 +448,7 @@ pub fn load_layers(
             final_mixer: if i == last {
                 Some(mixer(
                     store,
+                    gpu,
                     &format!("{LM}.hyper_connection_mixer"),
                     h,
                     hc,

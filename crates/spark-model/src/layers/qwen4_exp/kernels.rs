@@ -2,15 +2,18 @@
 
 //! Kernel handles and launch geometry for the `qwen4_exp` layer.
 //!
-//! The first group lives in the model's own kernel target
-//! (`kernels/gb10/qwen3.8-flash-next/`), the second is shared with other
-//! model families and launched through `layers::ops`.
+//! The first group belongs to this
+//! family (`gated_residual`, `mxfp8_gemv`, `csf_expand`, `gdn_split`,
+//! `ple_layer`, `qsa` in `kernels/gb10/common/`), the second is shared with
+//! other model families and launched through `layers::ops`.
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::weights::{Mixer, Mxfp8Linear};
+use super::weights::{Linear, Mixer};
+use crate::layers::ops;
+use crate::weight_map::DenseWeight;
 
 /// Handles of every kernel the layer launches.
 pub(super) struct Kernels {
@@ -28,6 +31,7 @@ pub(super) struct Kernels {
     pub gdn_gates_split: KernelHandle,
     pub gdn_out_norm: KernelHandle,
     pub ple_decode_rows: KernelHandle,
+    pub ple_decode_rows_fp8: KernelHandle,
     pub ple_gate: KernelHandle,
     pub ple_conv_add: KernelHandle,
     pub ple_state_update: KernelHandle,
@@ -36,8 +40,11 @@ pub(super) struct Kernels {
     pub qsa_score: KernelHandle,
     pub qsa_select: KernelHandle,
     pub qsa_gather: KernelHandle,
+    pub qsa_gather_nvfp4: KernelHandle,
     // shared
     pub dense_gemv: KernelHandle,
+    /// BF16 GEMV that keeps its FP32 accumulators: the router logits.
+    pub router_gemv: KernelHandle,
     pub moe_topk: KernelHandle,
     pub moe_gate_up: KernelHandle,
     pub moe_silu_down: KernelHandle,
@@ -48,6 +55,7 @@ pub(super) struct Kernels {
     pub rms_norm: KernelHandle,
     pub rope: KernelHandle,
     pub reshape_and_cache: KernelHandle,
+    pub reshape_and_cache_nvfp4: KernelHandle,
     pub paged_decode: KernelHandle,
     pub sigmoid_gate_mul: KernelHandle,
 }
@@ -69,6 +77,7 @@ impl Kernels {
             gdn_gates_split: k("gdn_split", "gdn_gates_split")?,
             gdn_out_norm: k("gdn_split", "gdn_out_norm")?,
             ple_decode_rows: k("ple_layer", "ple_decode_rows")?,
+            ple_decode_rows_fp8: k("ple_layer", "ple_decode_rows_fp8")?,
             ple_gate: k("ple_layer", "ple_gate")?,
             ple_conv_add: k("ple_layer", "ple_conv_add")?,
             ple_state_update: k("ple_layer", "ple_state_update")?,
@@ -77,8 +86,10 @@ impl Kernels {
             qsa_score: k("qsa", "qsa_score")?,
             qsa_select: k("qsa", "qsa_select")?,
             qsa_gather: k("qsa", "qsa_gather")?,
+            qsa_gather_nvfp4: k("qsa", "qsa_gather_nvfp4")?,
             dense_gemv: k("gemv", "dense_gemv_bf16")?,
-            moe_topk: k("moe_topk", "moe_topk_softmax")?,
+            router_gemv: k("gemv", "dense_gemv_bf16_fp32out")?,
+            moe_topk: k("moe_topk", "moe_topk_softmax_f32")?,
             moe_gate_up: k("moe_expert_gemv_fused", "moe_expert_gemv_gate_up")?,
             moe_silu_down: k("moe_expert_gemv_fused", "moe_expert_gemv_silu_down")?,
             moe_blend: k("moe_expert_gemv", "moe_weighted_sum_blend")?,
@@ -88,27 +99,32 @@ impl Kernels {
             rms_norm: k("norm", "rms_norm")?,
             rope: k("rope", "rope_forward")?,
             reshape_and_cache: k("reshape_and_cache", "reshape_and_cache_flash")?,
+            reshape_and_cache_nvfp4: k("reshape_and_cache", "reshape_and_cache_flash_nvfp4")?,
             paged_decode: k("paged_decode", "paged_decode_attn")?,
             sigmoid_gate_mul: k("residual_add", "sigmoid_gate_mul")?,
         })
     }
 }
 
-/// `out[t, n] = sum_k act[t, k] * W[n, k]` for an MXFP8 weight; BF16 in and out.
-pub(super) fn mxfp8_gemv(
+/// `out[n] = sum_k act[k] * W[n, k]` for one token; BF16 in and out.
+pub(super) fn linear(
     gpu: &dyn GpuBackend,
     k: &Kernels,
     act: DevicePtr,
-    w: &Mxfp8Linear,
+    w: &Linear,
     out: DevicePtr,
     stream: u64,
 ) -> Result<()> {
+    let Some(scale) = w.scale else {
+        let weight = DenseWeight { weight: w.weight };
+        return ops::dense_gemv(gpu, k.dense_gemv, act, &weight, out, w.n, w.k, stream);
+    };
     KernelLaunch::new(gpu, k.mxfp8_gemv)
         .grid([w.n.div_ceil(4), 1, 1])
         .block([256, 1, 1])
         .arg_ptr(act)
         .arg_ptr(w.weight)
-        .arg_ptr(w.scale)
+        .arg_ptr(scale)
         .arg_ptr(out)
         .arg_u32(w.n)
         .arg_u32(w.k)

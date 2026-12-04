@@ -16,7 +16,7 @@ use spark_runtime::row_table::{RowRead, RowSource};
 use super::kernels::{Kernels, StreamDims};
 use super::prefill::Pass;
 use super::scratch::Scratch;
-use super::weights::PleWeights;
+use super::weights::{PleWeights, TableFormat};
 use crate::layers::ops;
 use crate::weight_loader::qwen4_exp::ngram::NgramHasher;
 use crate::weight_map::DenseWeight;
@@ -24,7 +24,8 @@ use crate::weight_map::DenseWeight;
 pub struct Ple {
     pub weights: PleWeights,
     pub hasher: NgramHasher,
-    /// Table planes: `2 * shard` = packed rows, `2 * shard + 1` = row scales.
+    /// Table planes, `weights.table.plane_row_bytes().len()` per shard in
+    /// that order (NVFP4: packed rows, row scales; FP8: rows).
     pub rows: Mutex<Box<dyn RowSource>>,
     pub head_dim: u32,
     pub taps: u32,
@@ -37,8 +38,8 @@ impl Ple {
     }
 
     /// Reads the table rows of `tokens` (which follow `history`) and uploads
-    /// them: all packed rows to `rows_dev`, all row scales to `scales_dev`,
-    /// token by token.
+    /// them token by token: the first plane to `rows_dev`, the block scales
+    /// of an NVFP4 table to `scales_dev`.
     pub(super) fn prepare(
         &self,
         history: &[u32],
@@ -52,8 +53,9 @@ impl Ple {
         let ctx = self.hasher.context_len();
         let mut window: Vec<u32> = history[history.len().saturating_sub(ctx)..].to_vec();
         let heads = self.hasher.heads();
-        let (row_bytes, scale_bytes) = (self.head_dim as usize / 2, self.head_dim as usize / 16);
-        // One read list: the packed rows of every token, then the scales.
+        let plane_bytes = self.weights.table.plane_row_bytes(self.head_dim as usize);
+        let planes = plane_bytes.len() as u32;
+        // One read list: plane by plane, the rows of every token.
         let mut addresses = Vec::with_capacity(tokens.len() * heads);
         let mut ids = Vec::with_capacity(heads);
         for &token in tokens {
@@ -63,18 +65,57 @@ impl Ple {
             self.hasher.row_ids(&window[from..], &mut ids)?;
             addresses.extend(ids.iter().map(|id| self.hasher.address(*id)));
         }
-        let mut reads = Vec::with_capacity(2 * addresses.len());
-        for plane in 0..2u32 {
+        let mut reads = Vec::with_capacity(plane_bytes.len() * addresses.len());
+        for plane in 0..planes {
             reads.extend(addresses.iter().map(|a| RowRead {
-                plane: 2 * a.shard as u32 + plane,
+                plane: planes * a.shard as u32 + plane,
                 row: a.row as u64,
             }));
         }
-        let mut bytes = vec![0u8; addresses.len() * (row_bytes + scale_bytes)];
+        let mut bytes = vec![0u8; addresses.len() * plane_bytes.iter().sum::<usize>()];
         self.rows.lock().read_rows(&reads, &mut bytes)?;
-        let (rows, scales) = bytes.split_at(addresses.len() * row_bytes);
+        let (rows, scales) = bytes.split_at(addresses.len() * plane_bytes[0]);
         gpu.copy_h2d_async(rows, rows_dev, stream)?;
+        if scales.is_empty() {
+            return Ok(());
+        }
         gpu.copy_h2d_async(scales, scales_dev, stream)
+    }
+
+    /// Table rows of `n` tokens (staged by [`Self::prepare`]) -> BF16
+    /// embedding `[n, heads * head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        k: &Kernels,
+        rows: DevicePtr,
+        scales: DevicePtr,
+        emb: DevicePtr,
+        n: u32,
+        stream: u64,
+    ) -> Result<()> {
+        let heads = self.hasher.heads() as u32;
+        match self.weights.table {
+            TableFormat::Nvfp4 { scale2 } => KernelLaunch::new(gpu, k.ple_decode_rows)
+                .grid([n, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(rows)
+                .arg_ptr(scales)
+                .arg_ptr(emb)
+                .arg_u32(heads)
+                .arg_u32(self.head_dim)
+                .arg_f32(scale2)
+                .launch(stream),
+            TableFormat::Fp8 { scale } => KernelLaunch::new(gpu, k.ple_decode_rows_fp8)
+                .grid([n, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(rows)
+                .arg_ptr(emb)
+                .arg_u32(heads * self.head_dim)
+                .arg_f32(scale)
+                .launch(stream),
+        }
     }
 
     /// The n-gram features of a chunk: `p.s.streams += ple(streams, rows)`
@@ -93,16 +134,15 @@ impl Ple {
         let channels = d.hc * d.hidden;
         // key -> gate_u, value -> y: both are free until the first mixer runs.
         let (key, value) = (s.gate_u, s.y);
-        KernelLaunch::new(p.gpu, p.k.ple_decode_rows)
-            .grid([p.n, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(s.ple_rows)
-            .arg_ptr(s.ple_row_scales)
-            .arg_ptr(s.ple_emb)
-            .arg_u32(heads)
-            .arg_u32(self.head_dim)
-            .arg_f32(w.scale2)
-            .launch(p.stream)?;
+        self.decode_rows(
+            p.gpu,
+            p.k,
+            s.ple_rows,
+            s.ple_row_scales,
+            s.ple_emb,
+            p.n,
+            p.stream,
+        )?;
         p.gemm(s.ple_emb, w.key_proj, key, channels, emb)?;
         p.gemm(s.ple_emb, w.value_proj, value, d.hidden, emb)?;
         KernelLaunch::new(p.gpu, p.k.ple_gate)
@@ -196,16 +236,7 @@ impl Ple {
         let heads = self.hasher.heads() as u32;
         let emb = heads * self.head_dim;
         let channels = d.hc * d.hidden;
-        KernelLaunch::new(gpu, k.ple_decode_rows)
-            .grid([1, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(s.ple_rows)
-            .arg_ptr(s.ple_row_scales)
-            .arg_ptr(s.ple_emb)
-            .arg_u32(heads)
-            .arg_u32(self.head_dim)
-            .arg_f32(w.scale2)
-            .launch(stream)?;
+        self.decode_rows(gpu, k, s.ple_rows, s.ple_row_scales, s.ple_emb, 1, stream)?;
         let (key_w, value_w) = (
             DenseWeight { weight: w.key_proj },
             DenseWeight {

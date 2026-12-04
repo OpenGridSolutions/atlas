@@ -75,7 +75,8 @@ pub(super) struct Scratch {
     /// i32 `[sel_blocks]`: 0, 1, 2, ...
     pub sel_block_table: DevicePtr,
     // ── MoE ──
-    /// BF16 `[E]`.
+    /// FP32 `[E]`: the router logits keep full precision, so experts whose
+    /// logits lie within a BF16 step are ranked by their real values.
     pub router_logits: DevicePtr,
     /// u32 `[top_k]`, f32 `[top_k]`.
     pub expert_ids: DevicePtr,
@@ -90,6 +91,7 @@ pub(super) struct Scratch {
     pub sh_act: DevicePtr,
     pub sh_down: DevicePtr,
     /// E4M3 `[E, rows, cols]`: expanded block scales, one slot per expert.
+    /// Empty when the checkpoint stores the scales uncompressed.
     pub gate_scales: DevicePtr,
     pub up_scales: DevicePtr,
     pub down_scales: DevicePtr,
@@ -98,7 +100,9 @@ pub(super) struct Scratch {
     pub up_scale_ptrs: DevicePtr,
     pub down_scale_ptrs: DevicePtr,
     // ── n-gram layer ──
-    /// u8 `[heads, head_dim/2]`, `[heads, head_dim/16]`: table rows of the token.
+    /// Table rows of the token as read from disk: the first plane
+    /// (`[heads, <= head_dim]` bytes) and, for an NVFP4 table, the block
+    /// scales (`[heads, head_dim/16]`).
     pub ple_rows: DevicePtr,
     pub ple_row_scales: DevicePtr,
     /// u32 `[1]`, always 0: slot index for kernels that address state as
@@ -133,9 +137,16 @@ impl Scratch {
         gpu: &dyn GpuBackend,
         config: &ModelConfig,
         q: &Qwen4ExpConfig,
+        expanded_scales: bool,
     ) -> Result<Self> {
         let h = config.hidden_size;
         let hc = config.hc_mult;
+        // Slots for expanded block scales exist for compressed scales only.
+        let slot_experts = if expanded_scales {
+            config.num_experts
+        } else {
+            0
+        };
         let key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
         let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
         let conv_dim = 2 * key_dim + value_dim;
@@ -180,7 +191,7 @@ impl Scratch {
         let o_sel_k = l.take(sel_blocks * SEL_BLOCK * kv_dim * 2);
         let o_sel_v = l.take(sel_blocks * SEL_BLOCK * kv_dim * 2);
         let o_sel_bt = l.take(sel_blocks * 4);
-        let o_router = l.take(e * 2);
+        let o_router = l.take(e * 4);
         let o_ids = l.take(top_k * 4);
         let o_weights = l.take(top_k * 4);
         let o_e_gate = l.take(top_k * inter * 2);
@@ -190,13 +201,13 @@ impl Scratch {
         let o_sh_up = l.take(sh_inter * 2);
         let o_sh_act = l.take(sh_inter * 2);
         let o_sh_down = l.take(h * 2);
-        let o_gate_scales = l.take(e * gu_rows * gu_cols);
-        let o_up_scales = l.take(e * gu_rows * gu_cols);
-        let o_down_scales = l.take(e * d_rows * d_cols);
+        let o_gate_scales = l.take(slot_experts * gu_rows * gu_cols);
+        let o_up_scales = l.take(slot_experts * gu_rows * gu_cols);
+        let o_down_scales = l.take(slot_experts * d_rows * d_cols);
         let o_gate_ptrs = l.take(e * 8);
         let o_up_ptrs = l.take(e * 8);
         let o_down_ptrs = l.take(e * 8);
-        let o_rows = l.take(heads * head_dim / 2);
+        let o_rows = l.take(heads * head_dim);
         let o_row_scales = l.take(heads * head_dim / 16);
         let o_slot = l.take(4);
         let o_emb = l.take(emb * 2);

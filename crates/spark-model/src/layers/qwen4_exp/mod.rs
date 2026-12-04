@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Decoder layer of the `qwen4_exp` family (Qwen3.8-Flash-Next).
+//! Decoder layer of the `qwen4_exp` family (Qwen3.8-Flash-Next, Qwen4).
 //!
 //! The model carries `hc` residual streams per token (FP32, in the arena's
 //! `hc_streams` buffer). One layer is
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use atlas_core::config::{ModelConfig, Qwen4ExpConfig};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
-use spark_runtime::kv_cache::{KvCacheDtype, PagedKvCache};
+use spark_runtime::kv_cache::PagedKvCache;
 
 use self::kernels::{Kernels, StreamDims};
 pub use self::ple::Ple;
@@ -53,7 +53,13 @@ pub struct Qwen4ExpShared {
 }
 
 impl Qwen4ExpShared {
-    pub fn new(gpu: &dyn GpuBackend, config: &ModelConfig) -> Result<Arc<Self>> {
+    /// `expanded_scales`: the checkpoint compresses the experts' block
+    /// scales, so the working memory needs slots to expand them into.
+    pub fn new(
+        gpu: &dyn GpuBackend,
+        config: &ModelConfig,
+        expanded_scales: bool,
+    ) -> Result<Arc<Self>> {
         let Some(family) = config.qwen4_exp.clone() else {
             bail!("qwen4_exp layer needs the family parameters of the config");
         };
@@ -65,7 +71,7 @@ impl Qwen4ExpShared {
         };
         Ok(Arc::new(Self {
             kernels: Kernels::load(gpu)?,
-            scratch: Scratch::new(gpu, config, &family)?,
+            scratch: Scratch::new(gpu, config, &family, expanded_scales)?,
             prefill_kernels: PrefillKernels::load(gpu)?,
             prefill_scratch: PrefillScratch::new(gpu, config, &family)?,
             family,
@@ -79,6 +85,17 @@ impl Qwen4ExpShared {
         self.prefill_scratch.streams
     }
 
+    /// The experts the last `decode` call of a layer routed to, in router
+    /// order (diagnostics and tests).
+    pub fn decode_expert_ids(&self, gpu: &dyn GpuBackend, top_k: usize) -> Result<Vec<u32>> {
+        let mut bytes = vec![0u8; top_k * 4];
+        gpu.copy_d2h(self.scratch.expert_ids, &mut bytes)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
     /// Bytes of the shared working memory.
     pub fn scratch_bytes(&self) -> usize {
         self.scratch.bytes + self.prefill_scratch.bytes
@@ -89,7 +106,7 @@ impl Qwen4ExpShared {
     pub fn csf_errors(
         &self,
         gpu: &dyn GpuBackend,
-        proj: &weights::ExpertProj,
+        proj: &weights::CsfScales,
         num_experts: usize,
         rows: usize,
         cols: usize,
@@ -210,11 +227,6 @@ impl TransformerLayer for Qwen4ExpLayer {
                 sublayers::gdn(gpu, k, s, config, sigmoid, w, st, stream)?;
             }
             Sublayer::Attn(w) => {
-                if kv_cache.dtype_for_layer(w.attn_idx) != KvCacheDtype::Bf16 {
-                    bail!(
-                        "qwen4_exp attention supports a BF16 KV cache only (--kv-cache-dtype bf16)"
-                    );
-                }
                 let q = &self.shared.family;
                 attention::attention(gpu, k, s, config, q, w, kv_cache, meta, stream)?;
             }
@@ -307,11 +319,6 @@ impl TransformerLayer for Qwen4ExpLayer {
                 prefill::gdn(&p, config, sigmoid, w, self.gdn_state(state)?)?;
             }
             Sublayer::Attn(w) => {
-                if kv_cache.dtype_for_layer(w.attn_idx) != KvCacheDtype::Bf16 {
-                    bail!(
-                        "qwen4_exp attention supports a BF16 KV cache only (--kv-cache-dtype bf16)"
-                    );
-                }
                 let q = &self.shared.family;
                 prefill::attention(&p, config, q, w, kv_cache, meta, seq_len_start)?;
             }

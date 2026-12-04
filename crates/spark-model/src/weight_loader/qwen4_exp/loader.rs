@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Weight loader of the `qwen4_exp` family (Qwen3.8-Flash-Next).
+//! Weight loader of the `qwen4_exp` family (Qwen3.8-Flash-Next, Qwen4).
 
 use anyhow::{Result, bail};
 use atlas_core::config::ModelConfig;
@@ -17,6 +17,13 @@ use crate::weight_map::{DenseWeight, MtpWeights};
 
 pub struct Qwen4ExpWeightLoader;
 
+/// Whether the index keys of the sparse attention are stored in FP8: with a
+/// quantised KV cache, as the reference deployment of the model does; a
+/// BF16 cache keeps them in BF16 as well.
+pub fn index_keys_fp8(kv_dtype: KvCacheDtype) -> bool {
+    kv_dtype == KvCacheDtype::Nvfp4
+}
+
 impl ModelWeightLoader for Qwen4ExpWeightLoader {
     fn supports_tp(&self) -> bool {
         false
@@ -29,13 +36,27 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         gpu: &dyn GpuBackend,
         layer_kv_dtypes: &[KvCacheDtype],
     ) -> Result<Vec<Box<dyn TransformerLayer>>> {
-        if layer_kv_dtypes.iter().any(|d| *d != KvCacheDtype::Bf16) {
-            bail!("qwen4_exp supports a BF16 KV cache only (--kv-cache-dtype bf16)");
+        // Per attention layer BF16 or NVFP4, so boundary layers can stay at
+        // full precision (--kv-high-precision-layers).
+        if let Some(other) = layer_kv_dtypes
+            .iter()
+            .find(|d| !matches!(d, KvCacheDtype::Bf16 | KvCacheDtype::Nvfp4))
+        {
+            bail!(
+                "the qwen4_exp family reads a BF16 or NVFP4 KV cache, not {other} \
+                 (--kv-cache-dtype bf16 | nvfp4)"
+            );
         }
-        let shared = Qwen4ExpShared::new(gpu, config)?;
+        let compressed = super::layers::has_compressed_expert_scales(store, 0);
+        let shared = Qwen4ExpShared::new(gpu, config, compressed)?;
         tracing::info!(
-            "qwen4_exp: {:.1} MiB working memory (expanded expert scales included)",
-            shared.scratch_bytes() as f64 / (1024.0 * 1024.0)
+            "qwen4_exp: {:.1} MiB working memory (expert scales {})",
+            shared.scratch_bytes() as f64 / (1024.0 * 1024.0),
+            if compressed {
+                "compressed, expanded per token"
+            } else {
+                "plain"
+            }
         );
         super::layers::load_layers(store, config, gpu, &shared, 0..config.num_hidden_layers)
     }
@@ -93,13 +114,18 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         Ok(None)
     }
 
-    /// Index data of the sparse attention: per KV block the raw key of
-    /// every token and the index key of every `ratio` tokens, BF16.
-    fn kv_aux_block_bytes(&self, config: &ModelConfig, kv_block_size: usize) -> usize {
-        config
-            .qwen4_exp
-            .as_ref()
-            .map_or(0, |q| q.index_block_bytes(kv_block_size))
+    /// Index data of the sparse attention: per KV block the raw keys of
+    /// the group of `ratio` tokens being filled and the index key of every
+    /// group. A quantised (NVFP4) cache keeps the index keys in FP8.
+    fn kv_aux_block_bytes(
+        &self,
+        config: &ModelConfig,
+        kv_block_size: usize,
+        kv_dtype: KvCacheDtype,
+    ) -> usize {
+        config.qwen4_exp.as_ref().map_or(0, |q| {
+            q.index_block_bytes(kv_block_size, index_keys_fp8(kv_dtype))
+        })
     }
 
     fn tensor_filter(&self) -> Option<TensorFilter> {

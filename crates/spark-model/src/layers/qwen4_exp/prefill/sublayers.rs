@@ -12,9 +12,9 @@ use spark_runtime::kv_cache::PagedKvCache;
 use super::Pass;
 use crate::layer::{AttnMetadataDev, SsmLayerState};
 use crate::layers::ops;
-use crate::layers::qwen4_exp::attention::{AttnGeom, index_write, select_attend};
+use crate::layers::qwen4_exp::attention::{AttnGeom, cache_write, index_write, select_attend};
 use crate::layers::qwen4_exp::scratch::expert_scale_dims;
-use crate::layers::qwen4_exp::sublayers::{GDN_L2_EPS, Routed, expand_scales};
+use crate::layers::qwen4_exp::sublayers::{GDN_L2_EPS, Routed, routed_scales};
 use crate::layers::qwen4_exp::weights::{AttnWeights, GdnWeights, MoeWeights};
 use crate::weight_map::DenseWeight;
 
@@ -134,7 +134,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
 ) -> Result<()> {
     let (gpu, s, stream, n) = (p.gpu, p.s, p.stream, p.n);
     let g = AttnGeom::new(config, q, w, kv)?;
-    let (q_dim, kv_dim) = (g.nq * g.hd, g.nkv * g.hd);
+    let q_dim = g.nq * g.hd;
     let index_width = ((g.heads + 1) * g.dim) as usize;
     // wide = per head [query | gate], then [.. | all gates]; mid_a = queries,
     // mid_b = attention output, mid_c = gated output.
@@ -186,23 +186,7 @@ pub(in crate::layers::qwen4_exp) fn attention(
         g.theta,
         stream,
     )?;
-    ops::reshape_and_cache(
-        gpu,
-        p.k.reshape_and_cache,
-        s.k,
-        s.v,
-        g.k_pool,
-        g.v_pool,
-        meta.slot,
-        n,
-        g.nkv,
-        g.hd,
-        g.bs,
-        kv_dim,
-        kv_dim,
-        g.cache_stride,
-        stream,
-    )?;
+    cache_write(gpu, p.k, &g, s.k, s.v, meta.slot, n, stream)?;
     p.linear(s.x, &w.index_qk, s.index_qk)?;
     index_write(
         gpu,
@@ -217,26 +201,50 @@ pub(in crate::layers::qwen4_exp) fn attention(
     )?;
 
     let end = start + n as usize;
+    let inv_sqrt_d = 1.0 / (g.hd as f32).sqrt();
     if end <= g.full_attention_tokens() {
-        ops::prefill_attention_paged(
-            gpu,
-            p.pk.attn_paged,
-            queries,
-            g.k_pool,
-            g.v_pool,
-            out,
-            meta.block_table,
-            n,
-            end as u32,
-            start as u32,
-            g.nq,
-            g.nkv,
-            g.hd,
-            g.bs,
-            0,
-            1.0 / (g.hd as f32).sqrt(),
-            stream,
-        )?;
+        match g.nvfp4 {
+            None => ops::prefill_attention_paged(
+                gpu,
+                p.pk.attn_paged,
+                queries,
+                g.k_pool,
+                g.v_pool,
+                out,
+                meta.block_table,
+                n,
+                end as u32,
+                start as u32,
+                g.nq,
+                g.nkv,
+                g.hd,
+                g.bs,
+                0,
+                inv_sqrt_d,
+                stream,
+            )?,
+            Some(b) => ops::prefill_attention_paged_nvfp4(
+                gpu,
+                p.pk.attn_paged_nvfp4,
+                queries,
+                g.k_pool,
+                g.v_pool,
+                out,
+                meta.block_table,
+                n,
+                end as u32,
+                start as u32,
+                g.nq,
+                g.nkv,
+                g.hd,
+                g.bs,
+                0,
+                inv_sqrt_d,
+                b.stride,
+                b.data_section,
+                stream,
+            )?,
+        }
     } else {
         for t in 0..n as usize {
             select_attend(
@@ -283,8 +291,19 @@ pub(in crate::layers::qwen4_exp) fn moe(
     let [gate_up_dims, down_dims] = expert_scale_dims(config);
     let routed_rows = n * top_k;
 
-    p.gemm(s.x, w.router, s.router, e, h)
-        .context("MoE router")?;
+    // Router logits in FP32 (same tiles and launch as the BF16 GEMM).
+    ops::dense_gemm_bf16_pipelined(
+        gpu,
+        p.pk.router_gemm,
+        s.x,
+        &DenseWeight { weight: w.router },
+        s.router,
+        n,
+        e,
+        h,
+        stream,
+    )
+    .context("MoE router")?;
     ops::moe_topk_softmax_batched(
         gpu,
         p.pk.moe_topk,
@@ -311,18 +330,20 @@ pub(in crate::layers::qwen4_exp) fn moe(
         stream,
     )?;
     let routed = Routed::Offsets(s.expert_offsets, e);
-    for (proj, slots, dims) in [
-        (&w.gate, s1.gate_scales, gate_up_dims),
-        (&w.up, s1.up_scales, gate_up_dims),
-        (&w.down, s1.down_scales, down_dims),
-    ] {
-        expand_scales(gpu, p.k, proj, routed, slots, dims, stream)?;
+    let mut scale_ptrs = [DevicePtr::NULL; 3];
+    for (ptrs, (proj, slots, slot_ptrs, dims)) in scale_ptrs.iter_mut().zip([
+        (&w.gate, s1.gate_scales, s1.gate_scale_ptrs, gate_up_dims),
+        (&w.up, s1.up_scales, s1.up_scale_ptrs, gate_up_dims),
+        (&w.down, s1.down_scales, s1.down_scale_ptrs, down_dims),
+    ]) {
+        *ptrs = routed_scales(gpu, p.k, proj, routed, slots, slot_ptrs, dims, stream)?;
     }
+    let [gate_scales, up_scales, down_scales] = scale_ptrs;
     // An expert serves at most every token of the chunk once.
     let m_tiles = n.div_ceil(64);
     for (proj, slot_ptrs, out) in [
-        (&w.gate, s1.gate_scale_ptrs, s.expert_gate),
-        (&w.up, s1.up_scale_ptrs, s.expert_up),
+        (&w.gate, gate_scales, s.expert_gate),
+        (&w.up, up_scales, s.expert_up),
     ] {
         ops::moe_w4a16_grouped_gemm_ptrtable(
             gpu,
@@ -357,7 +378,7 @@ pub(in crate::layers::qwen4_exp) fn moe(
         p.pk.moe_grouped,
         s.expert_up,
         w.down.packed_ptrs,
-        s1.down_scale_ptrs,
+        down_scales,
         w.down.scale2,
         s.expert_down,
         s.expert_offsets,

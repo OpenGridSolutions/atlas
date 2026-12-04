@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Shared helpers of the Qwen3.8-Flash-Next kernel microtests
+//! Shared helpers of the kernel microtests of the `qwen4_exp` family
 //! (`qwen4_*_microtest.rs`): deterministic random numbers, BF16 / FP8 / FP4
 //! scalar codecs, raw tensor access to a checkpoint snapshot, and the GPU
 //! backend for the `qwen3.8-flash-next` kernel target.
 #![allow(dead_code)] // each microtest uses a different subset
 
+pub mod dims;
+pub mod formats;
 pub mod reference;
 pub mod reference_ple;
 
@@ -151,10 +153,24 @@ pub fn read_tensor(dir: &str, name: &str, dtype: &str) -> Result<(Vec<usize>, Ve
 
 /// Backend with the modules of the `qwen3.8-flash-next` kernel target.
 pub fn backend() -> Result<AtlasCudaBackend> {
-    let set = atlas_kernels::ptx_for_model("qwen3.8-flash-next").with_context(|| {
+    backend_for("qwen3.8-flash-next")
+}
+
+/// Kernel target of a checkpoint of the family, by its model type.
+pub fn kernel_target(model_type: &str) -> Result<&'static str> {
+    match model_type {
+        "qwen4_exp" => Ok("qwen3.8-flash-next"),
+        "qwen4_moe" => Ok("qwen4-35b-a3b"),
+        other => bail!("no kernel target of the qwen4_exp family for model type {other}"),
+    }
+}
+
+/// Backend with the modules of the kernel target `target`.
+pub fn backend_for(target: &str) -> Result<AtlasCudaBackend> {
+    let set = atlas_kernels::ptx_for_model(target).with_context(|| {
         format!(
-            "kernel target qwen3.8-flash-next is not compiled in (build with \
-             ATLAS_TARGET_MODEL=qwen3.8-flash-next). Compiled: {:?}",
+            "kernel target {target} is not compiled in (build with \
+             ATLAS_TARGET_MODEL={target}). Compiled: {:?}",
             atlas_kernels::available_targets()
                 .iter()
                 .map(|t| t.target.to_string())

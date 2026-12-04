@@ -399,7 +399,7 @@ pub fn build_model(
     // feature — the production cache becomes write staging only; older
     // blocks live on disk under the orchestrator's control.
     // Per-block data some attention variants keep next to K/V.
-    let kv_aux_block_bytes = loader.kv_aux_block_bytes(&config, kv_block_size);
+    let kv_aux_block_bytes = loader.kv_aux_block_bytes(&config, kv_block_size, kv_dtype);
     if kv_aux_block_bytes > 0 && hss_cache_blocks_per_seq.is_some() {
         anyhow::bail!("--high-speed-swap is not supported for models with a KV aux plane");
     }

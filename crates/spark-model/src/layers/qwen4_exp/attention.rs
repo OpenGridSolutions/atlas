@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Gated sparse attention (BF16 KV): a query attends to the tokens of the
-//! index blocks it selects plus the incomplete block at the end. While no
-//! more blocks are visible than a query may select, that is the whole context.
+//! Gated sparse attention: a query attends to the tokens of the index blocks
+//! it selects plus the incomplete block at the end. While no more blocks are
+//! visible than a query may select, that is the whole context.
+//!
+//! A layer's K/V live in the paged cache as BF16 or as NVFP4 (per layer, so
+//! some layers can stay at full precision). Attention always reads what the
+//! cache holds: an NVFP4 layer attends to the quantised values, also for the
+//! token it has just written.
 //!
 //! The pieces here take one query at a time; the decode step uses them
 //! directly, the prefill path once the context has outgrown full attention.
@@ -11,9 +16,9 @@ use anyhow::{Result, bail};
 use atlas_core::config::{ModelConfig, Qwen4ExpConfig};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
-use spark_runtime::kv_cache::PagedKvCache;
+use spark_runtime::kv_cache::{KvCacheDtype, PagedKvCache};
 
-use super::kernels::{Kernels, mxfp8_gemv};
+use super::kernels::{Kernels, linear};
 use super::scratch::{SEL_BLOCK, Scratch, sel_rows};
 use super::weights::AttnWeights;
 use crate::layer::AttnMetadataDev;
@@ -43,6 +48,18 @@ pub(super) struct AttnGeom {
     pub k_pool: DevicePtr,
     pub v_pool: DevicePtr,
     pub cache_stride: u64,
+    /// Set for an NVFP4 layer.
+    pub nvfp4: Option<Nvfp4Blocks>,
+    /// 1: the index keys in the aux plane are FP8, 0: BF16.
+    pub key_fp8: u32,
+}
+
+/// Byte layout of an NVFP4 KV block: `data_section` bytes of packed codes,
+/// then the scales; `stride` bytes per block.
+#[derive(Clone, Copy)]
+pub(super) struct Nvfp4Blocks {
+    pub stride: u64,
+    pub data_section: u64,
 }
 
 impl AttnGeom {
@@ -56,10 +73,30 @@ impl AttnGeom {
         let Some(aux) = kv.aux_pool_ptr(w.attn_idx) else {
             bail!("qwen4_exp attention needs the KV cache's index plane");
         };
-        if !bs.is_multiple_of(ratio) || kv.aux_block_bytes() != q.index_block_bytes(bs) {
+        let key_fp8 = crate::weight_loader::qwen4_exp::index_keys_fp8(kv.dtype());
+        if !bs.is_multiple_of(ratio) || kv.aux_block_bytes() != q.index_block_bytes(bs, key_fp8) {
             bail!("KV block size {bs} does not fit index blocks of {ratio} tokens");
         }
+        let row = config.num_key_value_heads * config.head_dim;
+        let nvfp4 = match kv.dtype_for_layer(w.attn_idx) {
+            KvCacheDtype::Bf16 => None,
+            KvCacheDtype::Nvfp4 => {
+                if !row.is_multiple_of(16) {
+                    bail!("NVFP4 KV needs a multiple of 16 values per token, got {row}");
+                }
+                Some(Nvfp4Blocks {
+                    stride: kv.block_stride_bytes_for_layer(w.attn_idx) as u64,
+                    data_section: (bs * row / 2) as u64,
+                })
+            }
+            other => bail!(
+                "qwen4_exp attention reads a BF16 or NVFP4 KV cache, layer {} has {other}",
+                w.attn_idx
+            ),
+        };
         Ok(Self {
+            nvfp4,
+            key_fp8: u32::from(key_fp8),
             nq: config.num_attention_heads as u32,
             nkv: config.num_key_value_heads as u32,
             hd: config.head_dim as u32,
@@ -88,9 +125,63 @@ impl AttnGeom {
     }
 }
 
-/// Stores the index keys of `n` tokens: every token's raw key, and the block
-/// key of every index block these tokens complete. `index_qk` holds
-/// `[n, (heads + 1) * dim]`, `positions` the tokens' positions.
+/// Writes the keys and values of `n` tokens (`[n, nkv * hd]` BF16 each)
+/// into the layer's cache at `slot` (i64 per token), in the layer's format.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cache_write(
+    gpu: &dyn GpuBackend,
+    k: &Kernels,
+    g: &AttnGeom,
+    key: DevicePtr,
+    value: DevicePtr,
+    slot: DevicePtr,
+    n: u32,
+    stream: u64,
+) -> Result<()> {
+    let row = g.nkv * g.hd;
+    match g.nvfp4 {
+        None => ops::reshape_and_cache(
+            gpu,
+            k.reshape_and_cache,
+            key,
+            value,
+            g.k_pool,
+            g.v_pool,
+            slot,
+            n,
+            g.nkv,
+            g.hd,
+            g.bs,
+            row,
+            row,
+            g.cache_stride,
+            stream,
+        ),
+        Some(b) => ops::reshape_and_cache_nvfp4(
+            gpu,
+            k.reshape_and_cache_nvfp4,
+            key,
+            value,
+            g.k_pool,
+            g.v_pool,
+            slot,
+            n,
+            g.nkv,
+            g.hd,
+            g.bs,
+            row,
+            row,
+            b.stride,
+            b.data_section,
+            stream,
+        ),
+    }
+}
+
+/// Stores the index keys of `n` consecutive tokens: the index key of every
+/// index block these tokens complete, and the raw keys of the incomplete
+/// block they end in. `index_qk` holds `[n, (heads + 1) * dim]`, `positions`
+/// the tokens' positions.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn index_write(
     gpu: &dyn GpuBackend,
@@ -114,10 +205,12 @@ pub(super) fn index_write(
         .arg_u32(g.bs)
         .arg_u32(g.dim)
         .arg_u32(g.heads)
+        .arg_u32(g.ratio)
         .launch(stream)?;
     KernelLaunch::new(gpu, k.qsa_index_pool)
         .grid([n, 1, 1])
         .block([256, 1, 1])
+        .arg_ptr(index_qk)
         .arg_ptr(w.index_k_norm)
         .arg_ptr(g.aux)
         .arg_ptr(block_table)
@@ -129,6 +222,8 @@ pub(super) fn index_write(
         .arg_u32(g.rot)
         .arg_f32(g.theta)
         .arg_f32(g.eps)
+        .arg_u32(g.heads)
+        .arg_u32(g.key_fp8)
         .launch(stream)
 }
 
@@ -168,6 +263,7 @@ pub(super) fn select_attend(
         .arg_u32(g.rot)
         .arg_f32(g.theta)
         .arg_f32(g.eps)
+        .arg_u32(g.key_fp8)
         .launch(stream)?;
     KernelLaunch::new(gpu, k.qsa_select)
         .grid([1, 1, 1])
@@ -179,23 +275,35 @@ pub(super) fn select_attend(
         .arg_u32(g.ratio)
         .arg_u32(g.topk)
         .launch(stream)?;
-    KernelLaunch::new(gpu, k.qsa_gather)
-        .grid([g.topk + 1, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(s.index_selected)
-        .arg_ptr(s.index_count)
-        .arg_ptr(position)
-        .arg_ptr(block_table)
-        .arg_ptr(g.k_pool)
-        .arg_ptr(g.v_pool)
-        .arg_ptr(s.sel_k)
-        .arg_ptr(s.sel_v)
-        .arg_ptr(s.sel_tokens)
-        .arg_u32(g.bs)
-        .arg_u32(g.ratio)
-        .arg_u32(g.nkv * g.hd)
-        .arg_u32(g.topk)
-        .launch(stream)?;
+    // The scratch cache is BF16 either way; NVFP4 rows are dequantised.
+    let gather = KernelLaunch::new(
+        gpu,
+        if g.nvfp4.is_some() {
+            k.qsa_gather_nvfp4
+        } else {
+            k.qsa_gather
+        },
+    )
+    .grid([g.topk + 1, 1, 1])
+    .block([256, 1, 1])
+    .arg_ptr(s.index_selected)
+    .arg_ptr(s.index_count)
+    .arg_ptr(position)
+    .arg_ptr(block_table)
+    .arg_ptr(g.k_pool)
+    .arg_ptr(g.v_pool)
+    .arg_ptr(s.sel_k)
+    .arg_ptr(s.sel_v)
+    .arg_ptr(s.sel_tokens)
+    .arg_u32(g.bs)
+    .arg_u32(g.ratio)
+    .arg_u32(g.nkv * g.hd)
+    .arg_u32(g.topk);
+    match g.nvfp4 {
+        Some(b) => gather.arg_u64(b.stride).arg_u64(b.data_section),
+        None => gather,
+    }
+    .launch(stream)?;
     ops::paged_decode_attn_bf16(
         gpu,
         k.paged_decode,
@@ -235,7 +343,7 @@ pub(super) fn attention(
     let q_dim = (g.nq * g.hd) as usize;
     let gate = s.qg.offset(q_dim * 2);
 
-    mxfp8_gemv(gpu, k, s.x, &w.q, s.qg, stream)?;
+    linear(gpu, k, s.x, &w.q, s.qg, stream)?;
     // per head [query | gate] -> [all queries | all gates]
     ops::deinterleave_qg(
         gpu,
@@ -247,8 +355,8 @@ pub(super) fn attention(
         2 * g.nq * g.hd,
         stream,
     )?;
-    mxfp8_gemv(gpu, k, s.x, &w.k, s.k, stream)?;
-    mxfp8_gemv(gpu, k, s.x, &w.v, s.v, stream)?;
+    linear(gpu, k, s.x, &w.k, s.k, stream)?;
+    linear(gpu, k, s.x, &w.v, s.v, stream)?;
     let (qn, kn) = (
         DenseWeight { weight: w.q_norm },
         DenseWeight { weight: w.k_norm },
@@ -269,25 +377,9 @@ pub(super) fn attention(
         g.theta,
         stream,
     )?;
-    ops::reshape_and_cache(
-        gpu,
-        k.reshape_and_cache,
-        s.k,
-        s.v,
-        g.k_pool,
-        g.v_pool,
-        meta.slot,
-        1,
-        g.nkv,
-        g.hd,
-        g.bs,
-        g.nkv * g.hd,
-        g.nkv * g.hd,
-        g.cache_stride,
-        stream,
-    )?;
+    cache_write(gpu, k, &g, s.k, s.v, meta.slot, 1, stream)?;
 
-    mxfp8_gemv(gpu, k, s.x, &w.index_qk, s.index_qk, stream)?;
+    linear(gpu, k, s.x, &w.index_qk, s.index_qk, stream)?;
     index_write(
         gpu,
         k,
@@ -321,5 +413,5 @@ pub(super) fn attention(
         g.nq * g.hd,
         stream,
     )?;
-    mxfp8_gemv(gpu, k, s.attn_gated, &w.o, s.y, stream)
+    linear(gpu, k, s.attn_gated, &w.o, s.y, stream)
 }

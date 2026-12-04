@@ -10,4 +10,4 @@ mod loader;
 pub mod ngram;
 mod tensors;
 
-pub use loader::Qwen4ExpWeightLoader;
+pub use loader::{Qwen4ExpWeightLoader, index_keys_fp8};

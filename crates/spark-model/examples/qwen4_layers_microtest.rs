@@ -20,11 +20,13 @@
 //!
 //! Usage:
 //!   cargo run --release -p spark-model --features cuda,gpu-examples \
-//!       --example qwen4_layers_microtest -- <snapshot_dir> [layers] [tokens]
+//!       --example qwen4_layers_microtest -- <snapshot_dir> [layers] [tokens] [bf16|nvfp4]
+//! The last argument is the KV cache format of the attention layers.
 use anyhow::{Context, Result, bail};
 use atlas_core::config::LayerType;
 use spark_model::layers::qwen4_exp::Qwen4ExpShared;
-use spark_model::weight_loader::qwen4_exp::{inventory, layers::load_layers};
+use spark_model::weight_loader::qwen4_exp::inventory;
+use spark_model::weight_loader::qwen4_exp::layers::{has_compressed_expert_scales, load_layers};
 use spark_runtime::buffers::BufferArena;
 use spark_runtime::gpu::GpuBackend;
 use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype, PagedKvCache};
@@ -35,7 +37,7 @@ mod layer_seq;
 #[path = "qwen4_support/mod.rs"]
 mod support;
 use layer_seq::{Quiet, Seq, new_states};
-use support::reference::{self, H, HC};
+use support::reference::{self, dims};
 
 const EOS: u32 = 248044;
 /// Tokens decoded; includes an EOS so the n-gram boundary rule is exercised.
@@ -52,7 +54,10 @@ fn skip(name: &str) -> bool {
     !keep || inventory::skip_tensor(name)
 }
 
-fn check(name: &str, got: &[f32], want: &[f64]) -> (bool, f64, f64) {
+/// `tie`: the GPU routed a different expert than the reference where the
+/// router logits tie within BF16 rounding; the streams then differ by that
+/// expert's share and are held to the loose bound.
+fn check(name: &str, got: &[f32], want: &[f64], tie: bool) -> (bool, f64, f64) {
     let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let err = got
         .iter()
@@ -66,28 +71,64 @@ fn check(name: &str, got: &[f32], want: &[f64]) -> (bool, f64, f64) {
     }
     let cos = dot / (ng.sqrt() * nw.sqrt());
     let nan = got.iter().any(|g| !g.is_finite());
-    let ok = !nan && cos > 0.9999 && err / scale < 2e-2;
+    let (min_cos, max_rel) = strict_bounds();
+    let ok = if tie {
+        !nan && cos > LOOSE
+    } else {
+        !nan && cos > min_cos && err / scale < max_rel
+    };
     println!(
         "  {name}: max|ref|={scale:.3e} max_err={err:.2e} rel={:.2e} cosine={cos:.7} {}",
         err / scale,
-        if ok { "ok" } else { "FAIL" }
+        match (ok, tie) {
+            (true, false) => "ok",
+            (true, true) => "ok (router tie)",
+            (false, _) => "FAIL",
+        }
     );
     (ok, err / scale, cos)
 }
 
-/// Cosine bound for one layer on identical inputs (BF16 rounding, at most
-/// a swapped low-weight expert), and across layers (several of them).
-const NEAR: f64 = 0.999;
+/// Cosine bound for one layer on identical inputs: BF16 rounding and at
+/// most one swapped expert at a router tie. A routed expert carries about
+/// `1 / top_k` of the MoE output, so the bound widens with fewer experts
+/// per token (0.9975 for 10, 0.9961 for 8).
+fn near() -> f64 {
+    1.0 - 0.25 / (dims().top_k * dims().top_k) as f64
+}
+/// Set when the attention layers' KV cache is NVFP4.
+static KV_QUANTISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bounds (cosine, relative error) of the GPU streams against the CPU
+/// reference where both route alike. With an NVFP4 KV cache the inputs'
+/// small differences move single keys and values across a rounding
+/// threshold of the 4-bit grid, a whole step each, so the bounds are wider.
+fn strict_bounds() -> (f64, f64) {
+    if KV_QUANTISED.load(std::sync::atomic::Ordering::Relaxed) {
+        (0.999, 5e-2)
+    } else {
+        (0.9999, 2e-2)
+    }
+}
+
+/// Cosine bound across layers (several such swaps).
 const LOOSE: f64 = 0.98;
+/// Largest router-logit margin, in BF16 steps, at which a different routing
+/// than the reference's counts as a tie. Both sides rank unrounded logits;
+/// what remains is the difference of their inputs (about 1e-3 relative),
+/// which moves a logit by a fraction of a BF16 step.
+const TIE_STEPS: f64 = 0.5;
 
 /// Worst relative error and cosine seen, and whether every check passed.
 struct Tally(bool, f64, f64);
 impl Tally {
-    fn add(&mut self, name: &str, got: &[f32], want: &[f64]) {
-        let (ok, rel, cos) = check(name, got, want);
+    fn add(&mut self, name: &str, got: &[f32], want: &[f64], tie: bool) {
+        let (ok, rel, cos) = check(name, got, want, tie);
         self.0 &= ok;
-        self.1 = self.1.max(rel);
-        self.2 = self.2.min(cos);
+        if !tie {
+            self.1 = self.1.max(rel);
+            self.2 = self.2.min(cos);
+        }
     }
 }
 
@@ -110,15 +151,16 @@ fn one_layer_at_a_time(
             lo.decode(kv, pos, |_, _| {})?;
             let name = format!("layer {l} token {pos}");
             if pos >= split {
-                hi.decode(kv, pos, |_, got| q.add(&name, &got, &want[l], NEAR))?;
+                hi.decode(kv, pos, |_, got| q.add(&name, &got, &want[l], near()))?;
                 continue;
             }
             if l > 0 {
                 // Hand the decoded streams to the prefill path.
-                let bytes = support::download(gpu, base.buffers.hc_streams(), HC * H * 4)?;
+                let bytes =
+                    support::download(gpu, base.buffers.hc_streams(), dims().hc * dims().h * 4)?;
                 gpu.copy_h2d(&bytes, base.shared.prefill_streams())?;
             }
-            hi.prefill(kv, pos, 1, |_, _, got| q.add(&name, got, &want[l], NEAR))?;
+            hi.prefill(kv, pos, 1, |_, _, got| q.add(&name, got, &want[l], near()))?;
         }
     }
     Ok(q.done("one layer at a time, prefill and prefill-then-decode against decode"))
@@ -128,9 +170,14 @@ fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dir = a
         .get(1)
-        .context("usage: qwen4_layers_microtest <snapshot_dir> [layers] [tokens]")?;
+        .context("usage: qwen4_layers_microtest <snapshot_dir> [layers] [tokens] [bf16|nvfp4]")?;
     let n_layers: usize = a.get(2).map_or(4, |s| s.parse().unwrap());
     let n: usize = a.get(3).map_or(TOKENS.len(), |s| s.parse().unwrap());
+    let kv_dtype = match a.get(4).map(String::as_str) {
+        None | Some("bf16") => KvCacheDtype::Bf16,
+        Some("nvfp4") => KvCacheDtype::Nvfp4,
+        Some(other) => bail!("KV format must be bf16 or nvfp4, got {other}"),
+    };
     if n_layers == 0 || n_layers > 4 || n == 0 || n > TOKENS.len() {
         bail!("layers must be 1..=4 and tokens 1..={}", TOKENS.len());
     }
@@ -140,9 +187,14 @@ fn main() -> Result<()> {
         .qwen4_exp
         .clone()
         .context("not a qwen4_exp checkpoint")?;
-    println!("=== qwen4 layers microtest: layers 0..{n_layers}, {n} tokens ===");
+    KV_QUANTISED.store(
+        kv_dtype == KvCacheDtype::Nvfp4,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    println!("=== qwen4 layers microtest: layers 0..{n_layers}, {n} tokens, KV {kv_dtype} ===");
 
-    let be = support::backend()?;
+    reference::init(&config)?;
+    let be = support::backend_for(support::kernel_target(&config.model_type)?)?;
     let gpu: &dyn GpuBackend = &be;
 
     // ── the server's default loader, restricted to the first layers ──
@@ -159,7 +211,8 @@ fn main() -> Result<()> {
         store.len(),
         store.total_bytes() as f64 / (1u64 << 30) as f64
     );
-    let shared = Qwen4ExpShared::new(gpu, &config)?;
+    let compressed = has_compressed_expert_scales(&store, 0);
+    let shared = Qwen4ExpShared::new(gpu, &config, compressed)?;
     let layers = load_layers(&store, &config, gpu, &shared, 0..n_layers)?;
 
     // ── runtime objects ──
@@ -170,7 +223,7 @@ fn main() -> Result<()> {
             num_kv_heads: config.num_key_value_heads,
             head_dim: config.head_dim,
             num_layers: config.num_attention_layers(),
-            dtype: KvCacheDtype::Bf16,
+            dtype: kv_dtype,
             layer_dtypes: Vec::new(),
             layer_dims: Vec::new(),
             cache_blocks_per_seq: None,
@@ -179,7 +232,13 @@ fn main() -> Result<()> {
         gpu,
     )?;
     // Index plane of the sparse attention, next to the KV blocks.
-    kv.alloc_aux(q_cfg.index_block_bytes(BLOCK), gpu)?;
+    kv.alloc_aux(
+        q_cfg.index_block_bytes(
+            BLOCK,
+            spark_model::weight_loader::qwen4_exp::index_keys_fp8(kv_dtype),
+        ),
+        gpu,
+    )?;
     let meta = gpu.alloc(8192)?;
     let new_seq = |first_block: u32| -> Result<Seq<'_>> {
         Ok(Seq {
@@ -204,6 +263,7 @@ fn main() -> Result<()> {
             i,
             is_attn,
             q_cfg.ple_layers.contains(&i),
+            kv_dtype == KvCacheDtype::Nvfp4,
         )?);
     }
     let mut tally = Tally(true, 0.0, 1.0);
@@ -213,7 +273,9 @@ fn main() -> Result<()> {
     for pos in 0..n {
         let token = TOKENS[pos];
         let emb = reference::embedding(dir, token)?;
-        let mut streams: Vec<f64> = (0..HC * H).map(|e| emb[e % H]).collect();
+        let mut streams: Vec<f64> = (0..dims().hc * dims().h)
+            .map(|e| emb[e % dims().h])
+            .collect();
         let prev = |d: usize| {
             if pos >= d {
                 TOKENS[pos - d] as i64
@@ -228,15 +290,56 @@ fn main() -> Result<()> {
         }
         println!("decode, token {pos} (id {token})");
         let mut got_layers = Vec::new();
+        // Once a layer of this token routed differently at a tie, its
+        // later layers compute on different streams.
+        let mut tie = false;
         seq.decode(&mut kv, pos, |i, got| {
-            tally.add(&format!("layer {i} streams"), &got, &per_layer[i]);
+            let moe = &refs[i].moe;
+            let top_k = moe.last_experts.len();
+            match shared.decode_expert_ids(gpu, top_k) {
+                Ok(ids) => {
+                    let only_ref: Vec<(usize, f64, f64)> = (0..top_k)
+                        .filter(|r| !ids.contains(&(moe.last_experts[*r] as u32)))
+                        .map(|r| {
+                            (
+                                moe.last_experts[r],
+                                moe.last_weights[r],
+                                moe.last_margins[r],
+                            )
+                        })
+                        .collect();
+                    if !only_ref.is_empty() {
+                        let only_gpu: Vec<u32> = ids
+                            .iter()
+                            .copied()
+                            .filter(|e| !moe.last_experts.contains(&(*e as usize)))
+                            .collect();
+                        // After a tie in an earlier layer of this token the
+                        // router sees different streams; only the first
+                        // difference must be a tie itself.
+                        let is_tie = tie || only_ref.iter().all(|(_, _, m)| *m <= TIE_STEPS);
+                        println!(
+                            "  layer {i} routing: reference only {only_ref:?} (expert, weight, \
+                             logit margin in BF16 steps), GPU only {only_gpu:?}{}",
+                            if is_tie { "" } else { " FAIL: not a tie" }
+                        );
+                        tally.0 &= is_tie;
+                        tie = true;
+                    }
+                }
+                Err(e) => {
+                    println!("  layer {i} routing: unreadable ({e}) FAIL");
+                    tally.0 = false;
+                }
+            }
+            tally.add(&format!("layer {i} streams"), &got, &per_layer[i], tie);
             got_layers.push(got);
         })?;
         want.push(per_layer);
         dec.push(got_layers);
     }
     println!(
-        "  decode against the reference: worst rel={:.2e} cosine={:.7}",
+        "  decode against the reference (router ties aside): worst rel={:.2e} cosine={:.7}",
         tally.1, tally.2
     );
     let mut ok = tally.0;
@@ -280,7 +383,7 @@ fn main() -> Result<()> {
         println!("attention budget of one index block");
         let mut small = config.clone();
         small.qwen4_exp.as_mut().unwrap().indexer_budget = ratio;
-        let shared = Qwen4ExpShared::new(gpu, &small)?;
+        let shared = Qwen4ExpShared::new(gpu, &small, compressed)?;
         let layers = load_layers(&store, &small, gpu, &shared, 0..n_layers)?;
         let mut seq = Seq {
             gpu,

@@ -19,7 +19,7 @@ pub use self::scratch::PREFILL_ROWS;
 pub(super) use self::scratch::PrefillScratch;
 pub(super) use self::sublayers::{attention, gdn, moe};
 use super::kernels::StreamDims;
-use super::weights::{Mixer, Mxfp8Linear};
+use super::weights::{Linear, Mixer};
 use crate::layers::ops;
 use crate::weight_map::DenseWeight;
 
@@ -39,7 +39,10 @@ pub(super) struct PrefillKernels {
     pub deinterleave_split: KernelHandle,
     pub attn_paged: KernelHandle,
     pub sigmoid_gate_mul: KernelHandle,
+    pub attn_paged_nvfp4: KernelHandle,
     pub moe_topk: KernelHandle,
+    /// BF16 GEMM that keeps its FP32 accumulators: the router logits.
+    pub router_gemm: KernelHandle,
     pub moe_sort: KernelHandle,
     pub moe_grouped: KernelHandle,
     pub moe_unpermute: KernelHandle,
@@ -64,8 +67,10 @@ impl PrefillKernels {
             )?,
             deinterleave_split: k("ssm_preprocess", "deinterleave_qg_split")?,
             attn_paged: k("prefill_paged", "inferspark_prefill_paged")?,
+            attn_paged_nvfp4: k("prefill_paged_nvfp4", "inferspark_prefill_paged_nvfp4")?,
             sigmoid_gate_mul: k("residual_add", "sigmoid_gate_mul_batched")?,
-            moe_topk: k("moe_topk", "moe_topk_softmax_batched")?,
+            moe_topk: k("moe_topk", "moe_topk_softmax_batched_f32")?,
+            router_gemm: k("gemm", "dense_gemm_bf16_pipelined_f32out")?,
             moe_sort: k("moe", "moe_sort_by_expert")?,
             moe_grouped: k("moe_w4a16", "moe_w4a16_grouped_gemm_ptrtable")?,
             moe_unpermute: k("moe", "moe_unpermute_reduce_indexed")?,
@@ -112,14 +117,18 @@ impl Pass<'_> {
         )
     }
 
-    /// The same for an MXFP8 weight, expanded into the weight scratch first.
-    pub(super) fn linear(&self, x: DevicePtr, w: &Mxfp8Linear, out: DevicePtr) -> Result<()> {
+    /// The same for a checkpoint linear; an MXFP8 weight is expanded into
+    /// the weight scratch first, a BF16 weight is read in place.
+    pub(super) fn linear(&self, x: DevicePtr, w: &Linear, out: DevicePtr) -> Result<()> {
+        let Some(scale) = w.scale else {
+            return self.gemm(x, w.weight, out, w.n, w.k);
+        };
         let groups = w.n as u64 * (w.k / 32) as u64;
         KernelLaunch::new(self.gpu, self.pk.mxfp8_expand)
             .grid([groups.div_ceil(256) as u32, 1, 1])
             .block([256, 1, 1])
             .arg_ptr(w.weight)
-            .arg_ptr(w.scale)
+            .arg_ptr(scale)
             .arg_ptr(self.s.weight)
             .arg_u32(w.n)
             .arg_u32(w.k)

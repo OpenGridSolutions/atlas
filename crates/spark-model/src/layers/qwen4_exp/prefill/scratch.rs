@@ -49,7 +49,7 @@ pub(in crate::layers::qwen4_exp) struct PrefillScratch {
     /// BF16 `[T, (index heads + 1) * index dim]`.
     pub index_qk: DevicePtr,
     // ── MoE ──
-    /// BF16 `[T, E]`.
+    /// FP32 `[T, E]`: router logits at full precision, as in decode.
     pub router: DevicePtr,
     /// u32 `[T, top_k]`, f32 `[T, top_k]`.
     pub expert_ids: DevicePtr,
@@ -133,7 +133,7 @@ impl PrefillScratch {
             take(t * kv_dim * 2),        // 17 k
             take(t * kv_dim * 2),        // 18 v
             take(t * index_dim * 2),     // 19 index_qk
-            take(t * e * 2),             // 20 router
+            take(t * e * 4),             // 20 router
             take(t * top_k * 4),         // 21 expert_ids
             take(t * top_k * 4),         // 22 expert_weights
             take(t * top_k * 4),         // 23 sorted_tokens
@@ -147,7 +147,7 @@ impl PrefillScratch {
             take(t * sh_inter * 2),      // 31 sh_up
             take(t * h * 2),             // 32 sh_down
             take(weight_elems * 2),      // 33 weight
-            take(t * ple_e / 2),         // 34 ple_rows
+            take(t * ple_e),             // 34 ple_rows
             take(t * ple_e / 16),        // 35 ple_row_scales
             take(t * ple_e * 2),         // 36 ple_emb
             take(t * hc * h * 4),        // 37 ple_gated

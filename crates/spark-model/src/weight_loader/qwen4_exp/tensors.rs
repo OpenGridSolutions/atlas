@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
-use crate::layers::qwen4_exp::weights::{Mixer, Mxfp8Linear};
+use crate::layers::qwen4_exp::weights::{Linear, Mixer};
 
 /// Device pointer of `name`, which must have exactly `dtype` and `shape`.
 pub(super) fn tensor(
@@ -50,32 +50,79 @@ pub(super) fn table(
     Ok(t.ptr)
 }
 
+/// Linear `[n, k]` in the format the checkpoint stores it in: BF16, or
+/// MXFP8 (E4M3 weight plus one scale byte per 32 columns).
+pub(super) fn linear(store: &WeightStore, prefix: &str, n: usize, k: usize) -> Result<Linear> {
+    let name = format!("{prefix}.weight");
+    match store.get(&name)?.dtype {
+        WeightDtype::BF16 => Ok(Linear {
+            weight: tensor(store, &name, WeightDtype::BF16, &[n, k])?,
+            scale: None,
+            n: n as u32,
+            k: k as u32,
+        }),
+        WeightDtype::FP8E4M3 => mxfp8(store, prefix, n, k),
+        other => bail!("{name}: expected BF16 or MXFP8 (E4M3), checkpoint has {other:?}"),
+    }
+}
+
 /// MXFP8 linear `[n, k]`: E4M3 weight plus one scale byte per 32 columns.
-pub(super) fn mxfp8(store: &WeightStore, prefix: &str, n: usize, k: usize) -> Result<Mxfp8Linear> {
+fn mxfp8(store: &WeightStore, prefix: &str, n: usize, k: usize) -> Result<Linear> {
     if !k.is_multiple_of(32) {
         bail!("{prefix}: MXFP8 needs a multiple of 32 columns, got {k}");
     }
-    Ok(Mxfp8Linear {
+    Ok(Linear {
         weight: tensor(
             store,
             &format!("{prefix}.weight"),
             WeightDtype::FP8E4M3,
             &[n, k],
         )?,
-        scale: tensor(
+        scale: Some(tensor(
             store,
             &format!("{prefix}.weight_scale"),
             WeightDtype::UInt8,
             &[n, k / 32],
-        )?,
+        )?),
         n: n as u32,
         k: k as u32,
     })
 }
 
+/// BF16 values as FP32 bytes (exact: BF16 is the upper half of an FP32).
+pub(super) fn bf16_to_f32_bytes(bf16: &[u8]) -> Vec<u8> {
+    bf16.chunks_exact(2)
+        .flat_map(|c| [0, 0, c[0], c[1]])
+        .collect()
+}
+
+/// Device pointer of an FP32 vector of `len` norm weights. A checkpoint
+/// that stores them as BF16 gets a converted copy: the kernels that read
+/// them take FP32.
+pub(super) fn f32_vector(
+    store: &WeightStore,
+    gpu: &dyn GpuBackend,
+    name: &str,
+    len: usize,
+) -> Result<DevicePtr> {
+    match store.get(name)?.dtype {
+        WeightDtype::FP32 => tensor(store, name, WeightDtype::FP32, &[len]),
+        WeightDtype::BF16 => {
+            let bytes =
+                bf16_to_f32_bytes(&host_bytes(store, gpu, name, WeightDtype::BF16, &[len])?);
+            let ptr = gpu.alloc(bytes.len())?;
+            gpu.copy_h2d(&bytes, ptr)?;
+            Ok(ptr)
+        }
+        other => bail!("{name}: expected FP32 or BF16, checkpoint has {other:?}"),
+    }
+}
+
 /// Stream mixer under `prefix`; `inject` is absent in the final mixer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mixer(
     store: &WeightStore,
+    gpu: &dyn GpuBackend,
     prefix: &str,
     hidden: usize,
     hc: usize,
@@ -84,12 +131,7 @@ pub(super) fn mixer(
 ) -> Result<Mixer> {
     let wide = hc * hidden;
     Ok(Mixer {
-        norm_w: tensor(
-            store,
-            &format!("{prefix}.hc_norm.weight"),
-            WeightDtype::FP32,
-            &[wide],
-        )?,
+        norm_w: f32_vector(store, gpu, &format!("{prefix}.hc_norm.weight"), wide)?,
         down: tensor(
             store,
             &format!("{prefix}.input_mix_weight_down.weight"),
@@ -127,4 +169,24 @@ pub(super) fn host_bytes(
     let mut out = vec![0u8; shape.iter().product::<usize>() * dtype.byte_size()];
     gpu.copy_d2h(ptr, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bf16_to_f32_bytes;
+
+    #[test]
+    fn bf16_widens_to_the_same_value() {
+        // 1.0, -2.5, 0.0 and the smallest BF16 step above 1.0.
+        let values = [1.0f32, -2.5, 0.0, 1.0078125];
+        let bf16: Vec<u8> = values
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let wide: Vec<f32> = bf16_to_f32_bytes(&bf16)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(wide, values);
+    }
 }

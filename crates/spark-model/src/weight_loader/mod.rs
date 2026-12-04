@@ -247,8 +247,14 @@ pub trait ModelWeightLoader {
     }
 
     /// Bytes every KV block needs per attention layer besides keys and
-    /// values (`PagedKvCache::alloc_aux`). Default: none.
-    fn kv_aux_block_bytes(&self, _config: &ModelConfig, _kv_block_size: usize) -> usize {
+    /// values (`PagedKvCache::alloc_aux`), for a cache whose base format is
+    /// `kv_dtype`. Default: none.
+    fn kv_aux_block_bytes(
+        &self,
+        _config: &ModelConfig,
+        _kv_block_size: usize,
+        _kv_dtype: KvCacheDtype,
+    ) -> usize {
         0
     }
 

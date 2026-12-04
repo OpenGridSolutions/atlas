@@ -9,9 +9,9 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::kernels::{Kernels, mxfp8_gemv};
+use super::kernels::{Kernels, linear};
 use super::scratch::{Scratch, expert_scale_dims};
-use super::weights::{ExpertProj, GdnWeights, MoeWeights};
+use super::weights::{CsfScales, ExpertProj, ExpertScales, GdnWeights, MoeWeights};
 use crate::layer::SsmLayerState;
 use crate::layers::ops;
 use crate::weight_map::DenseWeight;
@@ -43,10 +43,10 @@ pub(super) fn gdn(
     let conv_dim = 2 * nk * kd + nv * vd;
     let z = s.qkvz.offset(conv_dim as usize * 2);
 
-    mxfp8_gemv(gpu, k, s.x, &w.qkv, s.qkvz, stream)?;
-    mxfp8_gemv(gpu, k, s.x, &w.z, z, stream)?;
-    mxfp8_gemv(gpu, k, s.x, &w.a, s.gdn_a, stream)?;
-    mxfp8_gemv(gpu, k, s.x, &w.b, s.gdn_b, stream)?;
+    linear(gpu, k, s.x, &w.qkv, s.qkvz, stream)?;
+    linear(gpu, k, s.x, &w.z, z, stream)?;
+    linear(gpu, k, s.x, &w.a, s.gdn_a, stream)?;
+    linear(gpu, k, s.x, &w.b, s.gdn_b, stream)?;
     KernelLaunch::new(gpu, k.gdn_gates_split)
         .grid([1, 1, 1])
         .block([64, 1, 1])
@@ -102,7 +102,7 @@ pub(super) fn gdn(
         .arg_f32(config.rms_norm_eps as f32)
         .arg_u32(u32::from(sigmoid_gate))
         .launch(stream)?;
-    mxfp8_gemv(gpu, k, s.gdn_normed, &w.out, s.y, stream)
+    linear(gpu, k, s.gdn_normed, &w.out, s.y, stream)
 }
 
 /// Which experts of a projection get their block scales expanded.
@@ -115,12 +115,36 @@ pub(super) enum Routed {
     Offsets(DevicePtr, u32),
 }
 
-/// Expands the block scales of the routed experts of one projection into
-/// their scratch slots.
-pub(super) fn expand_scales(
+/// Makes the block scales of the routed experts of one projection readable
+/// and returns the u64 `[E]` table of their addresses: the checkpoint
+/// tensors themselves, or — for compressed scales — the experts' slots in
+/// `slots` (addressed by `slot_ptrs`) after expanding the routed ones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn routed_scales(
     gpu: &dyn GpuBackend,
     k: &Kernels,
     p: &ExpertProj,
+    routed: Routed,
+    slots: DevicePtr,
+    slot_ptrs: DevicePtr,
+    dims: (usize, usize),
+    stream: u64,
+) -> Result<DevicePtr> {
+    match &p.scales {
+        ExpertScales::Plain(ptrs) => Ok(*ptrs),
+        ExpertScales::Csf(csf) => {
+            expand_scales(gpu, k, csf, routed, slots, dims, stream)?;
+            Ok(slot_ptrs)
+        }
+    }
+}
+
+/// Expands the compressed block scales of the routed experts of one
+/// projection into their scratch slots.
+fn expand_scales(
+    gpu: &dyn GpuBackend,
+    k: &Kernels,
+    p: &CsfScales,
     routed: Routed,
     out: DevicePtr,
     (rows, cols): (usize, usize),
@@ -156,7 +180,7 @@ pub(super) fn expand_scales(
         .launch(stream)
 }
 
-/// MoE: top-k routed NVFP4 experts plus the gated MXFP8 shared expert.
+/// MoE: top-k routed NVFP4 experts plus the gated shared expert.
 pub(super) fn moe(
     gpu: &dyn GpuBackend,
     k: &Kernels,
@@ -172,9 +196,10 @@ pub(super) fn moe(
     let [gate_up_dims, down_dims] = expert_scale_dims(config);
 
     let router = DenseWeight { weight: w.router };
+    // Same launch as the BF16 GEMV; this kernel stores FP32.
     ops::dense_gemv(
         gpu,
-        k.dense_gemv,
+        k.router_gemv,
         s.x,
         &router,
         s.router_logits,
@@ -194,30 +219,34 @@ pub(super) fn moe(
         config.norm_topk_prob,
         stream,
     )?;
-    expand_scales(
+    let ids = Routed::Ids(s.expert_ids, top_k);
+    let gate_scales = routed_scales(
         gpu,
         k,
         &w.gate,
-        Routed::Ids(s.expert_ids, top_k),
+        ids,
         s.gate_scales,
+        s.gate_scale_ptrs,
         gate_up_dims,
         stream,
     )?;
-    expand_scales(
+    let up_scales = routed_scales(
         gpu,
         k,
         &w.up,
-        Routed::Ids(s.expert_ids, top_k),
+        ids,
         s.up_scales,
+        s.up_scale_ptrs,
         gate_up_dims,
         stream,
     )?;
-    expand_scales(
+    let down_scales = routed_scales(
         gpu,
         k,
         &w.down,
-        Routed::Ids(s.expert_ids, top_k),
+        ids,
         s.down_scales,
+        s.down_scale_ptrs,
         down_dims,
         stream,
     )?;
@@ -226,11 +255,11 @@ pub(super) fn moe(
         k.moe_gate_up,
         s.x,
         w.gate.packed_ptrs,
-        s.gate_scale_ptrs,
+        gate_scales,
         w.gate.scale2,
         s.expert_gate,
         w.up.packed_ptrs,
-        s.up_scale_ptrs,
+        up_scales,
         w.up.scale2,
         s.expert_up,
         s.expert_ids,
@@ -245,7 +274,7 @@ pub(super) fn moe(
         s.expert_gate,
         s.expert_up,
         w.down.packed_ptrs,
-        s.down_scale_ptrs,
+        down_scales,
         w.down.scale2,
         s.expert_down,
         s.expert_ids,
@@ -255,8 +284,8 @@ pub(super) fn moe(
         stream,
     )?;
     // Shared expert: down(silu(gate(x)) * up(x)).
-    mxfp8_gemv(gpu, k, s.x, &w.sh_gate, s.sh_gate, stream)?;
-    mxfp8_gemv(gpu, k, s.x, &w.sh_up, s.sh_up, stream)?;
+    linear(gpu, k, s.x, &w.sh_gate, s.sh_gate, stream)?;
+    linear(gpu, k, s.x, &w.sh_up, s.sh_up, stream)?;
     KernelLaunch::new(gpu, k.swiglu_mul)
         .grid([sh_inter.div_ceil(256), 1, 1])
         .block([256, 1, 1])
@@ -265,7 +294,7 @@ pub(super) fn moe(
         .arg_ptr(s.sh_act)
         .arg_u32(sh_inter)
         .launch(stream)?;
-    mxfp8_gemv(gpu, k, s.sh_act, &w.sh_down, s.sh_down, stream)?;
+    linear(gpu, k, s.sh_act, &w.sh_down, s.sh_down, stream)?;
     // y = sum_e weight_e * expert_e + sigmoid(shared_gate . x) * shared
     ops::moe_weighted_sum_blend(
         gpu,

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! CPU reference of Qwen3.8-Flash-Next decoder layers, written from the
+//! CPU reference of the decoder layers of the `qwen4_exp` family
+//! (Qwen3.8-Flash-Next, Qwen4), written from the
 //! published model definition and independent of the GPU kernels. It reads
 //! the weights of the checkpoint directly and computes in f64; values are
 //! rounded to BF16 wherever the model's activations are BF16 tensors.
 
 use anyhow::Result;
 
-use super::{bf16_to_f32, e2m1, e4m3, f32_to_bf16, f32s, read_at, read_tensor, sigmoid, u16s};
+#[allow(unused_imports)] // each microtest uses a different subset
+pub use super::dims::{dims, init};
+pub(super) use super::formats::{bf16_tensor, f32_tensor, linear_w, norm_tensor, nvfp4};
+use super::{bf16_to_f32, f32_to_bf16, read_at, sigmoid, u16s};
 
-pub const H: usize = 2560;
-pub const HC: usize = 4;
-pub const RANK: usize = 320;
 pub const EPS: f64 = 1e-6;
 const LM: &str = "model.language_model";
 
@@ -45,61 +46,6 @@ pub(super) fn rms1p(x: &[f64], w: &[f32]) -> Vec<f64> {
         .collect()
 }
 
-pub(super) fn bf16_tensor(dir: &str, name: &str) -> Result<Vec<f32>> {
-    Ok(u16s(&read_tensor(dir, name, "BF16")?.1)
-        .into_iter()
-        .map(bf16_to_f32)
-        .collect())
-}
-pub(super) fn f32_tensor(dir: &str, name: &str) -> Result<Vec<f32>> {
-    Ok(f32s(&read_tensor(dir, name, "F32")?.1))
-}
-/// MXFP8 weight as dense f32: e4m3(byte) * 2^(scale - 127), scale per 32 columns.
-fn mxfp8(dir: &str, prefix: &str) -> Result<Vec<f32>> {
-    let (shape, w) = read_tensor(dir, &format!("{prefix}.weight"), "F8_E4M3")?;
-    let (_, s) = read_tensor(dir, &format!("{prefix}.weight_scale"), "U8")?;
-    let k = shape[1];
-    Ok(w.iter()
-        .enumerate()
-        .map(|(i, b)| {
-            (e4m3(*b) * 2f64.powi(s[(i / k) * (k / 32) + (i % k) / 32] as i32 - 127)) as f32
-        })
-        .collect())
-}
-/// Routed-expert weight as dense f32 `[rows, in_dim]`:
-/// e2m1(nibble) * e4m3(block scale) * weight_scale_2, scales csf-compressed.
-fn nvfp4_csf(dir: &str, prefix: &str, rows: usize, in_dim: usize) -> Result<Vec<f32>> {
-    let (_, packed) = read_tensor(dir, &format!("{prefix}.weight"), "U8")?;
-    let (_, fixed) = read_tensor(dir, &format!("{prefix}.weight_scale.nvfp4_csf_fixed"), "U8")?;
-    let (_, exc) = read_tensor(
-        dir,
-        &format!("{prefix}.weight_scale.nvfp4_csf_exceptions"),
-        "U32",
-    )?;
-    let scale2 = f32s(&read_tensor(dir, &format!("{prefix}.weight_scale_2"), "F32")?.1)[0] as f64;
-    let cols = in_dim / 16;
-    let slab = 16 * (1 + cols / 2);
-    let mut scales = vec![0u8; rows * cols];
-    for r in 0..rows {
-        let sl = &fixed[(r / 16) * slab..(r / 16 + 1) * slab];
-        for c in 0..cols {
-            let code = (sl[16 + (r % 16) * (cols / 2) + c / 2] >> (4 * (c & 1))) & 0xF;
-            scales[r * cols + c] = sl[r % 16] + code;
-        }
-    }
-    for rec in exc.chunks_exact(4) {
-        let rec = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        scales[(rec & 0xFF_FFFF) as usize] = (rec >> 24) as u8;
-    }
-    Ok((0..rows * in_dim)
-        .map(|i| {
-            let (r, c) = (i / in_dim, i % in_dim);
-            let nib = (packed[r * (in_dim / 2) + c / 2] >> (4 * (c & 1))) & 0xF;
-            (e2m1(nib) * e4m3(scales[r * cols + c / 16]) * scale2) as f32
-        })
-        .collect())
-}
-
 pub struct Mixer {
     norm: Vec<f32>,
     down: Vec<f32>,
@@ -109,7 +55,7 @@ pub struct Mixer {
 impl Mixer {
     pub fn load(dir: &str, prefix: &str, inject: bool) -> Result<Self> {
         Ok(Self {
-            norm: f32_tensor(dir, &format!("{prefix}.hc_norm.weight"))?,
+            norm: norm_tensor(dir, &format!("{prefix}.hc_norm.weight"))?,
             down: bf16_tensor(dir, &format!("{prefix}.input_mix_weight_down.weight"))?,
             up: bf16_tensor(dir, &format!("{prefix}.input_mix_weight_up.weight"))?,
             inject: if inject {
@@ -124,30 +70,30 @@ impl Mixer {
     }
     /// (sublayer input rounded to BF16, injection weights).
     pub fn mix(&self, streams: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        let mut n = Vec::with_capacity(HC * H);
-        for i in 0..HC {
+        let mut n = Vec::with_capacity(dims().hc * dims().h);
+        for i in 0..dims().hc {
             n.extend(rms1p(
-                &streams[i * H..(i + 1) * H],
-                &self.norm[i * H..(i + 1) * H],
+                &streams[i * dims().h..(i + 1) * dims().h],
+                &self.norm[i * dims().h..(i + 1) * dims().h],
             ));
         }
-        let act: Vec<f64> = matvec(&self.down, RANK, HC * H, &n)
+        let act: Vec<f64> = matvec(&self.down, dims().rank, dims().hc * dims().h, &n)
             .into_iter()
-            .map(|v| silu(v / HC as f64))
+            .map(|v| silu(v / dims().hc as f64))
             .collect();
-        let gate = matvec(&self.up, HC * H, RANK, &act);
-        let mixed = (0..H)
+        let gate = matvec(&self.up, dims().hc * dims().h, dims().rank, &act);
+        let mixed = (0..dims().h)
             .map(|d| {
-                r16((0..HC)
-                    .map(|i| sigmoid(gate[i * H + d]) * n[i * H + d])
+                r16((0..dims().hc)
+                    .map(|i| sigmoid(gate[i * dims().h + d]) * n[i * dims().h + d])
                     .sum::<f64>()
-                    / HC as f64)
+                    / dims().hc as f64)
             })
             .collect();
         let inj = self.inject.as_ref().map_or(Vec::new(), |w| {
-            matvec(w, HC, HC * H, &n)
+            matvec(w, dims().hc, dims().hc * dims().h, &n)
                 .into_iter()
-                .map(|v| 2.0 * sigmoid(v / HC as f64))
+                .map(|v| 2.0 * sigmoid(v / dims().hc as f64))
                 .collect()
         });
         (mixed, inj)
@@ -155,19 +101,12 @@ impl Mixer {
 }
 
 fn post(streams: &mut [f64], y: &[f64], inj: &[f64]) {
-    for i in 0..HC {
-        for d in 0..H {
-            streams[i * H + d] += y[d] * inj[i];
+    for i in 0..dims().hc {
+        for d in 0..dims().h {
+            streams[i * dims().h + d] += y[d] * inj[i];
         }
     }
 }
-
-const NK: usize = 16;
-const NV: usize = 48;
-const KD: usize = 128;
-const KEY: usize = NK * KD;
-const VAL: usize = NV * KD;
-const CONV: usize = 2 * KEY + VAL;
 
 pub struct Gdn {
     qkv: Vec<f32>,
@@ -181,33 +120,33 @@ pub struct Gdn {
     norm: Vec<f32>,
     /// Last three conv inputs per channel, oldest first.
     hist: Vec<[f64; 3]>,
-    /// Recurrent state `[NV][KD (key)][KD (value)]`.
+    /// Recurrent state `[dims().nv][dims().kd (key)][dims().kd (value)]`.
     state: Vec<f64>,
 }
 impl Gdn {
     fn load(dir: &str, p: &str) -> Result<Self> {
         Ok(Self {
-            qkv: mxfp8(dir, &format!("{p}.in_proj_qkv"))?,
-            z: mxfp8(dir, &format!("{p}.in_proj_z"))?,
-            a: mxfp8(dir, &format!("{p}.in_proj_a"))?,
-            b: mxfp8(dir, &format!("{p}.in_proj_b"))?,
-            out: mxfp8(dir, &format!("{p}.out_proj"))?,
+            qkv: linear_w(dir, &format!("{p}.in_proj_qkv"))?,
+            z: linear_w(dir, &format!("{p}.in_proj_z"))?,
+            a: linear_w(dir, &format!("{p}.in_proj_a"))?,
+            b: linear_w(dir, &format!("{p}.in_proj_b"))?,
+            out: linear_w(dir, &format!("{p}.out_proj"))?,
             conv: bf16_tensor(dir, &format!("{p}.conv1d.weight"))?,
             a_log: bf16_tensor(dir, &format!("{p}.A_log"))?,
             dt_bias: bf16_tensor(dir, &format!("{p}.dt_bias"))?,
             norm: bf16_tensor(dir, &format!("{p}.norm.weight"))?,
-            hist: vec![[0.0; 3]; CONV],
-            state: vec![0.0; NV * KD * KD],
+            hist: vec![[0.0; 3]; dims().conv()],
+            state: vec![0.0; dims().nv * dims().kd * dims().kd],
         })
     }
     fn forward(&mut self, x: &[f64]) -> Vec<f64> {
-        let qkv = r16v(matvec(&self.qkv, CONV, H, x));
-        let z = r16v(matvec(&self.z, VAL, H, x));
-        let a = r16v(matvec(&self.a, NV, H, x));
-        let b = r16v(matvec(&self.b, NV, H, x));
+        let qkv = r16v(matvec(&self.qkv, dims().conv(), dims().h, x));
+        let z = r16v(matvec(&self.z, dims().val(), dims().h, x));
+        let a = r16v(matvec(&self.a, dims().nv, dims().h, x));
+        let b = r16v(matvec(&self.b, dims().nv, dims().h, x));
         // causal depthwise conv (kernel 4) + SiLU
-        let mut c = vec![0.0f64; CONV];
-        for ch in 0..CONV {
+        let mut c = vec![0.0f64; dims().conv()];
+        for ch in 0..dims().conv() {
             let w = &self.conv[ch * 4..ch * 4 + 4];
             let h = &mut self.hist[ch];
             c[ch] = silu(
@@ -222,51 +161,50 @@ impl Gdn {
             let rs = 1.0 / (v.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
             v.iter_mut().for_each(|x| *x *= rs);
         };
-        for hd in 0..2 * NK {
-            l2(&mut c[hd * KD..(hd + 1) * KD]);
+        for hd in 0..2 * dims().nk {
+            l2(&mut c[hd * dims().kd..(hd + 1) * dims().kd]);
         }
-        let (q, rest) = c.split_at(KEY);
-        let (k, v) = rest.split_at(KEY);
-        let mut core = vec![0.0f64; VAL];
-        for vh in 0..NV {
-            let kh = vh / (NV / NK);
-            let (qh, kh_v) = (&q[kh * KD..(kh + 1) * KD], &k[kh * KD..(kh + 1) * KD]);
+        let (q, rest) = c.split_at(dims().key());
+        let (k, v) = rest.split_at(dims().key());
+        let mut core = vec![0.0f64; dims().val()];
+        for vh in 0..dims().nv {
+            let kh = vh / (dims().nv / dims().nk);
+            let (qh, kh_v) = (
+                &q[kh * dims().kd..(kh + 1) * dims().kd],
+                &k[kh * dims().kd..(kh + 1) * dims().kd],
+            );
             let beta = sigmoid(b[vh]);
             let sp = (a[vh] + self.dt_bias[vh] as f64).exp().ln_1p();
             let decay = (-(self.a_log[vh] as f64).exp() * sp).exp();
-            let s = &mut self.state[vh * KD * KD..(vh + 1) * KD * KD];
+            let s = &mut self.state[vh * dims().kd * dims().kd..(vh + 1) * dims().kd * dims().kd];
             s.iter_mut().for_each(|x| *x *= decay);
-            for d in 0..KD {
-                let mem: f64 = (0..KD).map(|i| s[i * KD + d] * kh_v[i]).sum();
-                let delta = (v[vh * KD + d] - mem) * beta;
-                for i in 0..KD {
-                    s[i * KD + d] += kh_v[i] * delta;
+            for d in 0..dims().kd {
+                let mem: f64 = (0..dims().kd).map(|i| s[i * dims().kd + d] * kh_v[i]).sum();
+                let delta = (v[vh * dims().kd + d] - mem) * beta;
+                for i in 0..dims().kd {
+                    s[i * dims().kd + d] += kh_v[i] * delta;
                 }
             }
-            for d in 0..KD {
-                core[vh * KD + d] =
-                    (0..KD).map(|i| s[i * KD + d] * qh[i]).sum::<f64>() / (KD as f64).sqrt();
+            for d in 0..dims().kd {
+                core[vh * dims().kd + d] = (0..dims().kd)
+                    .map(|i| s[i * dims().kd + d] * qh[i])
+                    .sum::<f64>()
+                    / (dims().kd as f64).sqrt();
             }
         }
         // gated RMS norm per value head: w * rmsnorm(core) * sigmoid(z)
-        let mut normed = vec![0.0f64; VAL];
-        for vh in 0..NV {
-            let o = &core[vh * KD..(vh + 1) * KD];
-            let rs = 1.0 / (o.iter().map(|x| x * x).sum::<f64>() / KD as f64 + EPS).sqrt();
-            for d in 0..KD {
-                normed[vh * KD + d] =
-                    r16(o[d] * rs * self.norm[d] as f64 * sigmoid(z[vh * KD + d]));
+        let mut normed = vec![0.0f64; dims().val()];
+        for vh in 0..dims().nv {
+            let o = &core[vh * dims().kd..(vh + 1) * dims().kd];
+            let rs = 1.0 / (o.iter().map(|x| x * x).sum::<f64>() / dims().kd as f64 + EPS).sqrt();
+            for d in 0..dims().kd {
+                normed[vh * dims().kd + d] =
+                    r16(o[d] * rs * self.norm[d] as f64 * sigmoid(z[vh * dims().kd + d]));
             }
         }
-        r16v(matvec(&self.out, H, VAL, &normed))
+        r16v(matvec(&self.out, dims().h, dims().val(), &normed))
     }
 }
-
-const NQ: usize = 24;
-const NKV: usize = 2;
-const HD: usize = 256;
-const ROT: usize = 64;
-const THETA: f64 = 1e7;
 
 pub struct Attn {
     q: Vec<f32>,
@@ -275,25 +213,29 @@ pub struct Attn {
     o: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    /// Cached keys / values per token: `[NKV * HD]` each.
+    /// The layer's KV cache stores NVFP4: keys and values are attended as
+    /// the cache returns them.
+    kv_nvfp4: bool,
+    /// Cached keys / values per token: `[dims().nkv * dims().hd]` each.
     keys: Vec<Vec<f64>>,
     values: Vec<Vec<f64>>,
 }
 fn rope(x: &mut [f64], pos: usize) {
-    for i in 0..ROT / 2 {
-        let ang = pos as f64 * THETA.powf(-2.0 * i as f64 / ROT as f64);
-        let (a, b) = (x[i], x[i + ROT / 2]);
+    for i in 0..dims().rot / 2 {
+        let ang = pos as f64 * dims().theta.powf(-2.0 * i as f64 / dims().rot as f64);
+        let (a, b) = (x[i], x[i + dims().rot / 2]);
         x[i] = r16(a * ang.cos() - b * ang.sin());
-        x[i + ROT / 2] = r16(b * ang.cos() + a * ang.sin());
+        x[i + dims().rot / 2] = r16(b * ang.cos() + a * ang.sin());
     }
 }
 impl Attn {
-    fn load(dir: &str, p: &str) -> Result<Self> {
+    fn load(dir: &str, p: &str, kv_nvfp4: bool) -> Result<Self> {
         Ok(Self {
-            q: mxfp8(dir, &format!("{p}.q_proj"))?,
-            k: mxfp8(dir, &format!("{p}.k_proj"))?,
-            v: mxfp8(dir, &format!("{p}.v_proj"))?,
-            o: mxfp8(dir, &format!("{p}.o_proj"))?,
+            kv_nvfp4,
+            q: linear_w(dir, &format!("{p}.q_proj"))?,
+            k: linear_w(dir, &format!("{p}.k_proj"))?,
+            v: linear_w(dir, &format!("{p}.v_proj"))?,
+            o: linear_w(dir, &format!("{p}.o_proj"))?,
             q_norm: bf16_tensor(dir, &format!("{p}.q_norm.weight"))?,
             k_norm: bf16_tensor(dir, &format!("{p}.k_norm.weight"))?,
             keys: Vec::new(),
@@ -301,53 +243,57 @@ impl Attn {
         })
     }
     fn forward(&mut self, x: &[f64], pos: usize) -> Vec<f64> {
-        let qg = r16v(matvec(&self.q, 2 * NQ * HD, H, x));
-        let mut k = r16v(matvec(&self.k, NKV * HD, H, x));
-        let v = r16v(matvec(&self.v, NKV * HD, H, x));
-        for h in 0..NKV {
-            let n = r16v(rms1p(&k[h * HD..(h + 1) * HD], &self.k_norm));
-            k[h * HD..(h + 1) * HD].copy_from_slice(&n);
-            rope(&mut k[h * HD..(h + 1) * HD], pos);
+        let qg = r16v(matvec(&self.q, 2 * dims().nq * dims().hd, dims().h, x));
+        let mut k = r16v(matvec(&self.k, dims().nkv * dims().hd, dims().h, x));
+        let v = r16v(matvec(&self.v, dims().nkv * dims().hd, dims().h, x));
+        for h in 0..dims().nkv {
+            let n = r16v(rms1p(&k[h * dims().hd..(h + 1) * dims().hd], &self.k_norm));
+            k[h * dims().hd..(h + 1) * dims().hd].copy_from_slice(&n);
+            rope(&mut k[h * dims().hd..(h + 1) * dims().hd], pos);
         }
-        self.keys.push(k);
-        self.values.push(v);
-        let mut gated = vec![0.0f64; NQ * HD];
-        for h in 0..NQ {
+        if self.kv_nvfp4 {
+            self.keys.push(super::formats::nvfp4_round_trip(&k));
+            self.values.push(super::formats::nvfp4_round_trip(&v));
+        } else {
+            self.keys.push(k);
+            self.values.push(v);
+        }
+        let mut gated = vec![0.0f64; dims().nq * dims().hd];
+        for h in 0..dims().nq {
             // per head [query | gate]
-            let mut q = r16v(rms1p(&qg[h * 2 * HD..h * 2 * HD + HD], &self.q_norm));
+            let mut q = r16v(rms1p(
+                &qg[h * 2 * dims().hd..h * 2 * dims().hd + dims().hd],
+                &self.q_norm,
+            ));
             rope(&mut q, pos);
-            let gate = &qg[h * 2 * HD + HD..(h + 1) * 2 * HD];
-            let kvh = h / (NQ / NKV);
+            let gate = &qg[h * 2 * dims().hd + dims().hd..(h + 1) * 2 * dims().hd];
+            let kvh = h / (dims().nq / dims().nkv);
             let scores: Vec<f64> = self
                 .keys
                 .iter()
                 .map(|k| {
                     q.iter()
-                        .zip(&k[kvh * HD..(kvh + 1) * HD])
+                        .zip(&k[kvh * dims().hd..(kvh + 1) * dims().hd])
                         .map(|(a, b)| a * b)
                         .sum::<f64>()
-                        / (HD as f64).sqrt()
+                        / (dims().hd as f64).sqrt()
                 })
                 .collect();
             let mx = scores.iter().cloned().fold(f64::MIN, f64::max);
             let p: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
             let sum: f64 = p.iter().sum();
-            for d in 0..HD {
+            for d in 0..dims().hd {
                 let o: f64 = p
                     .iter()
                     .zip(&self.values)
-                    .map(|(p, v)| p / sum * v[kvh * HD + d])
+                    .map(|(p, v)| p / sum * v[kvh * dims().hd + d])
                     .sum();
-                gated[h * HD + d] = r16(r16(o) * sigmoid(gate[d]));
+                gated[h * dims().hd + d] = r16(r16(o) * sigmoid(gate[d]));
             }
         }
-        r16v(matvec(&self.o, H, NQ * HD, &gated))
+        r16v(matvec(&self.o, dims().h, dims().nq * dims().hd, &gated))
     }
 }
-
-const E: usize = 512;
-const TOP_K: usize = 10;
-const INTER: usize = 640;
 
 pub struct Moe {
     dir: String,
@@ -357,8 +303,12 @@ pub struct Moe {
     sh_gate: Vec<f32>,
     sh_up: Vec<f32>,
     sh_down: Vec<f32>,
-    /// Experts routed to by the last call, best first.
+    /// Experts routed to by the last call, best first, and their weights.
     pub last_experts: Vec<usize>,
+    pub last_weights: Vec<f64>,
+    /// Router logit of each routed expert minus the best logit left out,
+    /// in BF16 steps at that logit.
+    pub last_margins: Vec<f64>,
 }
 impl Moe {
     fn load(dir: &str, p: &str) -> Result<Self> {
@@ -367,51 +317,59 @@ impl Moe {
             prefix: p.to_string(),
             router: bf16_tensor(dir, &format!("{p}.gate.weight"))?,
             shared_gate: bf16_tensor(dir, &format!("{p}.shared_expert_gate.weight"))?,
-            sh_gate: mxfp8(dir, &format!("{p}.shared_expert.gate_proj"))?,
-            sh_up: mxfp8(dir, &format!("{p}.shared_expert.up_proj"))?,
-            sh_down: mxfp8(dir, &format!("{p}.shared_expert.down_proj"))?,
+            sh_gate: linear_w(dir, &format!("{p}.shared_expert.gate_proj"))?,
+            sh_up: linear_w(dir, &format!("{p}.shared_expert.up_proj"))?,
+            sh_down: linear_w(dir, &format!("{p}.shared_expert.down_proj"))?,
             last_experts: Vec::new(),
+            last_weights: Vec::new(),
+            last_margins: Vec::new(),
         })
     }
     fn forward(&mut self, x: &[f64]) -> Result<Vec<f64>> {
-        let logits = r16v(matvec(&self.router, E, H, x));
+        // The router logits stay unrounded (FP32 in the engines): rounding
+        // them to BF16 would decide between experts a BF16 step apart.
+        let logits = matvec(&self.router, dims().e, dims().h, x);
         let mx = logits.iter().cloned().fold(f64::MIN, f64::max);
         let probs: Vec<f64> = logits.iter().map(|l| (l - mx).exp()).collect();
         let total: f64 = probs.iter().sum();
-        let mut order: Vec<usize> = (0..E).collect();
+        let mut order: Vec<usize> = (0..dims().e).collect();
         order.sort_by(|a, b| logits[*b].partial_cmp(&logits[*a]).unwrap().then(a.cmp(b)));
-        let top = &order[..TOP_K];
+        let top = &order[..dims().top_k];
         let top_sum: f64 = top.iter().map(|e| probs[*e] / total).sum();
-        let mut y = vec![0.0f64; H];
+        let mut y = vec![0.0f64; dims().h];
         for &e in top {
             let p = format!("{}.experts.{e}", self.prefix);
             let gate = r16v(matvec(
-                &nvfp4_csf(&self.dir, &format!("{p}.gate_proj"), INTER, H)?,
-                INTER,
-                H,
+                &nvfp4(&self.dir, &format!("{p}.gate_proj"), dims().inter, dims().h)?,
+                dims().inter,
+                dims().h,
                 x,
             ));
             let up = r16v(matvec(
-                &nvfp4_csf(&self.dir, &format!("{p}.up_proj"), INTER, H)?,
-                INTER,
-                H,
+                &nvfp4(&self.dir, &format!("{p}.up_proj"), dims().inter, dims().h)?,
+                dims().inter,
+                dims().h,
                 x,
             ));
             let act: Vec<f64> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
             let down = r16v(matvec(
-                &nvfp4_csf(&self.dir, &format!("{p}.down_proj"), H, INTER)?,
-                H,
-                INTER,
+                &nvfp4(&self.dir, &format!("{p}.down_proj"), dims().h, dims().inter)?,
+                dims().h,
+                dims().inter,
                 &act,
             ));
             let w = probs[e] / total / top_sum;
             y.iter_mut().zip(&down).for_each(|(y, d)| *y += w * d);
         }
         self.last_experts = top.to_vec();
-        let g = r16v(matvec(&self.sh_gate, INTER, H, x));
-        let u = r16v(matvec(&self.sh_up, INTER, H, x));
+        self.last_weights = top.iter().map(|e| probs[*e] / total / top_sum).collect();
+        let left_out = logits[order[dims().top_k]];
+        let step = 2f64.powi(left_out.abs().max(f64::MIN_POSITIVE).log2().floor() as i32 - 7);
+        self.last_margins = top.iter().map(|e| (logits[*e] - left_out) / step).collect();
+        let g = r16v(matvec(&self.sh_gate, dims().inter, dims().h, x));
+        let u = r16v(matvec(&self.sh_up, dims().inter, dims().h, x));
         let act: Vec<f64> = g.iter().zip(&u).map(|(g, u)| r16(silu(*g) * u)).collect();
-        let shared = r16v(matvec(&self.sh_down, H, INTER, &act));
+        let shared = r16v(matvec(&self.sh_down, dims().h, dims().inter, &act));
         let sg = sigmoid(
             self.shared_gate
                 .iter()
@@ -419,7 +377,7 @@ impl Moe {
                 .map(|(a, b)| *a as f64 * b)
                 .sum(),
         );
-        Ok((0..H).map(|d| r16(y[d] + sg * shared[d])).collect())
+        Ok((0..dims().h).map(|d| r16(y[d] + sg * shared[d])).collect())
     }
 }
 
@@ -437,8 +395,15 @@ pub struct Layer {
     pub moe: Moe,
 }
 impl Layer {
-    /// `is_attention` and `has_ple` come from the checkpoint's config.
-    pub fn load(dir: &str, i: usize, is_attention: bool, has_ple: bool) -> Result<Self> {
+    /// `is_attention` and `has_ple` come from the checkpoint's config;
+    /// `kv_nvfp4` says whether an attention layer's KV cache is NVFP4.
+    pub fn load(
+        dir: &str,
+        i: usize,
+        is_attention: bool,
+        has_ple: bool,
+        kv_nvfp4: bool,
+    ) -> Result<Self> {
         let lp = format!("{LM}.layers.{i}");
         Ok(Self {
             ple: if has_ple {
@@ -448,7 +413,11 @@ impl Layer {
             },
             attn_mixer: Mixer::load(dir, &format!("{lp}.attn_hyper_connection"), true)?,
             sub: if is_attention {
-                Sub::Attn(Box::new(Attn::load(dir, &format!("{lp}.self_attn"))?))
+                Sub::Attn(Box::new(Attn::load(
+                    dir,
+                    &format!("{lp}.self_attn"),
+                    kv_nvfp4,
+                )?))
             } else {
                 Sub::Gdn(Box::new(Gdn::load(dir, &format!("{lp}.linear_attn"))?))
             },
@@ -456,7 +425,7 @@ impl Layer {
             moe: Moe::load(dir, &format!("{lp}.mlp"))?,
         })
     }
-    /// Advances `streams` (`[HC * H]`) by this layer for the token at `pos`.
+    /// Advances `streams` (`[dims().hc * dims().h]`) by this layer for the token at `pos`.
     /// `ctx` = (token, previous token, token before that), EOS before the start.
     pub fn forward(&mut self, streams: &mut [f64], pos: usize, ctx: (i64, i64, i64)) -> Result<()> {
         if let Some(ple) = &mut self.ple {
@@ -478,7 +447,7 @@ impl Layer {
 /// BF16 embedding row of `token`, as f64.
 pub fn embedding(dir: &str, token: u32) -> Result<Vec<f64>> {
     let loc = super::locate(dir, &format!("{LM}.embed_tokens.weight"), "BF16")?;
-    let b = read_at(&loc, token as u64 * (H as u64 * 2), H * 2)?;
+    let b = read_at(&loc, token as u64 * (dims().h as u64 * 2), dims().h * 2)?;
     Ok(u16s(&b)
         .into_iter()
         .map(|x| bf16_to_f32(x) as f64)

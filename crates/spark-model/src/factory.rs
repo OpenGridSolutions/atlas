@@ -95,12 +95,12 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         "step3p7" => Ok(Box::new(Step3p7WeightLoader)),
         // DeepSeek-V4 family (Flash) — MLA + MoE + CSA/HCA hybrid attention + mHC.
         "deepseek_v4" => Ok(Box::new(DeepSeekV4WeightLoader)),
-        // Qwen3.8-Flash-Next — GDN + block-sparse attention over gated
-        // residual streams, 512-expert MoE, hashed n-gram embedding table.
-        "qwen4_exp" => Ok(Box::new(Qwen4ExpWeightLoader)),
+        // Qwen3.8-Flash-Next and Qwen4 — GDN + block-sparse attention over
+        // gated residual streams, MoE, hashed n-gram embedding table.
+        "qwen4_exp" | "qwen4_moe" => Ok(Box::new(Qwen4ExpWeightLoader)),
         _ => bail!(
             "Unsupported model type: '{}' (normalized: '{}'). \
-             Supported: qwen3_next, qwen3_5_moe, qwen3_5, qwen3_6_moe, holo3_1_moe, qwen3_vl_moe, nemotron_h, gemma4, mistral, minimax_m2, deepseek_v4, qwen4_exp",
+             Supported: qwen3_next, qwen3_5_moe, qwen3_5, qwen3_6_moe, holo3_1_moe, qwen3_vl_moe, nemotron_h, gemma4, mistral, minimax_m2, deepseek_v4, qwen4_exp, qwen4_moe",
             config.model_type,
             normalized,
         ),

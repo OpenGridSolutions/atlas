@@ -30,7 +30,9 @@ const THETA: f64 = 1e7;
 const EPS: f64 = 1e-6;
 const ROW: usize = 16; // K/V elements per token
 const MAX_BLOCKS: usize = 64; // index blocks the score buffer holds
-const AUX_BLOCK: usize = (BS + BS / RATIO) * D * 2; // bytes
+// Bytes per KV block: RATIO raw keys (BF16), then BS / RATIO index keys in
+// BF16; with FP8 index keys the block is allocated larger than needed.
+const AUX_BLOCK: usize = (RATIO + BS / RATIO) * D * 2;
 
 fn r16(v: f64) -> f64 {
     bf16_to_f32(f32_to_bf16(v as f32)) as f64
@@ -69,9 +71,16 @@ fn main() -> Result<()> {
     let seed: u64 = a.get(2).map_or(0x05A, |s| {
         u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0x05A)
     });
+    // Index keys in FP8 E4M3 instead of BF16.
+    let key_fp8 = match a.get(3).map(String::as_str) {
+        None | Some("bf16") => false,
+        Some("fp8") => true,
+        Some(other) => anyhow::bail!("index key format must be bf16 or fp8, got {other}"),
+    };
     println!(
-        "=== qsa microtest: tokens={t_total} seed=0x{seed:X} budget={} ===",
-        TOPK * RATIO
+        "=== qsa microtest: tokens={t_total} seed=0x{seed:X} budget={} index keys {} ===",
+        TOPK * RATIO,
+        if key_fp8 { "fp8" } else { "bf16" }
     );
     let mut r = Rng(seed);
     let q_norm: Vec<u16> = r.bf16s(D, -0.3, 0.3);
@@ -140,6 +149,13 @@ fn main() -> Result<()> {
                 .collect();
             let mut key = rms1p(&mean, &k_norm64);
             rope(&mut key, g0);
+            if key_fp8 {
+                // What the cache returns: the nearest E4M3 value.
+                for v in key.iter_mut() {
+                    let mag = support::e4m3(support::formats::e4m3_encode(v.abs() as f32));
+                    *v = mag.copysign(*v);
+                }
+            }
             index_keys.push(key);
         }
         let visible = (pos + 1) / RATIO;
@@ -179,10 +195,12 @@ fn main() -> Result<()> {
             .arg_u32(BS as u32)
             .arg_u32(D as u32)
             .arg_u32(HEADS as u32)
+            .arg_u32(RATIO as u32)
             .launch(st)?;
         KernelLaunch::new(gpu, k("qsa_index_pool")?)
             .grid([1, 1, 1])
             .block([256, 1, 1])
+            .arg_ptr(d_qk)
             .arg_ptr(d_knorm)
             .arg_ptr(d_aux)
             .arg_ptr(d_bt)
@@ -194,6 +212,8 @@ fn main() -> Result<()> {
             .arg_u32(ROT as u32)
             .arg_f32(THETA as f32)
             .arg_f32(EPS as f32)
+            .arg_u32(HEADS as u32)
+            .arg_u32(u32::from(key_fp8))
             .launch(st)?;
         common(
             KernelLaunch::new(gpu, k("qsa_score")?)
@@ -206,6 +226,7 @@ fn main() -> Result<()> {
                 .arg_ptr(d_pos)
                 .arg_ptr(d_scores),
         )
+        .arg_u32(u32::from(key_fp8))
         .launch(st)?;
         KernelLaunch::new(gpu, k("qsa_select")?)
             .grid([1, 1, 1])
