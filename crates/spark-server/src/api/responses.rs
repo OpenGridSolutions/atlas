@@ -214,6 +214,7 @@ pub(super) fn conversation_item_to_message(
         content: crate::openai::ParsedContent {
             text,
             images: Vec::new(),
+            unsupported: Vec::new(),
         },
         tool_calls: None,
         tool_call_id: None,

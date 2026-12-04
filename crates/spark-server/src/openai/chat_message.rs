@@ -34,7 +34,24 @@ pub struct ParsedContent {
     pub text: String,
     /// Base64 data URIs: `"data:image/jpeg;base64,..."` or raw base64 strings.
     pub images: Vec<String>,
+    /// Media part types the server cannot take (video, audio, files). The
+    /// chat path rejects a request that has any, rather than answering
+    /// without them.
+    pub unsupported: Vec<String>,
 }
+
+/// Content part types that carry media other than images.
+const UNSUPPORTED_MEDIA_PARTS: [&str; 9] = [
+    "video_url",
+    "video",
+    "input_audio",
+    "audio",
+    "audio_url",
+    "file",
+    "input_file",
+    "input_image",
+    "image",
+];
 
 impl IncomingMessage {
     /// Build a synthetic system message (used by the Responses adapter to
@@ -45,6 +62,7 @@ impl IncomingMessage {
             content: ParsedContent {
                 text,
                 images: Vec::new(),
+                unsupported: Vec::new(),
             },
             tool_calls: None,
             tool_call_id: None,
@@ -61,6 +79,7 @@ impl IncomingMessage {
             content: ParsedContent {
                 text,
                 images: Vec::new(),
+                unsupported: Vec::new(),
             },
             tool_calls: None,
             tool_call_id: None,
@@ -114,6 +133,7 @@ impl IncomingMessage {
                     content: ParsedContent {
                         text,
                         images: Vec::new(),
+                        unsupported: Vec::new(),
                     },
                     tool_calls: None,
                     tool_call_id: None,
@@ -176,6 +196,7 @@ impl IncomingMessage {
                     content: ParsedContent {
                         text: output_text,
                         images: Vec::new(),
+                        unsupported: Vec::new(),
                     },
                     tool_calls: None,
                     tool_call_id: Some(call_id),
@@ -236,6 +257,9 @@ where
                         if let Some(iu) = p.image_url {
                             out.images.push(iu.url);
                         }
+                    }
+                    kind if UNSUPPORTED_MEDIA_PARTS.contains(&kind) => {
+                        out.unsupported.push(kind.to_string());
                     }
                     _ => {} // ignore unknown part types
                 }

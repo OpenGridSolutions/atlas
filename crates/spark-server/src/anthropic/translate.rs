@@ -179,6 +179,9 @@ pub(super) fn anthropic_to_chat_request_json(req: &MessagesRequest) -> serde_jso
                 let mut text_parts: Vec<String> = Vec::new();
                 let mut tool_calls: Vec<serde_json::Value> = Vec::new();
                 let mut tool_results: Vec<(String, String)> = Vec::new();
+                // Images and other media of a user turn, as chat content
+                // parts (the chat path checks what the model accepts).
+                let mut media_parts: Vec<serde_json::Value> = Vec::new();
                 for b in blocks {
                     match b {
                         ContentBlock::Text { text } => text_parts.push(text.clone()),
@@ -213,6 +216,10 @@ pub(super) fn anthropic_to_chat_request_json(req: &MessagesRequest) -> serde_jso
                             };
                             tool_results.push((tool_use_id.clone(), prefixed));
                         }
+                        ContentBlock::Image { source } => media_parts.push(source.to_openai_part()),
+                        ContentBlock::Document {} => {
+                            media_parts.push(serde_json::json!({"type": "file"}))
+                        }
                         ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
                     }
                 }
@@ -227,7 +234,13 @@ pub(super) fn anthropic_to_chat_request_json(req: &MessagesRequest) -> serde_jso
                     }
                     messages.push(msg);
                 } else {
-                    if !text_content.is_empty() {
+                    if !media_parts.is_empty() {
+                        let mut parts = media_parts;
+                        if !text_content.is_empty() {
+                            parts.push(serde_json::json!({"type": "text", "text": text_content}));
+                        }
+                        messages.push(serde_json::json!({"role": "user", "content": parts}));
+                    } else if !text_content.is_empty() {
                         messages.push(serde_json::json!({
                             "role": "user",
                             "content": text_content,

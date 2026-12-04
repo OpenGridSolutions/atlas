@@ -120,8 +120,45 @@ pub enum ContentBlock {
         #[serde(default)]
         thinking: Option<String>,
     },
+    /// Passed on to the chat path as an `image_url` part, which checks
+    /// whether the model takes images.
+    #[serde(rename = "image")]
+    Image { source: ImageSource },
+    /// Not supported; the chat path rejects the request instead of
+    /// answering without the document.
+    #[serde(rename = "document")]
+    Document {},
     #[serde(other)]
     Unknown,
+}
+
+/// Source of an Anthropic image block.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+pub enum ImageSource {
+    #[serde(rename = "base64")]
+    Base64 { media_type: String, data: String },
+    #[serde(rename = "url")]
+    Url { url: String },
+    #[serde(other)]
+    Other,
+}
+
+impl ImageSource {
+    /// The chat-completions content part for this image.
+    pub fn to_openai_part(&self) -> serde_json::Value {
+        match self {
+            Self::Base64 { media_type, data } => serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:{media_type};base64,{data}")},
+            }),
+            Self::Url { url } => serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": url},
+            }),
+            Self::Other => serde_json::json!({"type": "file"}),
+        }
+    }
 }
 
 /// Tool result content: string or nested blocks.

@@ -18,6 +18,7 @@ fn msg(role: &str, text: &str) -> IncomingMessage {
         content: ParsedContent {
             text: text.to_string(),
             images: Vec::new(),
+            unsupported: Vec::new(),
         },
         tool_calls: None,
         tool_call_id: None,

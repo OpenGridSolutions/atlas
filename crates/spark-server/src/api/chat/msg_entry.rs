@@ -52,12 +52,60 @@ pub(super) struct BuildOut {
 }
 
 #[allow(clippy::result_large_err)]
+/// Rejects input the model cannot take instead of answering without it.
+#[allow(clippy::result_large_err)]
+fn check_media_parts(rt: &ModelRuntime, req: &ChatCompletionRequest) -> Result<(), Response> {
+    match media_error(&req.messages, rt.vision_config.is_some(), &rt.model_name) {
+        Some(msg) => Err(openai_error_response(StatusCode::BAD_REQUEST, msg)),
+        None => Ok(()),
+    }
+}
+
+/// Why `messages` cannot be served, if they cannot: media part types other
+/// than images, images for a model without a vision encoder
+/// (`accepts_images`), image links (only `data:` URLs and base64 are read;
+/// the server does not fetch URLs).
+pub(super) fn media_error(
+    messages: &[crate::openai::IncomingMessage],
+    accepts_images: bool,
+    model: &str,
+) -> Option<String> {
+    if let Some(kind) = messages.iter().find_map(|m| m.content.unsupported.first()) {
+        return Some(format!(
+            "Content part type '{kind}' is not supported: Atlas takes text and images \
+             ('image_url' with a data: URL) only. See GET /v1/models for the inputs each \
+             model accepts."
+        ));
+    }
+    let mut images = messages
+        .iter()
+        .flat_map(|m| m.content.images.iter())
+        .peekable();
+    images.peek()?;
+    if !accepts_images {
+        return Some(format!(
+            "Model '{model}' does not accept image input. See GET /v1/models for the \
+             inputs each model accepts."
+        ));
+    }
+    let url = images.find(|u| {
+        let u = u.trim_start().to_ascii_lowercase();
+        u.starts_with("http://") || u.starts_with("https://")
+    })?;
+    let shown: String = url.chars().take(80).collect();
+    Some(format!(
+        "Image URLs are not fetched ('{shown}'): send the image as a data: URL \
+         (data:image/png;base64,...)."
+    ))
+}
+
 pub(super) fn build_msg_entries(
     state: &Arc<AppState>,
     rt: &ModelRuntime,
     req: &ChatCompletionRequest,
     tools_active: bool,
 ) -> Result<BuildOut, Response> {
+    check_media_parts(rt, req)?;
     let mut messages: Vec<MsgEntry> = Vec::with_capacity(req.messages.len());
     let mut all_images: Vec<String> = Vec::new();
     let mut image_pad_counts: Vec<usize> = Vec::new();
@@ -263,8 +311,6 @@ pub(super) fn build_msg_entries(
             }
         }
     }
-    // If no vision_config (text-only model), image_pad_counts stays
-    // 0 and images are silently dropped on the encoder side.
 
     // BW1 bash-wandering watchdog: if the agent has run many tool calls with
     // no productive file output, append a steering nudge to the most recent
@@ -342,5 +388,61 @@ mod vacuous_system_tests {
         assert!(!is_vacuous_system_content(
             "Summarize the following transcript and then ask the user this:"
         ));
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::media_error;
+    use crate::openai::IncomingMessage;
+
+    fn user(content: serde_json::Value) -> IncomingMessage {
+        serde_json::from_value(serde_json::json!({"role": "user", "content": content}))
+            .expect("message parses")
+    }
+
+    #[test]
+    fn text_only_requests_pass_every_model() {
+        let m = [user("hello".into())];
+        assert_eq!(media_error(&m, false, "x"), None);
+        assert_eq!(media_error(&m, true, "x"), None);
+    }
+
+    #[test]
+    fn an_image_for_a_model_without_vision_is_refused() {
+        let m = [user(serde_json::json!([
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        ]))];
+        let err = media_error(&m, false, "RadixArk/Qwen4-35B-A3B-NVFP4").expect("refused");
+        assert!(err.contains("does not accept image input"), "{err}");
+        assert_eq!(media_error(&m, true, "x"), None);
+    }
+
+    #[test]
+    fn image_links_are_refused_data_urls_are_not() {
+        for url in ["https://example.org/a.png", " HTTP://x/y"] {
+            let m = [user(
+                serde_json::json!([{"type": "image_url", "image_url": {"url": url}}]),
+            )];
+            let err = media_error(&m, true, "x").expect("refused");
+            assert!(err.contains("not fetched"), "{err}");
+        }
+    }
+
+    #[test]
+    fn video_audio_and_files_are_refused_unknown_text_parts_are_not() {
+        for kind in ["video_url", "input_audio", "file", "input_image"] {
+            let m = [user(
+                serde_json::json!([{"type": kind}, {"type": "text", "text": "x"}]),
+            )];
+            let err = media_error(&m, true, "x").expect("refused");
+            assert!(err.contains(kind), "{err}");
+        }
+        // A refusal part replayed in history is not media.
+        let m = [user(
+            serde_json::json!([{"type": "refusal", "refusal": "no"}]),
+        )];
+        assert_eq!(media_error(&m, false, "x"), None);
     }
 }

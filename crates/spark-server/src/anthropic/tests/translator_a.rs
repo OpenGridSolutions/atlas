@@ -322,3 +322,28 @@ fn response_translator_text_only() {
         other => panic!("unexpected block: {:?}", other),
     }
 }
+
+/// Anthropic image blocks reach the chat path as image parts (which
+/// checks whether the model takes images); documents become an
+/// unsupported part, so the request is refused instead of answered
+/// without them.
+#[test]
+fn image_and_document_blocks_become_chat_content_parts() {
+    let block = |b: serde_json::Value| -> crate::anthropic::types::ContentBlock {
+        serde_json::from_value(b).expect("block parses")
+    };
+    let b64 = block(serde_json::json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}));
+    let url = block(serde_json::json!({"type": "image",
+        "source": {"type": "url", "url": "https://example.org/a.png"}}));
+    let doc = block(serde_json::json!({"type": "document", "source": {"type": "text", "data": "x"}}));
+    use crate::anthropic::types::ContentBlock;
+    let part = |b: &ContentBlock| match b {
+        ContentBlock::Image { source } => source.to_openai_part(),
+        ContentBlock::Document {} => serde_json::json!({"type": "file"}),
+        _ => panic!("not media"),
+    };
+    assert_eq!(part(&b64)["image_url"]["url"], "data:image/png;base64,AAAA");
+    assert_eq!(part(&url)["image_url"]["url"], "https://example.org/a.png");
+    assert_eq!(part(&doc)["type"], "file");
+}

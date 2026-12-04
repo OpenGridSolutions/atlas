@@ -64,6 +64,7 @@ pub(super) fn extract_assistant_incoming_message(
         content: crate::openai::ParsedContent {
             text,
             images: Vec::new(),
+            unsupported: Vec::new(),
         },
         tool_calls,
         tool_call_id: None,
