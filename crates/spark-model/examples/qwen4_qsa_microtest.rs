@@ -227,6 +227,9 @@ fn main() -> Result<()> {
                 .arg_ptr(d_scores),
         )
         .arg_u32(u32::from(key_fp8))
+        // One query: the per-query strides are unused.
+        .arg_u32(0)
+        .arg_u32(0)
         .launch(st)?;
         KernelLaunch::new(gpu, k("qsa_select")?)
             .grid([1, 1, 1])
@@ -237,6 +240,8 @@ fn main() -> Result<()> {
             .arg_ptr(d_count)
             .arg_u32(RATIO as u32)
             .arg_u32(TOPK as u32)
+            .arg_u32(0)
+            .arg_u32(0)
             .launch(st)?;
         KernelLaunch::new(gpu, k("qsa_gather")?)
             .grid([TOPK as u32 + 1, 1, 1])
@@ -254,6 +259,8 @@ fn main() -> Result<()> {
             .arg_u32(RATIO as u32)
             .arg_u32(ROW as u32)
             .arg_u32(TOPK as u32)
+            .arg_u32(0)
+            .arg_u64(0)
             .launch(st)?;
         gpu.synchronize(st)?;
 

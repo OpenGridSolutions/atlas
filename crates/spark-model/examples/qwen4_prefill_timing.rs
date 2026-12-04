@@ -4,9 +4,10 @@
 //! Loads the first decoder layers of a checkpoint with the production
 //! loader (default 4: GDN, GDN with the n-gram layer, GDN, attention — one
 //! period of the 40-layer model) and runs chunks of 1, 4, 31, 128 and 512
-//! tokens through `Qwen4ExpLayer::prefill`, plus a 4-token chunk behind a
-//! 512-token context (the shape of a speculative verify step) and decode
-//! steps for comparison. Per chunk it prints the time per layer, the host
+//! tokens through `Qwen4ExpLayer::prefill`, a 512-token chunk behind 2560
+//! tokens (sparse block selection), a 4-token chunk behind a 512-token
+//! context (the shape of a speculative verify step) and decode steps for
+//! comparison. Per chunk it prints the time per layer, the host
 //! preparation (n-gram table rows) and the per-stage breakdown of the
 //! family's stage timing. Embeddings are random: only the time matters.
 //!
@@ -34,7 +35,7 @@ mod support;
 
 const BLOCK: usize = 16;
 const MAX_ROWS: usize = 512;
-const KV_BLOCKS: usize = 80;
+const KV_BLOCKS: usize = 256;
 const REPS: usize = 3;
 
 fn skip(name: &str) -> bool {
@@ -330,6 +331,17 @@ fn main() -> Result<()> {
             Some(&stages),
         );
     }
+
+    // Beyond the full-attention range (2051 tokens): a 512-token chunk
+    // behind 2560 tokens of context takes the block-selection path.
+    let mut long = new_states(gpu, &config, n_layers)?;
+    for c in 0..5 {
+        bench.prefill(&mut kv, &mut long, c * 512, 512)?;
+    }
+    take_stage_times();
+    let (prep, per) = bench.prefill(&mut kv, &mut long, 2560, 512)?;
+    let stages = take_stage_times();
+    report("prefill 512 at 2560+", prep, &per, Some(&stages));
 
     // Verify shape: 4 tokens behind a 512-token context; then decode.
     let mut states = new_states(gpu, &config, n_layers)?;

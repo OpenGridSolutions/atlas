@@ -22,6 +22,7 @@ mod kernels;
 pub mod mtp;
 mod ple;
 mod prefill;
+mod qsa_buffers;
 mod scratch;
 mod sublayers;
 pub mod weights;

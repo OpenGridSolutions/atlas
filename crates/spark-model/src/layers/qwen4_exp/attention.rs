@@ -19,6 +19,7 @@ use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::kv_cache::{KvCacheDtype, PagedKvCache};
 
 use super::kernels::{Kernels, linear};
+use super::qsa_buffers::QsaBuffers;
 use super::scratch::{SEL_BLOCK, Scratch, sel_rows};
 use super::weights::AttnWeights;
 use crate::layer::AttnMetadataDev;
@@ -227,34 +228,44 @@ pub(super) fn index_write(
         .launch(stream)
 }
 
-/// One query: scores the visible index blocks, selects, gathers the selected
-/// tokens' K/V and attends over them. `query` is `[nq * hd]` (normed,
-/// rotated), `index_qk` the token's index queries, `position` its position
-/// (u32 on the device); the result goes to `out` (`[nq * hd]`). K/V and index
-/// keys up to the token must already be in the cache.
+/// `n` queries (at most `bufs.queries`): each scores the visible index
+/// blocks, selects, gathers the selected tokens' K/V and attends over them.
+/// Query t is `query + t * q_dim` (normed, rotated), its index queries
+/// `index_qk + t * index_width`, its position `positions[t]` (u32 on the
+/// device); its result goes to `out + t * q_dim`. Every query computes what
+/// it computes alone. K/V and index keys up to each token must already be
+/// in the cache.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_attend(
     gpu: &dyn GpuBackend,
     k: &Kernels,
-    s: &Scratch,
+    bufs: &QsaBuffers,
+    config: &ModelConfig,
+    q: &Qwen4ExpConfig,
     g: &AttnGeom,
     w: &AttnWeights,
-    query: DevicePtr,
-    index_qk: DevicePtr,
+    (query, index_qk, positions, out): (DevicePtr, DevicePtr, DevicePtr, DevicePtr),
     block_table: DevicePtr,
-    position: DevicePtr,
-    out: DevicePtr,
+    n: u32,
     stream: u64,
 ) -> Result<()> {
+    if n == 0 || n > bufs.queries {
+        anyhow::bail!(
+            "select_attend of {n} queries, buffers hold {}",
+            bufs.queries
+        );
+    }
+    let (scores_stride, selected_stride, out_stride) = super::qsa_buffers::strides(config, q);
+    let index_width = (g.heads + 1) * g.dim;
     KernelLaunch::new(gpu, k.qsa_score)
-        .grid([g.max_blocks.div_ceil(256), 1, 1])
+        .grid([g.max_blocks.div_ceil(256), n, 1])
         .block([256, 1, 1])
         .arg_ptr(index_qk)
         .arg_ptr(w.index_q_norm)
         .arg_ptr(g.aux)
         .arg_ptr(block_table)
-        .arg_ptr(position)
-        .arg_ptr(s.index_scores)
+        .arg_ptr(positions)
+        .arg_ptr(bufs.scores)
         .arg_u64(g.aux_block_bytes)
         .arg_u32(g.bs)
         .arg_u32(g.ratio)
@@ -264,16 +275,20 @@ pub(super) fn select_attend(
         .arg_f32(g.theta)
         .arg_f32(g.eps)
         .arg_u32(g.key_fp8)
+        .arg_u32(index_width)
+        .arg_u32(scores_stride)
         .launch(stream)?;
     KernelLaunch::new(gpu, k.qsa_select)
-        .grid([1, 1, 1])
+        .grid([1, n, 1])
         .block([1024, 1, 1])
-        .arg_ptr(s.index_scores)
-        .arg_ptr(position)
-        .arg_ptr(s.index_selected)
-        .arg_ptr(s.index_count)
+        .arg_ptr(bufs.scores)
+        .arg_ptr(positions)
+        .arg_ptr(bufs.selected)
+        .arg_ptr(bufs.count)
         .arg_u32(g.ratio)
         .arg_u32(g.topk)
+        .arg_u32(scores_stride)
+        .arg_u32(selected_stride)
         .launch(stream)?;
     // The scratch cache is BF16 either way; NVFP4 rows are dequantised.
     let gather = KernelLaunch::new(
@@ -284,17 +299,17 @@ pub(super) fn select_attend(
             k.qsa_gather
         },
     )
-    .grid([g.topk + 1, 1, 1])
+    .grid([g.topk + 1, n, 1])
     .block([256, 1, 1])
-    .arg_ptr(s.index_selected)
-    .arg_ptr(s.index_count)
-    .arg_ptr(position)
+    .arg_ptr(bufs.selected)
+    .arg_ptr(bufs.count)
+    .arg_ptr(positions)
     .arg_ptr(block_table)
     .arg_ptr(g.k_pool)
     .arg_ptr(g.v_pool)
-    .arg_ptr(s.sel_k)
-    .arg_ptr(s.sel_v)
-    .arg_ptr(s.sel_tokens)
+    .arg_ptr(bufs.k)
+    .arg_ptr(bufs.v)
+    .arg_ptr(bufs.tokens)
     .arg_u32(g.bs)
     .arg_u32(g.ratio)
     .arg_u32(g.nkv * g.hd)
@@ -303,18 +318,20 @@ pub(super) fn select_attend(
         Some(b) => gather.arg_u64(b.stride).arg_u64(b.data_section),
         None => gather,
     }
+    .arg_u32(selected_stride)
+    .arg_u64(out_stride)
     .launch(stream)?;
     ops::paged_decode_attn_bf16(
         gpu,
         k.paged_decode,
         query,
-        s.sel_k,
-        s.sel_v,
+        bufs.k,
+        bufs.v,
         out,
-        s.sel_block_table,
-        s.sel_tokens,
+        bufs.block_table,
+        bufs.tokens,
         g.sel_blocks,
-        1,
+        n,
         g.nq,
         g.nkv,
         g.hd,
@@ -394,14 +411,14 @@ pub(super) fn attention(
     select_attend(
         gpu,
         k,
-        s,
+        &QsaBuffers::single(s),
+        config,
+        q,
         &g,
         w,
-        s.qg,
-        s.index_qk,
+        (s.qg, s.index_qk, meta.positions, s.attn_out),
         meta.block_table,
-        meta.positions,
-        s.attn_out,
+        1,
         stream,
     )?;
     ops::sigmoid_gate_mul(

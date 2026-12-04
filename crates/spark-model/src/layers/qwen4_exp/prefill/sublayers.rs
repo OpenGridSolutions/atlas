@@ -349,20 +349,30 @@ pub(in crate::layers::qwen4_exp) fn attention(
             )?,
         }
     } else {
-        for t in 0..n as usize {
+        // Groups of queries, each computing what it computes alone.
+        let group = s.qsa.queries as usize;
+        let mut t = 0usize;
+        while t < n as usize {
+            let len = group.min(n as usize - t);
             select_attend(
                 gpu,
                 p.k,
-                p.s1,
+                &s.qsa,
+                config,
+                q,
                 &g,
                 w,
-                queries.offset(t * q_dim as usize * 2),
-                s.index_qk.offset(t * index_width * 2),
+                (
+                    queries.offset(t * q_dim as usize * 2),
+                    s.index_qk.offset(t * index_width * 2),
+                    meta.positions.offset(t * 4),
+                    out.offset(t * q_dim as usize * 2),
+                ),
                 meta.block_table,
-                meta.positions.offset(t * 4),
-                out.offset(t * q_dim as usize * 2),
+                len as u32,
                 stream,
             )?;
+            t += len;
         }
     }
     mark("attn_core")?;

@@ -174,7 +174,9 @@ extern "C" __global__ void qsa_index_pool(
 
 // ── qsa_score ──
 // scores[b] for every visible complete block b < (pos + 1) / ratio.
-// Grid: (ceil(max_blocks / 256),1,1)  Block: (256,1,1).  heads * D <= 2048.
+// Grid: (ceil(max_blocks / 256), queries, 1)  Block: (256,1,1).  heads * D <= 2048.
+// Query q = blockIdx.y reads qk + q * qk_stride and positions[q], writes
+// scores + q * scores_stride (one query: strides unused).
 extern "C" __global__ void qsa_score(
     const __nv_bfloat16* __restrict__ qk,       // [(heads + 1) * D], queries first
     const __nv_bfloat16* __restrict__ q_norm_w, // [D], weight (1 + w)
@@ -190,10 +192,15 @@ extern "C" __global__ void qsa_score(
     const unsigned int rot,
     const float theta,
     const float eps,
-    const unsigned int key_fp8
+    const unsigned int key_fp8,
+    const unsigned int qk_stride,
+    const unsigned int scores_stride
 ) {
     __shared__ float q[QSA_MAX_HEADS * QSA_MAX_D];
     __shared__ float red[QSA_BLOCK];
+    qk += (size_t)blockIdx.y * qk_stride;
+    positions += blockIdx.y;
+    scores += (size_t)blockIdx.y * scores_stride;
     const unsigned int tid = threadIdx.x;
     const unsigned int pos = positions[0];
     const unsigned int visible = (pos + 1) / ratio;
@@ -249,15 +256,23 @@ extern "C" __global__ void qsa_score(
 // at most `topk`, else the `topk` highest scores (ties: lower block first).
 // Scores are sums of relu terms, i.e. non-negative, so their bit patterns
 // order like the values.
-// Grid: (1,1,1)  Block: (1024,1,1).
+// Grid: (1, queries, 1)  Block: (1024,1,1). Query q = blockIdx.y reads
+// scores + q * scores_stride and positions[q], writes selected +
+// q * selected_stride and count[q].
 extern "C" __global__ void qsa_select(
     const float* __restrict__ scores,           // [max_blocks]
     const unsigned int* __restrict__ positions,
     int* __restrict__ selected,                 // [topk]
     int* __restrict__ count,                    // [1]
     const unsigned int ratio,
-    const unsigned int topk
+    const unsigned int topk,
+    const unsigned int scores_stride,
+    const unsigned int selected_stride
 ) {
+    scores += (size_t)blockIdx.y * scores_stride;
+    positions += blockIdx.y;
+    selected += (size_t)blockIdx.y * selected_stride;
+    count += blockIdx.y;
     __shared__ unsigned int cnt[QSA_SELECT_BLOCK];
     __shared__ unsigned int cnt_eq[QSA_SELECT_BLOCK];
     __shared__ unsigned int prefix;
@@ -330,7 +345,9 @@ extern "C" __global__ void qsa_select(
 // Copies the K/V rows of the selected tokens into a contiguous scratch cache:
 // rows [0, count * ratio) are the selected blocks' tokens, followed by the
 // tokens of the incomplete block at the end. tokens[0] = number of rows.
-// Grid: (topk + 1,1,1)  Block: (256,1,1).
+// Grid: (topk + 1, queries, 1)  Block: (256,1,1). Query q = blockIdx.y
+// reads selected + q * selected_stride, count[q], positions[q] and writes
+// k_out/v_out + q * out_stride and tokens[q].
 extern "C" __global__ void qsa_gather(
     const int* __restrict__ selected,           // [topk]
     const int* __restrict__ count,              // [1]
@@ -344,8 +361,16 @@ extern "C" __global__ void qsa_gather(
     const unsigned int kv_block_size,
     const unsigned int ratio,
     const unsigned int row,                     // elements per token (kv heads * head_dim)
-    const unsigned int topk
+    const unsigned int topk,
+    const unsigned int selected_stride,
+    const unsigned long long out_stride
 ) {
+    selected += (size_t)blockIdx.y * selected_stride;
+    count += blockIdx.y;
+    positions += blockIdx.y;
+    k_out += (size_t)blockIdx.y * out_stride;
+    v_out += (size_t)blockIdx.y * out_stride;
+    tokens += blockIdx.y;
     const unsigned int tid = threadIdx.x;
     const unsigned int pos = positions[0];
     const unsigned int n = (unsigned int)count[0];
@@ -382,7 +407,8 @@ extern "C" __global__ void qsa_gather(
 // [kv_block_size, row / 16] (one FP8 E4M3 per 16 elements), as
 // reshape_and_cache_flash_nvfp4 writes it:
 //     value = e2m1(code) * e4m3(scale)
-// Grid: (topk + 1,1,1)  Block: (256,1,1).
+// Grid: (topk + 1, queries, 1)  Block: (256,1,1); per-query offsets as in
+// qsa_gather.
 extern "C" __global__ void qsa_gather_nvfp4(
     const int* __restrict__ selected,           // [topk]
     const int* __restrict__ count,              // [1]
@@ -398,8 +424,16 @@ extern "C" __global__ void qsa_gather_nvfp4(
     const unsigned int row,                     // elements per token (kv heads * head_dim)
     const unsigned int topk,
     const unsigned long long block_stride_bytes,
-    const unsigned long long data_section_bytes
+    const unsigned long long data_section_bytes,
+    const unsigned int selected_stride,
+    const unsigned long long out_stride
 ) {
+    selected += (size_t)blockIdx.y * selected_stride;
+    count += blockIdx.y;
+    positions += blockIdx.y;
+    k_out += (size_t)blockIdx.y * out_stride;
+    v_out += (size_t)blockIdx.y * out_stride;
+    tokens += blockIdx.y;
     const unsigned int tid = threadIdx.x;
     const unsigned int pos = positions[0];
     const unsigned int n = (unsigned int)count[0];

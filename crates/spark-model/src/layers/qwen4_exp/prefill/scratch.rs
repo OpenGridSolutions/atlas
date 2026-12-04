@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use atlas_core::config::{ModelConfig, Qwen4ExpConfig};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
+use crate::layers::qwen4_exp::qsa_buffers::{QSA_GROUP, QsaBuffers};
+
 /// Most tokens one prefill call takes. Every expert a chunk routes to is read
 /// once per chunk, so larger chunks cost less weight traffic per token; the
 /// working memory grows linearly with this number.
@@ -78,6 +80,8 @@ pub(in crate::layers::qwen4_exp) struct PrefillScratch {
     /// FP32 `[T, hc * H]` each.
     pub ple_gated: DevicePtr,
     pub ple_conv_in: DevicePtr,
+    /// Block selection of the sparse attention for a group of queries.
+    pub qsa: QsaBuffers,
 }
 
 impl PrefillScratch {
@@ -153,14 +157,16 @@ impl PrefillScratch {
             take(t * hc * h * 4),        // 37 ple_gated
             take(t * hc * h * 4),        // 38 ple_conv_in
         ];
-        let bytes = end;
+        let (qsa, qsa_bytes) = QsaBuffers::group(gpu, config, q, QSA_GROUP)?;
+        let bytes = end + qsa_bytes;
         let base = gpu
-            .alloc(bytes)
+            .alloc(end)
             .with_context(|| format!("qwen4_exp prefill working memory ({bytes} bytes)"))?;
         let at = |i: usize| base.offset(o[i]);
         Ok(Self {
             base,
             bytes,
+            qsa,
             streams: at(0),
             normed: at(1),
             gate_u: at(2),
