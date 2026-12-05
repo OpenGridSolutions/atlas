@@ -38,8 +38,22 @@ const MAX_ROWS: usize = 512;
 const KV_BLOCKS: usize = 256;
 const REPS: usize = 3;
 
+/// Layers whose weights are loaded (set from the command line).
+static LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+
 fn skip(name: &str) -> bool {
-    let keep = (0..4).any(|i| name.starts_with(&format!("{}.layers.{i}.", inventory::LM)));
+    let n = LAYERS.load(std::sync::atomic::Ordering::Relaxed);
+    let layers = format!("{}.layers.", inventory::LM);
+    // Layer tensors of the first `n` layers; outside the layers only the
+    // final mixer (the last layer applies it), not embedding or LM head.
+    let keep = match name.strip_prefix(&layers) {
+        Some(rest) => rest
+            .split('.')
+            .next()
+            .and_then(|i| i.parse::<usize>().ok())
+            .is_some_and(|i| i < n),
+        None => name.starts_with(&format!("{}.hyper_connection_mixer.", inventory::LM)),
+    };
     !keep || inventory::skip_tensor(name)
 }
 
@@ -251,9 +265,6 @@ fn main() -> Result<()> {
         .get(1)
         .context("usage: qwen4_prefill_timing <snapshot_dir> [layers]")?;
     let n_layers: usize = a.get(2).map_or(4, |s| s.parse().unwrap());
-    if n_layers == 0 || n_layers > 4 {
-        bail!("layers must be 1..=4");
-    }
     if !spark_model::layers::qwen4_exp::stage_timing_enabled() {
         bail!("set ATLAS_QWEN4_STAGE_TIMING=1");
     }
@@ -263,6 +274,10 @@ fn main() -> Result<()> {
         .qwen4_exp
         .clone()
         .context("not a qwen4_exp checkpoint")?;
+    if n_layers == 0 || n_layers > config.num_hidden_layers {
+        bail!("layers must be 1..={}", config.num_hidden_layers);
+    }
+    LAYERS.store(n_layers, std::sync::atomic::Ordering::Relaxed);
     let be = support::backend_for(support::kernel_target(&config.model_type)?)?;
     let gpu: &dyn GpuBackend = &be;
 
