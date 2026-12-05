@@ -273,6 +273,15 @@ pub trait ModelWeightLoader {
         false
     }
 
+    /// Identity of what this family puts into the weights arena (which
+    /// tensors, in which form), part of the snapshot's version hash. Change
+    /// it whenever the loader's tensor selection or layout changes, so
+    /// snapshots written before are rebuilt instead of restored without the
+    /// new tensors. Empty: the arena holds what the generic loader keeps.
+    fn arena_layout(&self) -> &'static str {
+        ""
+    }
+
     /// Whether this family can build a draft head for speculative decoding
     /// from the checkpoint's draft weights (MTP). Families that skip those
     /// weights say no.

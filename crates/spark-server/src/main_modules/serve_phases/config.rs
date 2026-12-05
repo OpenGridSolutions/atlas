@@ -158,3 +158,24 @@ pub(crate) fn num_drafts_for(
         args.num_drafts
     }
 }
+
+/// The revision a weights-arena snapshot of the checkpoint in `model_dir`
+/// is keyed by: the snapshot directory name (the HF revision), plus the
+/// family loader's arena layout when it has one, so a snapshot written
+/// before the loader changed its tensor selection is rebuilt, not restored.
+pub(crate) fn arena_revision(model_dir: &std::path::Path) -> String {
+    let revision = model_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "local".to_string());
+    let layout = load_model_config(model_dir)
+        .ok()
+        .and_then(|(config, _)| spark_model::factory::loader_for_config(&config).ok())
+        .map(|loader| loader.arena_layout())
+        .unwrap_or("");
+    if layout.is_empty() {
+        revision
+    } else {
+        format!("{revision}+{layout}")
+    }
+}

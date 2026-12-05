@@ -24,8 +24,9 @@ pub(super) use build::{
     maybe_run_ep_worker, validate_head_high_speed_swap,
 };
 pub(super) use config::{
-    apply_lm_head_dtype_override, apply_model_default_num_drafts, cap_vocab_size_to_tokenizer,
-    load_model_config, merge_sidecar_quant_config, resolve_model_dir, speculative_for,
+    apply_lm_head_dtype_override, apply_model_default_num_drafts, arena_revision,
+    cap_vocab_size_to_tokenizer, load_model_config, merge_sidecar_quant_config, resolve_model_dir,
+    speculative_for,
 };
 pub(super) use context_window::resolve_context_window;
 pub(super) use kv_cache::{

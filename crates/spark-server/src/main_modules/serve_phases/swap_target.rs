@@ -64,10 +64,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
     // preseed each swap target by booting it once).
     let model_dir = crate::model_resolver::resolve_model_dir(model_id, args.cache_dir.as_deref())
         .with_context(|| format!("resolving swap target '{model_id}'"))?;
-    let revision = model_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "local".to_string());
+    let revision = super::config::arena_revision(&model_dir);
     let model_hash = model_version_hash(model_id, &revision);
     let (mut config, _config_json) = super::load_model_config(&model_dir)?;
     super::apply_lm_head_dtype_override(args, &mut config)?;

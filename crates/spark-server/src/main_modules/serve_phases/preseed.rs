@@ -25,10 +25,7 @@ pub(crate) fn registered_model(
 ) -> Result<RegisteredModel> {
     let model_dir = crate::model_resolver::resolve_model_dir(model_id, args.cache_dir.as_deref())
         .with_context(|| format!("resolving preseed model '{model_id}'"))?;
-    let revision = model_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "local".to_string());
+    let revision = super::config::arena_revision(&model_dir);
     Ok(RegisteredModel {
         model_id: model_id.to_string(),
         model_hash: spark_runtime::snapshot::model_version_hash(model_id, &revision),

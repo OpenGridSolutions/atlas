@@ -671,10 +671,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // see these. TRANSCRIBE ids are deliberately NOT registered here —
     // whisper is served by its sidecar, never by the arena — but are
     // collected for the /v1/audio/transcriptions model check.
-    let boot_revision = model_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "local".to_string());
+    let boot_revision = serve_phases::arena_revision(&model_dir);
     // The boot model's category: its entry in a preseed list if present,
     // else generative (the positional arg is a chat model by convention).
     let boot_category = preseed_by_category

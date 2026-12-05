@@ -136,6 +136,12 @@ impl ModelWeightLoader for Qwen4ExpWeightLoader {
         true
     }
 
+    /// v1 (2026-12-05): the vision tower (`model.visual.*`) is in the
+    /// arena; snapshots written before lack it.
+    fn arena_layout(&self) -> &'static str {
+        "qwen4-exp-v1-vision"
+    }
+
     /// The Qwen3-VL tower (vLLM builds `Qwen3_VisionTransformer` for this
     /// family); `None` for a checkpoint without one.
     fn load_vision_encoder(
