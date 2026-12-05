@@ -271,6 +271,11 @@ fn decode_response_text(
             .tokenizer
             .decode_output(&response.output_tokens)
             .unwrap_or_default();
+        // Thinking tokens but no `</think>`: the response ended inside its
+        // thinking (max_tokens counts thinking), so all of it is reasoning.
+        if enable_thinking && response.reasoning_tokens > 0 {
+            return (Some(text).filter(|s| !s.trim().is_empty()), String::new());
+        }
         (None, text)
     } else {
         let text = rt
