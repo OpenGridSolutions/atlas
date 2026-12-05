@@ -48,7 +48,7 @@ Endpunkt ergibt `400 model_wrong_category`; ein unbekanntes Modell ergibt
 | `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell, Boot-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode. |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | 80B MoE (3B aktiv), Coding-Spezialist | Tool-Calling mit `qwen3_coder`-Parser. Agentische Qualität sinkt nach ca. 5–8 Tool-Runden (Modell-Eigenschaft). |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | 30B MoE (3B aktiv), **Vision** | Bild-Eingabe über `image_url` in den Messages. Kein Thinking. |
-| `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B MoE (3B aktiv), Reasoning, 1M Kontext | Denkt per Default (Stufe `high`, `reasoning.effort` wählt die Stufe), NVFP4-KV, nur Text. |
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B MoE (3B aktiv), Reasoning, 1M Kontext | Denkt per Default (Stufe `high`, `reasoning.effort` wählt die Stufe), NVFP4-KV, Text und Bild, Präfix-Cache. Client-Leitfaden: [`AGENT_API_OCR_QWEN4.md`](AGENT_API_OCR_QWEN4.md). |
 
 **Lazy Swap:** Es ist immer nur **ein** Modell im Speicher — über alle
 Kategorien hinweg, Whisper und Qwen-Image eingeschlossen.
