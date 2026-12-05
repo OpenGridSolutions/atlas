@@ -179,7 +179,10 @@ impl KvTier {
     /// to the writer queue; rejections land in the retry buffer.
     pub fn persist_sequence(&self, model: &dyn Model, seq: &mut SequenceState) {
         seq.block_keys.extend_to(&seq.tokens);
-        if !seq.block_keys.is_cacheable() || seq.hss_window_start() != 0 {
+        if !model.persists_to_kv_tier()
+            || !seq.block_keys.is_cacheable()
+            || seq.hss_window_start() != 0
+        {
             return;
         }
         // Validity cap (mirrors the prefill stale-V cap): prefill wrote

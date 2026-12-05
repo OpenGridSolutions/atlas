@@ -21,6 +21,7 @@ impl TransformerModel {
         kv_cache: &mut PagedKvCache,
         chunk_start: usize,
         chunk_len: usize,
+        every_chunk: bool,
         stream: u64,
     ) -> Result<()> {
         if !self.ssm_snapshots.is_enabled() {
@@ -43,7 +44,7 @@ impl TransformerModel {
         let is_prompt_tail = end_token == tail || (tail >= bs && end_token == tail - bs);
         let on_interval = self.ssm_checkpoint_interval > 0
             && end_block.is_multiple_of(self.ssm_checkpoint_interval);
-        if end_block == 0 || !(is_prompt_tail || on_interval) {
+        if end_block == 0 || !(is_prompt_tail || on_interval || every_chunk) {
             return Ok(());
         }
         // Stale-V cap (mirrors finalize_last): never checkpoint-cache a block

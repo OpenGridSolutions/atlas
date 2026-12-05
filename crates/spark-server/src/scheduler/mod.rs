@@ -542,7 +542,7 @@ pub fn run(
                     let digests = req.media_digests();
                     let chain = model.build_block_key_chain(&prompt, &digests);
                     let (start_block, keys): (usize, Vec<[u8; 16]>) = {
-                        if !chain.is_cacheable() {
+                        if !chain.is_cacheable() || !model.persists_to_kv_tier() {
                             i += 1;
                             continue;
                         }

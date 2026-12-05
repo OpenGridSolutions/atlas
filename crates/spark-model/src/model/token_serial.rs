@@ -299,16 +299,28 @@ impl TransformerModel {
         len: usize,
         stream: u64,
     ) -> Result<DevicePtr> {
-        if start == 0 {
-            seq.cached_prefix_tokens = 0;
-            seq.prompt_len = tokens.len();
-        }
+        // Tokens before `resume` come from the prefix cache (`serial_resume`).
+        let resume = self.serial_resume(tokens, seq, start, stream)?;
+        let bs = self.kv_cache.lock().block_size();
+        // Last block boundary before the prompt's final token: a state
+        // checkpoint there serves the next request with this prompt.
+        let tail = (tokens.len().saturating_sub(1) / bs) * bs;
+        let rows = self.serial_prefill_rows;
         let pad = self.image_pad_id();
         let is_pad = |t: &u32| Some(*t) == pad;
-        let mut image_rows = tokens[..start].iter().filter(|t| is_pad(t)).count();
-        let (mut at, end) = (start, start + len);
+        let (mut at, end) = (start.max(resume), start + len);
+        let mut image_rows = tokens[..at.min(tokens.len())]
+            .iter()
+            .filter(|t| is_pad(t))
+            .count();
         while at < end {
-            let n = (end - at).min(self.serial_prefill_rows);
+            // Chunks end at multiples of `rows` (block-aligned) and at the
+            // tail boundary, where checkpoints are taken.
+            let mut stop = end.min((at / rows + 1) * rows);
+            if at < tail {
+                stop = stop.min(tail);
+            }
+            let n = stop - at;
             let chunk = &tokens[at..at + n];
             // A lone image placeholder needs the chunk path (decode embeds
             // the token itself).
@@ -323,6 +335,8 @@ impl TransformerModel {
                 self.prefill_rows(chunk, seq, logits, true, Some(image_rows))?;
             }
             image_rows += chunk.iter().filter(|t| is_pad(t)).count();
+            seq.kv_valid_tokens = seq.kv_valid_tokens.max(at + n);
+            self.serial_checkpoint(tokens, seq, at, n, stream)?;
             at += n;
         }
         seq.kv_valid_tokens = seq.kv_valid_tokens.max(start + len);

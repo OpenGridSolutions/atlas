@@ -32,6 +32,7 @@ pub(crate) mod impl_a3;
 pub(crate) mod impl_b1;
 pub(crate) mod impl_b2;
 pub(crate) mod impl_b3;
+pub(crate) mod serial_prefix;
 pub(crate) mod serial_spec;
 #[cfg(test)]
 mod serial_spec_tests;

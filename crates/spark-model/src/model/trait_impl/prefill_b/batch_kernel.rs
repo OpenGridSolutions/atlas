@@ -477,6 +477,7 @@ impl TransformerModel {
                     &mut kv_cache,
                     chunk_start,
                     cl,
+                    false,
                     stream,
                 )?;
                 DevicePtr::NULL

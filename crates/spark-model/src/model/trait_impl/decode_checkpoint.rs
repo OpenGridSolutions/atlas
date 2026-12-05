@@ -42,6 +42,10 @@ impl TransformerModel {
             || self.config.num_ssm_layers() == 0
             || seq.hss_window_start() != 0
             || seq.slot_idx == usize::MAX
+            // Token-serial families resume at block boundaries only and
+            // checkpoint in prefill (`serial_prefix`); the next turn
+            // recomputes the answer from the prompt's tail checkpoint.
+            || self.token_serial
         {
             return;
         }
@@ -181,7 +185,9 @@ impl TransformerModel {
     /// argmax flips. No hidden stashed; the exact-hit shortcut skips
     /// hiddenless snapshots (prefix_lookup.rs).
     pub(super) fn finish_leaf_snapshot(&self, seq: &SequenceState) -> Option<usize> {
-        if self.config.num_ssm_layers() == 0 || seq.slot_idx == usize::MAX {
+        // Token-serial families resume at block boundaries only; a leaf
+        // snapshot at the sequence's end is of no use to them.
+        if self.config.num_ssm_layers() == 0 || seq.slot_idx == usize::MAX || self.token_serial {
             return None;
         }
         // #155 ROOT CAUSE of the MTP×warm-restore token-stutter: on a turn

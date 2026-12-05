@@ -40,6 +40,9 @@ impl Model for TransformerModel {
     fn has_vision_encoder(&self) -> bool {
         self.vision_encoder.is_some()
     }
+    fn persists_to_kv_tier(&self) -> bool {
+        !self.token_serial
+    }
     fn prepare_vision_embed(&self, images: &[(Vec<f32>, usize, usize)]) -> Result<()> {
         self.prepare_vision_embed_dispatch(images)
     }
@@ -120,12 +123,10 @@ impl Model for TransformerModel {
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
     ) -> Result<Vec<DevicePtr>> {
-        // The Phase 4b stub returns Err for "not yet implemented"; once
-        // Phase 2b/3 land the fallback below is dead code to drop.
+        // The Phase 4b stub returns Err for "not yet implemented" (expected).
         match self.prefill_batch_chunk_dispatch(streams, stream) {
             Ok(v) => Ok(v),
             Err(e) => {
-                // Debug: expected for the stub (info once the body is real).
                 tracing::debug!(
                     "prefill_batch_chunk_dispatch unavailable, falling back to \
                      per-stream loop: {e}"
@@ -468,8 +469,7 @@ impl Model for TransformerModel {
         self.ep_broadcast_cmd_dispatch(cmd)
     }
     fn ep_broadcast_cmd_for_seq(&self, seq_id: u32, cmd: u32) -> Result<()> {
-        // Routes to the helper added in 21e2130. Behaviour depends on the
-        // ep_protocol_v2 field set at construction from ATLAS_EP_PROTOCOL.
+        // Behaviour follows `ep_protocol_v2` (ATLAS_EP_PROTOCOL).
         self.ep_broadcast_seq_and_cmd(seq_id, cmd, self.ep_protocol_v2)
     }
     fn ep_protocol_v2(&self) -> bool {
