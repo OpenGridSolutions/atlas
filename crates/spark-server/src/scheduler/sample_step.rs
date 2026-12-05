@@ -301,7 +301,9 @@ pub(super) fn probe_first_token_into(
     logits: DevicePtr,
     p: &mut super::types::PrefillInProgress,
     hidden_valid: bool,
+    first: u32,
 ) {
+    p.first_logprobs = first_token_logprobs(model, logits, first, &p.eos_tokens, p.top_logprobs);
     if let Some(ids) = p.logit_probe.as_ref() {
         p.probed_logits = Some(probe_logits(model, logits, ids).unwrap_or_else(|e| {
             tracing::error!("logit probe failed: {e:#}");
@@ -321,6 +323,52 @@ pub(super) fn probe_first_token_into(
             );
             p.pooled_hidden = Some(Vec::new());
         }
+    }
+}
+
+/// Logprobs of the first generated token, from the logits it was drawn
+/// from as the sampler saw them (`suppress_ids` and CJK suppression
+/// applied; penalties are neutral on the first token). `None` when the
+/// request asks for none or the logits cannot be read.
+pub(super) fn first_token_logprobs(
+    model: &dyn Model,
+    logits: DevicePtr,
+    token: u32,
+    suppress_ids: &[u32],
+    top_logprobs: Option<u8>,
+) -> Option<crate::api::TokenLogprobs> {
+    let n = top_logprobs?;
+    let mut f32_logits = read_logits_f32(model, logits)
+        .map_err(|e| tracing::error!("first-token logprobs: {e:#}"))
+        .ok()?;
+    for &id in suppress_ids {
+        // The sampled token stays: a suppressed id is only drawn when the
+        // suppression left nothing else (then its logprob is reported).
+        if id != token && (id as usize) < f32_logits.len() {
+            f32_logits[id as usize] = f32::NEG_INFINITY;
+        }
+    }
+    // As with the suppress list: the drawn token keeps its logit.
+    let drawn = f32_logits.get(token as usize).copied();
+    crate::scheduler::cjk_mask::apply(&mut f32_logits);
+    if let Some(v) = drawn {
+        f32_logits[token as usize] = v;
+    }
+    Some(super::logprobs::extract_logprobs_from_f32(
+        &f32_logits,
+        token,
+        n as usize,
+    ))
+}
+
+/// The stream event of the first token: with its logprobs when requested.
+pub(super) fn first_event(
+    token: u32,
+    logprobs: Option<crate::api::TokenLogprobs>,
+) -> super::StreamEvent {
+    match logprobs {
+        Some(lp) => super::StreamEvent::TokenWithLogprobs(token, lp),
+        None => super::StreamEvent::Token(token),
     }
 }
 

@@ -40,11 +40,13 @@ pub(super) fn promote_completed_prefills(
             continue;
         };
         let spontaneous_think = !p.enable_thinking && think_start_token == Some(first);
-        // Only stream non-EOS tokens (OpenAI: stop seq not in output).
-        if !spontaneous_think
-            && !p.eos_tokens.contains(&first)
+        // Only stream non-EOS tokens (OpenAI: stop seq not in output); the
+        // first token's logprobs go with it, as every later token's do.
+        let shown = !spontaneous_think && !p.eos_tokens.contains(&first);
+        p.first_logprobs = p.first_logprobs.take().filter(|_| shown);
+        if shown
             && let ResponseSink::Streaming(ref tx) = p.sink
-            && let Err(e) = tx.blocking_send(StreamEvent::Token(first))
+            && let Err(e) = tx.blocking_send(first_event(first, p.first_logprobs.clone()))
         {
             tracing::warn!(
                 "phase_promote_prefills: first-token send failed (receiver dropped): {e}"
@@ -202,7 +204,7 @@ fn build_active_seq_from_prefill(
         decode_start: now,
         seed: p.seed,
         top_logprobs: p.top_logprobs,
-        logprobs_data: Vec::new(),
+        logprobs_data: p.first_logprobs.into_iter().collect(),
         timeout_at: p.timeout_at,
         adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
         // Filled by the first-token sampling site in the continue-prefills

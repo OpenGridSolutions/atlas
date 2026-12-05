@@ -42,6 +42,8 @@ mod sample_step;
 mod spec_step;
 mod ssm_decode_ring;
 mod types;
+#[cfg(test)]
+mod types_budget_tests;
 mod verify_dflash_step;
 mod verify_k2_step;
 mod verify_k3_step;

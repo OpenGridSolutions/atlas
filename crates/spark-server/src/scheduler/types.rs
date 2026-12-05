@@ -137,6 +137,9 @@ pub(super) struct PrefillInProgress {
     /// Raw first-token logits at `logit_probe` ids (filled by the
     /// first-token sampling site that completes this prefill).
     pub probed_logits: Option<Vec<f32>>,
+    /// Logprobs of the first token when the request asks for them (filled
+    /// by the same site), streamed and stored on promotion.
+    pub first_logprobs: Option<crate::api::TokenLogprobs>,
     /// Capture the pooled last-token hidden state at the first-token
     /// sampling site (multiclass 1.3, embeddings).
     pub capture_hidden: bool,
@@ -493,28 +496,4 @@ pub(super) struct SwappedSeq {
     pub cached_prompt_tokens: u32,
     pub timeout_at: Option<Instant>,
     pub swap_id: u64,
-}
-
-#[cfg(test)]
-mod budget_tests {
-    use super::consume_budget;
-
-    #[test]
-    fn consume_budget_decrements_to_zero() {
-        let mut r = 2usize;
-        assert!(consume_budget(&mut r));
-        assert_eq!(r, 1);
-        assert!(consume_budget(&mut r));
-        assert_eq!(r, 0);
-    }
-
-    #[test]
-    fn consume_budget_at_zero_signals_finish_and_never_wraps() {
-        // Regression: a bare `remaining -= 1` at 0 wrapped to usize::MAX in
-        // release builds, unbounding generation (issue #94 ngram runaway),
-        // and panicked in debug builds.
-        let mut r = 0usize;
-        assert!(!consume_budget(&mut r));
-        assert_eq!(r, 0);
-    }
 }

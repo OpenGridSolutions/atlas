@@ -360,9 +360,12 @@ pub fn start_chunked_prefill(
         });
 
         let spontaneous_think = !req_enable_thinking && think_start_token == Some(first);
+        let first_logprobs = (!spontaneous_think && !eos_tokens.contains(&first))
+            .then(|| first_token_logprobs(model, logits, first, eos_tokens, req_top_logprobs))
+            .flatten();
         if !spontaneous_think
             && let ResponseSink::Streaming(ref tx) = sink
-            && let Err(e) = tx.blocking_send(StreamEvent::Token(first))
+            && let Err(e) = tx.blocking_send(first_event(first, first_logprobs.clone()))
         {
             tracing::warn!("prefill_a_step: first-token send failed (receiver dropped): {e}");
         }
@@ -451,7 +454,7 @@ pub fn start_chunked_prefill(
                 decode_start: now,
                 seed: req_seed,
                 top_logprobs: req_top_logprobs,
-                logprobs_data: Vec::new(),
+                logprobs_data: first_logprobs.into_iter().collect(),
                 timeout_at: req_timeout_at,
                 adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
                 probed_logits,
@@ -544,7 +547,7 @@ pub fn start_chunked_prefill(
                 decode_start: now,
                 seed: req_seed,
                 top_logprobs: req_top_logprobs,
-                logprobs_data: Vec::new(),
+                logprobs_data: first_logprobs.into_iter().collect(),
                 timeout_at: req_timeout_at,
                 adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
                 probed_logits,

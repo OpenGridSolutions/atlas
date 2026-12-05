@@ -106,6 +106,7 @@ pub(super) fn build_prefill_in_progress(
         // Filled by whichever first-token sampling site completes this
         // prefill (multiclass 1.3).
         probed_logits: None,
+        first_logprobs: None,
         pooled_hidden: None,
         // ATLAS_MEM_DEBUG guard, created at prefill start (request-start
         // GPU/RSS snapshot); `None` when disabled.

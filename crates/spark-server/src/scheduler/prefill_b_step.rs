@@ -123,8 +123,14 @@ pub fn prefill_request(
     }
 
     // Guard: free SSM slot on any error after allocation (Bug #16).
-    // (first token, probed logits, pooled hidden) — multiclass 1.3.
-    type FirstTokenOutputs = (u32, Option<Vec<f32>>, Option<Vec<f32>>);
+    // (first token, probed logits, pooled hidden) — multiclass 1.3 — and
+    // the first token's logprobs when requested.
+    type FirstTokenOutputs = (
+        u32,
+        Option<Vec<f32>>,
+        Option<Vec<f32>>,
+        Option<crate::api::TokenLogprobs>,
+    );
     let prefill_result = (|| -> Result<FirstTokenOutputs> {
         // Vision: encode images and store embeddings for prefill token overwrite.
         if !image_pixels.is_empty() {
@@ -166,10 +172,11 @@ pub fn prefill_request(
                 Vec::new()
             })
         });
-        Ok((tok, probed, pooled))
+        let lp = first_token_logprobs(model, logits, tok, eos_tokens, req_top_logprobs);
+        Ok((tok, probed, pooled, lp))
     })();
 
-    let (first, probed_logits, pooled_hidden) = match prefill_result {
+    let (first, probed_logits, pooled_hidden, first_logprobs) = match prefill_result {
         Ok(token) => token,
         Err(e) => {
             let msg = format!("prefill failed: {e:#}");
@@ -192,9 +199,11 @@ pub fn prefill_request(
     // Spontaneous <think>: if the first token is <think> and thinking was not
     // requested, suppress it and enter thinking mode on the ActiveSeq.
     let spontaneous_think = !req_enable_thinking && think_start_token == Some(first);
+    let first_logprobs =
+        first_logprobs.filter(|_| !spontaneous_think && !eos_tokens.contains(&first));
     if !spontaneous_think
         && let ResponseSink::Streaming(ref tx) = sink
-        && let Err(e) = tx.blocking_send(StreamEvent::Token(first))
+        && let Err(e) = tx.blocking_send(first_event(first, first_logprobs.clone()))
     {
         tracing::warn!("prefill_b_step: first-token send failed (receiver dropped): {e}");
     }
@@ -289,7 +298,7 @@ pub fn prefill_request(
             decode_start: now,
             seed: req_seed,
             top_logprobs: req_top_logprobs,
-            logprobs_data: Vec::new(),
+            logprobs_data: first_logprobs.iter().cloned().collect(),
             timeout_at: req_timeout_at,
             adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
             probed_logits: probed_logits.clone(),
@@ -378,7 +387,7 @@ pub fn prefill_request(
         decode_start: now,
         seed: req_seed,
         top_logprobs: req_top_logprobs,
-        logprobs_data: Vec::new(),
+        logprobs_data: first_logprobs.into_iter().collect(),
         timeout_at: req_timeout_at,
         adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
         probed_logits,
