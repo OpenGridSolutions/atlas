@@ -593,6 +593,18 @@ Anfrage; Entscheidung des Betreibers (2026-12-05), fest je Modell.
   66539/…“; Logprob-Gleichheit mit und ohne MTP (`logs/spec_check.py`).
 - Messung über alle 40 Schichten (`qwen4_prefill_timing` mit allen
   Schichten): Anteile Prefill/Prüflauf/Dekodieren.
+- MTP je Modell (`[behavior] speculative`, kein globaler Schalter mehr):
+  Ladezeilen der drei freigegebenen Modelle; `ATLAS_MTP_TIMING=1`
+  (Einreihen gegen Gesamtzeit des Prüflaufs, entscheidet über einen
+  CUDA-Graph).
+- Flash-Next: `qwen4_layers_microtest` auf dem Flash-Next-Checkpoint
+  (Stücke mit 4 und 1 Token gegen Dekodieren, prüft `mxfp8_gemv_rows`
+  bitgleich), Laden mit Kopf (Experten NVFP4 je Experte), Annahmequote,
+  Temperatur 0 mit und ohne Spekulation, KV-Pool und Fenster je Session.
+- 80B: `logs/spec_check.py` (Temperatur 0, Logprobs je Position); der
+  Prüfweg rechnet Zeilen gestapelt, erwartet: gleichwertig, nicht bitgleich.
+- Erstes Token mit Logprobs; Denk-Tokens gegen `max_tokens`
+  (`finish_reason: length` im Denken).
 
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
