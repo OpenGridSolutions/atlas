@@ -72,6 +72,74 @@ extern "C" __global__ void mxfp8_gemv(
     if (lane == 0 && n < N) C[(size_t)blockIdx.y * N + n] = __float2bfloat16(red[threadIdx.x]);
 }
 
+// ── mxfp8_gemv_rows ──
+// mxfp8_gemv for up to MX_ROWS activation rows (a speculative verify of a
+// few tokens): every row's result is bit-identical to mxfp8_gemv on that
+// row alone (the same partition, the same order of additions, the same
+// shared-memory reduction tree), and each weight row is read once for all
+// rows instead of once per row.
+// Grid: (ceil(N / 4), 1, 1)   Block: (256, 1, 1)
+#define MX_ROWS 4
+extern "C" __global__ void mxfp8_gemv_rows(
+    const __nv_bfloat16* __restrict__ A, // [M, K]
+    const unsigned char* __restrict__ B, // [N, K] FP8 E4M3
+    const unsigned char* __restrict__ S, // [N, K / 32] exponent bytes
+    __nv_bfloat16* __restrict__ C,       // [M, N]
+    const unsigned int N,
+    const unsigned int K,
+    const unsigned int M
+) {
+    __shared__ float red[MX_ROWS][MX_BLOCK];
+    const unsigned int threads_per_out = MX_BLOCK / MX_N_PER_BLOCK; // 64
+    const unsigned int local_out = threadIdx.x / threads_per_out;
+    const unsigned int lane = threadIdx.x % threads_per_out;
+    const unsigned int n = blockIdx.x * MX_N_PER_BLOCK + local_out;
+    const unsigned int groups = K / MX_GROUP;
+
+    float acc[MX_ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (n < N) {
+        const unsigned char* b = B + (size_t)n * K;
+        const unsigned char* s = S + (size_t)n * groups;
+        for (unsigned int g = lane; g < groups; g += threads_per_out) {
+            const int exp2 = (int)s[g] - 127;
+            const unsigned int* bw = (const unsigned int*)(b + (size_t)g * MX_GROUP);
+            #pragma unroll
+            for (unsigned int q = 0; q < MX_GROUP / 4; ++q) {
+                const unsigned int w32 = bw[q];
+                const float w0 = mx_e4m3_scaled(w32 & 0xFF, exp2);
+                const float w1 = mx_e4m3_scaled((w32 >> 8) & 0xFF, exp2);
+                const float w2 = mx_e4m3_scaled((w32 >> 16) & 0xFF, exp2);
+                const float w3 = mx_e4m3_scaled(w32 >> 24, exp2);
+                #pragma unroll
+                for (unsigned int m = 0; m < MX_ROWS; ++m) {
+                    if (m < M) {
+                        const __nv_bfloat16* ag = A + (size_t)m * K + (size_t)g * MX_GROUP;
+                        acc[m] += __bfloat162float(ag[q * 4 + 0]) * w0;
+                        acc[m] += __bfloat162float(ag[q * 4 + 1]) * w1;
+                        acc[m] += __bfloat162float(ag[q * 4 + 2]) * w2;
+                        acc[m] += __bfloat162float(ag[q * 4 + 3]) * w3;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int m = 0; m < MX_ROWS; ++m) red[m][threadIdx.x] = acc[m];
+    __syncthreads();
+    for (unsigned int step = threads_per_out / 2; step > 0; step >>= 1) {
+        if (lane < step) {
+            #pragma unroll
+            for (unsigned int m = 0; m < MX_ROWS; ++m) red[m][threadIdx.x] += red[m][threadIdx.x + step];
+        }
+        __syncthreads();
+    }
+    if (lane == 0 && n < N) {
+        for (unsigned int m = 0; m < M; ++m) {
+            C[(size_t)m * N + n] = __float2bfloat16(red[m][threadIdx.x]);
+        }
+    }
+}
+
 // ── swiglu_mul ──
 // out[i] = silu(gate[i]) * up[i], without the activation clamp the shared
 // `moe_silu_mul` applies for another model family.

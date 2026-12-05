@@ -53,6 +53,8 @@ pub(super) struct PrefillKernels {
     // few-row chunks (verify), qwen4_rows.cu
     pub rows_gemv: KernelHandle,
     pub rows_gemv_f32: KernelHandle,
+    /// MXFP8 GEMV over up to [`FEW_ROWS`] rows, per row as decode's.
+    pub mxfp8_rows: KernelHandle,
     pub moe_gate_up_rows: KernelHandle,
 }
 
@@ -84,6 +86,7 @@ impl PrefillKernels {
             moe_blend: k("moe", "moe_batched_blend")?,
             rows_gemv: k("qwen4_rows", "dense_gemv_bf16_rows")?,
             rows_gemv_f32: k("qwen4_rows", "dense_gemv_bf16_rows_f32out")?,
+            mxfp8_rows: k("mxfp8_gemv", "mxfp8_gemv_rows")?,
             moe_gate_up_rows: k("qwen4_rows", "moe_gate_up_rows")?,
         })
     }
@@ -160,11 +163,25 @@ impl Pass<'_> {
     }
 
     /// The same for a checkpoint linear; an MXFP8 weight is expanded into
-    /// the weight scratch first, a BF16 weight is read in place.
+    /// the weight scratch first, a BF16 weight is read in place. Up to
+    /// [`FEW_ROWS`] rows read MXFP8 directly, each row as decode does.
     pub(super) fn linear(&self, x: DevicePtr, w: &Linear, out: DevicePtr) -> Result<()> {
         let Some(scale) = w.scale else {
             return self.gemm(x, w.weight, out, w.n, w.k);
         };
+        if self.n <= FEW_ROWS {
+            return KernelLaunch::new(self.gpu, self.pk.mxfp8_rows)
+                .grid([w.n.div_ceil(4), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(w.weight)
+                .arg_ptr(scale)
+                .arg_ptr(out)
+                .arg_u32(w.n)
+                .arg_u32(w.k)
+                .arg_u32(self.n)
+                .launch(self.stream);
+        }
         let groups = w.n as u64 * (w.k / 32) as u64;
         KernelLaunch::new(self.gpu, self.pk.mxfp8_expand)
             .grid([groups.div_ceil(256) as u32, 1, 1])
