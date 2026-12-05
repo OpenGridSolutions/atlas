@@ -329,6 +329,62 @@ impl TransformerModel {
         Ok(self.decode_logits_ptr())
     }
 
+    /// The mixed step (decode batch + prefill chunks). Token-serial models
+    /// stage both kinds of logits in the same rows of the logits buffer
+    /// (row 0 up), so running them one after the other let the second
+    /// overwrite the first: a running session drew its next token from a
+    /// joining session's prefill logits, and the two traded tokens for a
+    /// few steps. Here the prefill runs first and its rows are kept on the
+    /// host; the decode batch then fills rows `0..n_decode` and the prefill
+    /// rows follow at `n_decode..`. Other models keep the default.
+    pub(super) fn mixed_forward_batch_dispatch(
+        &self,
+        decode_tokens: &[u32],
+        decode_seqs: &mut [&mut SequenceState],
+        prefill_streams: &mut [PrefillSlice<'_>],
+        stream: u64,
+    ) -> Result<crate::traits::MixedBatchResult> {
+        if !self.token_serial {
+            return crate::traits::mixed_forward_batch_serial(
+                self,
+                decode_tokens,
+                decode_seqs,
+                prefill_streams,
+                stream,
+            );
+        }
+        let (nd, np) = (decode_tokens.len(), prefill_streams.len());
+        let logits = self.decode_logits_ptr();
+        let elem = if self.decode_logits_fp32() { 4 } else { 2 };
+        let row_bytes = self.config.vocab_size * elem;
+        let rows = self.buffers.max_batch_tokens().min(32);
+        if nd + np > rows {
+            bail!("{nd} decode and {np} prefill rows exceed the {rows} logits rows");
+        }
+        // Rows 0..np, already synchronised by the token-serial prefill.
+        let prefill = self.prefill_batch_chunk(prefill_streams, stream)?;
+        let mut kept = vec![0u8; np * row_bytes];
+        for (i, p) in prefill.iter().enumerate() {
+            self.gpu.copy_d2h_on_stream(
+                *p,
+                &mut kept[i * row_bytes..(i + 1) * row_bytes],
+                stream,
+            )?;
+        }
+        let decode_logits = if nd > 0 {
+            self.decode_batch(decode_tokens, decode_seqs, stream)?
+        } else {
+            DevicePtr::NULL
+        };
+        let first = logits.offset(nd * row_bytes);
+        self.gpu.copy_h2d_async(&kept, first, stream)?;
+        self.gpu.synchronize(stream)?;
+        Ok(crate::traits::MixedBatchResult {
+            decode_logits,
+            prefill_logits: (0..np).map(|i| first.offset(i * row_bytes)).collect(),
+        })
+    }
+
     /// Token-serial stand-in for the batched prefill: one stream after the
     /// other. Every stream gets its own logits row, because the caller
     /// samples only after all streams have run.

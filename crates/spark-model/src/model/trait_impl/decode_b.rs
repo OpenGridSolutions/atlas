@@ -64,9 +64,25 @@ impl TransformerModel {
         // validated for the absorbed-MLA path — so MLA stays on the
         // dedicated `decode_batch` route.
         // Use padded_n (not n_decode) because padding slots consume hidden buffer space.
+        // Token-serial models keep decode and prefill logits apart
+        // (`mixed_forward_batch_dispatch`): both are staged from row 0.
+        if self.token_serial {
+            let mut slices = [crate::traits::PrefillSlice {
+                prompt_tokens: prefill_tokens,
+                seq: prefill_seq,
+                chunk_start: prefill_chunk_start,
+                chunk_len: prefill_chunk_len,
+                is_last_chunk: prefill_is_last,
+            }];
+            let r =
+                self.mixed_forward_batch_dispatch(decode_tokens, decode_seqs, &mut slices, stream)?;
+            return Ok(crate::traits::MixedForwardResult {
+                decode_logits: r.decode_logits,
+                prefill_logits: r.prefill_logits[0],
+            });
+        }
         if self.comm.is_some()
             || self.is_mla_dispatch()
-            || self.token_serial
             || (padded_n_guard + n_prefill) > self.buffers.max_batch_tokens()
             || n_decode == 0
         {

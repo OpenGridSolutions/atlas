@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `impl Model for TransformerModel` — thin trait impl that delegates to
-//! `<method>_dispatch` helpers split across sibling files for the ≤500
-//! LoC cap. Each sibling adds methods to the `TransformerModel`
-//! inherent impl. The trait impl below is purely one-line delegators.
+//! `impl Model for TransformerModel`: one-line delegators to `<method>_dispatch`
+//! helpers in the sibling files (inherent impls), for the ≤500 LoC cap.
 
 #![allow(unused_imports, dead_code, clippy::too_many_arguments)]
 
@@ -115,26 +113,19 @@ impl Model for TransformerModel {
         )
     }
 
-    /// Q12 Phase 4b override: try the model-level batched dispatch
-    /// (`prefill_batch_chunk_dispatch`) first; on the not-yet-implemented
-    /// stub failure, fall back to the trait's default per-stream loop.
-    /// This keeps callers correct while the per-layer-batched body is
-    /// staged in subsequent commits.
+    /// Q12 Phase 4b: the model-level batched dispatch first; on its
+    /// not-yet-implemented stub failure, the trait's per-stream loop.
     fn prefill_batch_chunk(
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
     ) -> Result<Vec<DevicePtr>> {
-        // Try the concrete dispatch. The Phase 4b stub returns Err for the
-        // "not-yet-implemented" path so we transparently downgrade to the
-        // single-stream-loop default impl. Once Phase 2b/3 land, the
-        // dispatch returns Ok with logits and this fallback becomes dead
-        // code that we can drop.
+        // The Phase 4b stub returns Err for "not yet implemented"; once
+        // Phase 2b/3 land the fallback below is dead code to drop.
         match self.prefill_batch_chunk_dispatch(streams, stream) {
             Ok(v) => Ok(v),
             Err(e) => {
-                // Log at debug — under expected for this stub. Promotes to
-                // info if a real error is encountered (future Phase 4b body).
+                // Debug: expected for the stub (info once the body is real).
                 tracing::debug!(
                     "prefill_batch_chunk_dispatch unavailable, falling back to \
                      per-stream loop: {e}"
@@ -334,6 +325,15 @@ impl Model for TransformerModel {
         _stream: u64,
     ) -> Result<[u32; 4]> {
         self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
+    }
+    fn mixed_forward_batch(
+        &self,
+        decode_tokens: &[u32],
+        decode_seqs: &mut [&mut SequenceState],
+        prefill_streams: &mut [PrefillSlice<'_>],
+        stream: u64,
+    ) -> Result<crate::traits::MixedBatchResult> {
+        self.mixed_forward_batch_dispatch(decode_tokens, decode_seqs, prefill_streams, stream)
     }
     fn verifies_drafts_of_any_length(&self) -> bool {
         self.has_serial_draft()

@@ -230,4 +230,4 @@ impl SequenceState {
 /// thread. The `unsafe impl Sync` on `TransformerModel` documents this
 /// single-thread invariant — do NOT share `&dyn Model` across threads.
 mod model;
-pub use model::Model;
+pub use model::{Model, mixed_forward_batch_serial};

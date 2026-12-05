@@ -152,31 +152,7 @@ pub trait Model: Send + Sync {
         prefill_streams: &mut [PrefillSlice<'_>],
         stream: u64,
     ) -> Result<MixedBatchResult> {
-        // Default: serial execution.
-        let decode_logits = if !decode_tokens.is_empty() {
-            let lg = self.decode_batch(decode_tokens, decode_seqs, stream)?;
-            // #110: decode_batch runs its whole forward on the DEFAULT stream
-            // — both `decode_batch_compute_main` (n>=2) and the n==1 graph path
-            // ignore the `stream` arg and hardcode `gpu.default_stream()`. The
-            // batched prefill below reuses the SAME shared arena buffers
-            // (hidden_states/residual/scratch/gdn) but submits on `stream`
-            // (prefill_stream). With no barrier the two sub-passes execute
-            // concurrently on two different streams and race over those
-            // buffers — corrupting the batched prefill's slot table into wild
-            // KV-cache indices and faulting with a CUDA illegal access
-            // (status 700). Synchronize the decode stream so its buffer use is
-            // fully retired before prefill overwrites them. This runs once per
-            // mixed step (active+prefilling), never in the hot decode loop.
-            self.synchronize(self.default_stream())?;
-            lg
-        } else {
-            spark_runtime::gpu::DevicePtr::NULL
-        };
-        let prefill_logits = self.prefill_batch_chunk(prefill_streams, stream)?;
-        Ok(MixedBatchResult {
-            decode_logits,
-            prefill_logits,
-        })
+        mixed_forward_batch_serial(self, decode_tokens, decode_seqs, prefill_streams, stream)
     }
 
     /// Normalize SSM h_state norms to prevent catastrophic state explosion
@@ -890,4 +866,40 @@ pub trait Model: Send + Sync {
     fn synchronize(&self, _stream: u64) -> Result<()> {
         Ok(())
     }
+}
+
+/// The default mixed step (`Model::mixed_forward_batch`): the decode batch,
+/// then the prefill chunks, one after the other.
+pub fn mixed_forward_batch_serial<M: Model + ?Sized>(
+    model: &M,
+    decode_tokens: &[u32],
+    decode_seqs: &mut [&mut SequenceState],
+    prefill_streams: &mut [PrefillSlice<'_>],
+    stream: u64,
+) -> Result<MixedBatchResult> {
+    // Default: serial execution.
+    let decode_logits = if !decode_tokens.is_empty() {
+        let lg = model.decode_batch(decode_tokens, decode_seqs, stream)?;
+        // #110: decode_batch runs its whole forward on the DEFAULT stream
+        // — both `decode_batch_compute_main` (n>=2) and the n==1 graph path
+        // ignore the `stream` arg and hardcode `gpu.default_stream()`. The
+        // batched prefill below reuses the SAME shared arena buffers
+        // (hidden_states/residual/scratch/gdn) but submits on `stream`
+        // (prefill_stream). With no barrier the two sub-passes execute
+        // concurrently on two different streams and race over those
+        // buffers — corrupting the batched prefill's slot table into wild
+        // KV-cache indices and faulting with a CUDA illegal access
+        // (status 700). Synchronize the decode stream so its buffer use is
+        // fully retired before prefill overwrites them. This runs once per
+        // mixed step (active+prefilling), never in the hot decode loop.
+        model.synchronize(model.default_stream())?;
+        lg
+    } else {
+        spark_runtime::gpu::DevicePtr::NULL
+    };
+    let prefill_logits = model.prefill_batch_chunk(prefill_streams, stream)?;
+    Ok(MixedBatchResult {
+        decode_logits,
+        prefill_logits,
+    })
 }
