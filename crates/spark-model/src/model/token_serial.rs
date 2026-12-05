@@ -353,6 +353,9 @@ impl TransformerModel {
                 stream,
             );
         }
+        // Decode and prefill run on the backend's own stream whatever the
+        // caller names; the staging copies must wait on that stream.
+        let stream = self.gpu.default_stream();
         let (nd, np) = (decode_tokens.len(), prefill_streams.len());
         let logits = self.decode_logits_ptr();
         let elem = if self.decode_logits_fp32() { 4 } else { 2 };
@@ -391,9 +394,11 @@ impl TransformerModel {
     pub(crate) fn prefill_batch_token_serial(
         &self,
         streams: &mut [PrefillSlice<'_>],
-        stream: u64,
+        _stream: u64,
     ) -> Result<Vec<DevicePtr>> {
         use std::sync::atomic::Ordering;
+        // The chunks run on the backend's own stream; wait on that one.
+        let stream = self.gpu.default_stream();
         let n = streams.len();
         let logits = self.decode_logits_ptr();
         let elem = if self.decode_logits_fp32() { 4 } else { 2 };
