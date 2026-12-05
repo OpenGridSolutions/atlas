@@ -297,8 +297,12 @@ impl TransformerModel {
         seq: &mut SequenceState,
         start: usize,
         len: usize,
-        stream: u64,
+        _stream: u64,
     ) -> Result<DevicePtr> {
+        // Everything here runs on the backend's own stream, whatever stream
+        // the caller names: the chunks do (`prefill_rows`, `decode`), so the
+        // state restore and the checkpoints must be ordered on it too.
+        let stream = self.gpu.default_stream();
         // Tokens before `resume` come from the prefix cache (`serial_resume`).
         let resume = self.serial_resume(tokens, seq, start, stream)?;
         let bs = self.kv_cache.lock().block_size();
