@@ -78,8 +78,9 @@ def long_prompt(words):
     return (base * (words // 10 + 1))[: words * 6]
 
 
-def calibrate_generative(base, model, repeats):
+def calibrate_generative(base, model, repeats, extra=None):
     chat = f"{base}/v1/chat/completions"
+    extra = extra or {}
     # Warm the model (swap in) once. A non-streaming request that waits
     # longer than --nonstream-max-wait-s for the swap gets 503 + Retry-After
     # (WAIT-4); the swap still happens, so retry until it is resident.
@@ -98,7 +99,7 @@ def calibrate_generative(base, model, repeats):
         # prefix cache and measure the cache, not the prefill.
         body = {"model": model,
                 "messages": [{"role": "user", "content": f"[{uuid.uuid4().hex}] " + long_prompt(1500)}],
-                "max_tokens": 1, "temperature": 0}
+                "max_tokens": 1, "temperature": 0, **extra}
         t0 = time.time()
         r = post(chat, body)
         dt = time.time() - t0
@@ -115,7 +116,7 @@ def calibrate_generative(base, model, repeats):
         # honoured by both paths; step time is the same for either token kind.
         body = {"model": model, "messages": [{"role": "user", "content": "Erklaere die Deckungsbeitragsrechnung ausfuehrlich mit Beispielen."}],
                 "max_tokens": 256, "temperature": 0.7, "min_tokens": 256,
-                "thinking": {"type": "enabled", "budget_tokens": 32}}
+                "thinking": {"type": "enabled", "budget_tokens": 32}, **extra}
         with cf.ThreadPoolExecutor(max_workers=batch) as ex:
             res = list(ex.map(lambda _: stream_tokens(chat, body), range(batch)))
         per_stream = [decode / max(n, 1) for _, decode, n in res]
@@ -185,11 +186,16 @@ def main():
     ap.add_argument("--model", action="append", default=[])
     ap.add_argument("--ocr", help="PDF for the OCR model")
     ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--no-speculative", action="store_true",
+                    help="measure without speculative decoding (\"speculative\": false): "
+                         "its speed-up depends on the text, the estimate must not")
     a = ap.parse_args()
     base = a.base_url.rstrip("/")
     for m in a.model:
         print(f"== {m}", file=sys.stderr)
-        prefill, steps = calibrate_generative(base, m, a.repeats)
+        prefill, steps = calibrate_generative(
+            base, m, a.repeats, {"speculative": False} if a.no_speculative else None
+        )
         print(f"# {m} — measured {time.strftime('%Y-%m-%d')} with tests/estimate_calibration.py")
         print("[estimate]")
         print(f"prefill_tok_s = {prefill:.0f}")
