@@ -39,6 +39,9 @@ mod verify_c2;
 mod verify_d;
 
 impl Model for TransformerModel {
+    fn has_vision_encoder(&self) -> bool {
+        self.vision_encoder.is_some()
+    }
     fn prepare_vision_embed(&self, images: &[(Vec<f32>, usize, usize)]) -> Result<()> {
         self.prepare_vision_embed_dispatch(images)
     }

@@ -514,6 +514,13 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     if let Some(g) = model.gpu_backend() {
         g.set_alloc_tracking(false);
     }
+    // Image input only when the tower was actually built.
+    if config.vision.is_some() && !model.has_vision_encoder() {
+        tracing::warn!(
+            "The checkpoint declares a vision tower but none was loaded — serving TEXT-ONLY (image inputs refused)."
+        );
+        config.vision = None;
+    }
     if let Some(tier) = &boot_kv_tier {
         model.set_kv_evict_guard(Some(tier.evict_guard()));
     }
@@ -951,8 +958,22 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
 
             // Install the target's per-request CPU state and identity —
             // handlers snapshot the new ModelRuntime from here on.
+            // Image input only when the tower was actually built.
+            let vision_config = prep
+                .model_runtime
+                .vision_config
+                .clone()
+                .filter(|_| model.has_vision_encoder());
+            if prep.model_runtime.vision_config.is_some() && vision_config.is_none() {
+                tracing::warn!(
+                    "{}: the checkpoint declares a vision tower but none was loaded — \
+                     serving TEXT-ONLY (image inputs refused).",
+                    prep.model_id
+                );
+            }
             reload_runtime_cell.store(Arc::new(crate::main_modules::ModelRuntime {
                 max_seq_len,
+                vision_config,
                 ..prep.model_runtime
             }));
             *ctx.manifest.write() = Arc::new(manifest);

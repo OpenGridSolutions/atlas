@@ -599,6 +599,13 @@ pub trait Model: Send + Sync {
         Ok(0)
     }
 
+    /// Whether the loaded model has a vision encoder: the server takes image
+    /// input only then (a checkpoint's `vision_config` alone is not enough;
+    /// the tower may be missing from the weights that were loaded).
+    fn has_vision_encoder(&self) -> bool {
+        false
+    }
+
     /// Encode images through the vision encoder and store embeddings for the next prefill.
     ///
     /// Each tuple is `(pixels: Vec<f32>, grid_h: usize, grid_w: usize)`.
