@@ -137,6 +137,10 @@ pub(super) struct PrefillInProgress {
     /// Raw first-token logits at `logit_probe` ids (filled by the
     /// first-token sampling site that completes this prefill).
     pub probed_logits: Option<Vec<f32>>,
+    /// The prompt ends inside the `<think>` its template opened (thinking
+    /// requested and the model has a closing tag): the first token is
+    /// thinking, not content.
+    pub starts_in_thinking: bool,
     /// Logprobs of the first token when the request asks for them (filled
     /// by the same site), streamed and stored on promotion.
     pub first_logprobs: Option<crate::api::TokenLogprobs>,

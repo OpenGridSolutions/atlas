@@ -61,6 +61,7 @@ pub(super) fn build_prefill_in_progress(
     timeout_at: Option<Instant>,
     logit_probe: Option<Arc<[u32]>>,
     capture_hidden: bool,
+    starts_in_thinking: bool,
 ) -> PrefillInProgress {
     PrefillInProgress {
         prompt_tokens,
@@ -107,6 +108,7 @@ pub(super) fn build_prefill_in_progress(
         // prefill (multiclass 1.3).
         probed_logits: None,
         first_logprobs: None,
+        starts_in_thinking,
         pooled_hidden: None,
         // ATLAS_MEM_DEBUG guard, created at prefill start (request-start
         // GPU/RSS snapshot); `None` when disabled.

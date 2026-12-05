@@ -161,6 +161,7 @@ pub(super) fn run_standard_chunk_loop(
                         p.top_p,
                         &p.eos_tokens,
                         p.grammar_state.as_mut(),
+                        p.starts_in_thinking,
                     ) {
                         Ok(first) => {
                             tracing::info!("Mixed prefill first token: {first}");
@@ -258,6 +259,7 @@ pub(super) fn run_standard_chunk_loop(
                     p.top_p,
                     &p.eos_tokens,
                     p.grammar_state.as_mut(),
+                    p.starts_in_thinking,
                 ) {
                     Ok(first) => {
                         tracing::info!("Prefill first token: {first}");

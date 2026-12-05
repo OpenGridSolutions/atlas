@@ -157,6 +157,7 @@ pub fn prefill_request(
             top_p,
             eos_tokens,
             grammar_state.as_mut(),
+            req_enable_thinking && think_end_token.is_some(),
         )?;
         // Logit probe (multiclass 1.3) while the logits buffer is live;
         // failure degrades to an empty result rather than killing the seq.

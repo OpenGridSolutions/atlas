@@ -133,6 +133,7 @@ pub(super) fn run_batched_mixed_step(
             p.top_p,
             &p.eos_tokens,
             p.grammar_state.as_mut(),
+            p.starts_in_thinking,
         ) {
             Ok(first) => {
                 tracing::info!(

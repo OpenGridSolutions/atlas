@@ -207,6 +207,7 @@ pub fn start_chunked_prefill(
                 req_timeout_at,
                 logit_probe.clone(),
                 capture_hidden,
+                req_enable_thinking && think_end_token.is_some(),
             ),
         ));
     }
@@ -316,6 +317,7 @@ pub fn start_chunked_prefill(
             top_p,
             eos_tokens,
             grammar_state.as_mut(),
+            req_enable_thinking && think_end_token.is_some(),
         ) {
             Ok(t) => {
                 tracing::info!("Prefill first token: {t}");
@@ -602,6 +604,7 @@ pub fn start_chunked_prefill(
                 req_timeout_at,
                 logit_probe.clone(),
                 capture_hidden,
+                req_enable_thinking && think_end_token.is_some(),
             ),
         ))
     }

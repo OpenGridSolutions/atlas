@@ -600,8 +600,12 @@ pub fn sample_first_token(
     top_p: f32,
     suppress_ids: &[u32],
     grammar_state: Option<&mut GrammarState>,
+    starts_in_thinking: bool,
 ) -> Result<u32> {
-    let Some(gs) = grammar_state else {
+    // A first token inside the thinking the template opened is not content:
+    // the grammar neither masks it nor advances over it (a JSON schema
+    // otherwise spent its opening brace on the first thinking token).
+    let Some(gs) = grammar_state.filter(|_| !starts_in_thinking) else {
         return sample_token(model, logits, temperature, top_k, top_p, suppress_ids);
     };
     let neutral = SamplingParams {
