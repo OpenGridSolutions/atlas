@@ -231,8 +231,10 @@ pub fn process_decode_logits(
             gs.accept_token(tok);
         }
 
-        // Thinking tokens don't count toward remaining (thinking is "free").
+        // Thinking tokens count against max_tokens as content tokens do
+        // (twin of `emit_step::emit_token`).
         if a.inside_thinking {
+            a.consume_generation_budget();
             if think_end_token == Some(tok) {
                 a.inside_thinking = false;
                 a.force_end_thinking = false;

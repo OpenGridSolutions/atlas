@@ -175,9 +175,12 @@ pub fn emit_token(a: &mut ActiveSeq, tok: u32, logprobs: Option<crate::api::Toke
 
     a.output_tokens.push(tok);
 
-    // Thinking tokens are "free" (don't decrement remaining).
-    // Detect </think> transition. Track thinking token count for budget enforcement.
+    // Thinking tokens count against max_tokens as content tokens do (the
+    // OpenAI and Anthropic contract: the limit covers every generated
+    // token). Detect </think> transition. Track thinking token count for
+    // budget enforcement.
     if a.inside_thinking {
+        a.consume_generation_budget();
         if a.think_end_token == Some(tok) {
             a.inside_thinking = false;
             a.force_end_thinking = false;

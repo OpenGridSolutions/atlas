@@ -109,11 +109,10 @@ def calibrate_generative(base, model, repeats, extra=None):
     # Decode step time at batch 1/2/4/8.
     steps = []
     for batch in (1, 2, 4, 8):
-        # Reasoning tokens do not count against max_tokens, and a template
-        # that seeds <think> (Qwen3-Next-Thinking) overrides "disabled" with
-        # the model's max_thinking_budget (4096) — the run would then hit the
-        # request deadline instead of ~256 steps. An explicit small budget is
-        # honoured by both paths; step time is the same for either token kind.
+        # A template that seeds <think> (Qwen3-Next-Thinking) overrides
+        # "disabled"; a small explicit budget keeps the 256 steps (thinking
+        # counts against max_tokens) mostly content. Step time is the same
+        # for either token kind.
         body = {"model": model, "messages": [{"role": "user", "content": "Erklaere die Deckungsbeitragsrechnung ausfuehrlich mit Beispielen."}],
                 "max_tokens": 256, "temperature": 0.7, "min_tokens": 256,
                 "thinking": {"type": "enabled", "budget_tokens": 32}, **extra}

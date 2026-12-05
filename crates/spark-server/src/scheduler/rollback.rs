@@ -385,8 +385,8 @@ fn apply_rollback(a: &mut ActiveSeq, keep_len: usize, dropped: usize) {
     a.seq.block_keys.truncate_to(a.seq.tokens.len());
 
     // 3. Restore the generation budget that the dropped tokens consumed
-    //    (only content tokens decrement `remaining`; thinking is free,
-    //    and the watchdogs that call this only fire post-`</think>`).
+    //    (every generated token decrements `remaining`; the watchdogs
+    //    that call this only fire post-`</think>`, on content tokens).
     a.remaining = a.remaining.saturating_add(dropped);
     a.content_tokens = a.content_tokens.saturating_sub(dropped as u32);
 
