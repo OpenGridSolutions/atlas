@@ -52,7 +52,7 @@ if [[ -z "$MODEL_PATH" ]]; then
 fi
 
 # DeepSeek-V4 has no MTP weights in the public checkpoint, so
-# --speculative is OFF on both ranks.
+# MTP is off on both ranks (not released in the MODEL.toml).
 
 echo "=== Atlas DeepSeek-V4-Flash EP=2 bring-up (RDMA-enabled) ==="
 echo "Model path: $MODEL_PATH"

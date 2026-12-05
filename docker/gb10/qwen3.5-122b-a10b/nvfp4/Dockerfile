@@ -13,7 +13,7 @@
 #     -v ~/.cache/huggingface:/root/.cache/huggingface \
 #     atlas-122b serve Sehyo/Qwen3.5-122B-A10B-NVFP4 \
 #       --rank 0 --world-size 2 --master-addr <head-node-ip> \
-#       --speculative --kv-cache-dtype nvfp4 --mtp-quantization nvfp4
+#       --kv-cache-dtype nvfp4 --mtp-quantization nvfp4
 
 # ── Build stage ──────────────────────────────────────────────────
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS builder

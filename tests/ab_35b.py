@@ -83,7 +83,6 @@ def start_container(v: dict) -> str:
         "--scheduling-policy", "slai",
         "--kv-cache-dtype", "nvfp4",
         "--max-batch-size", "16",
-        "--speculative",
         "--mtp-quantization", "nvfp4",
     ] + v["extra"]
     cmd = (

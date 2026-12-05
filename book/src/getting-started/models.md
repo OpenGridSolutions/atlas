@@ -38,14 +38,14 @@ Every command below uses `avarok/atlas-gb10:latest`, `--network host --gpus all 
 ```
 serve Sehyo/Qwen3.5-35B-A3B-NVFP4 \
   --max-seq-len 8192 --kv-cache-dtype nvfp4 \
-  --scheduling-policy slai --speculative --mtp-quantization nvfp4
+  --scheduling-policy slai --mtp-quantization nvfp4
 ```
 
 ### Qwen3-Next-80B-A3B (largest single-node MTP)
 ```
 serve nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4 \
   --max-seq-len 8192 --kv-cache-dtype nvfp4 \
-  --speculative --mtp-quantization nvfp4
+  --mtp-quantization nvfp4
 ```
 
 ### Qwen3-VL-30B (vision)

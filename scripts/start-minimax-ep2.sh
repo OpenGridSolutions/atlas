@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Multi-node MiniMax M2 bring-up on 2× GB10 (EP=2).
 #
-# MiniMax has no MTP weights in the public checkpoint, so --speculative
+# MiniMax has no MTP weights in the public checkpoint, so MTP (MODEL.toml)
 # is OFF on both ranks. `--kv-cache-dtype bf16` during bring-up to
 # isolate attention correctness from KV quantization effects; flip to
 # fp8 or nvfp4 once numerics are clean.

@@ -37,7 +37,7 @@ bash scripts/start-ep2.sh
 # Explicit model
 bash scripts/start-ep2.sh Sehyo/Qwen3.5-122B-A10B-NVFP4
 
-# MiniMax (script auto-strips --speculative since MiniMax doesn't have MTP)
+# MiniMax (no MTP: its MODEL.toml does not release speculative decoding)
 bash scripts/start-ep2.sh lukealonso/MiniMax-M2.7-NVFP4
 ```
 
@@ -71,7 +71,7 @@ sudo docker run -d --name atlas-122b-r0 \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.70 \
     --scheduling-policy slai \
-    --speculative --mtp-quantization nvfp4
+    --mtp-quantization nvfp4
 ```
 
 **Worker (rank 1, node 1, <worker-ip>):**
@@ -94,16 +94,16 @@ sudo docker run -d --name atlas-122b-r1 \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.70 \
     --scheduling-policy slai \
-    --speculative --mtp-quantization nvfp4
+    --mtp-quantization nvfp4
 ```
 
 Start both; they rendezvous on `<head-ip>:29500`. Only the head serves HTTP.
 
 ## The critical MTP-flag symmetry rule
 
-The worker **must** be started with the same `--speculative --mtp-quantization <value> --num-drafts <N>` flags as the head. Otherwise the head's MTP verify command arrives at the worker's SSM layer with no intermediate buffers allocated, and the step crashes with an SSM intermediate-buffer error.
+The worker **must** be started with the same kernel target (its MODEL.toml decides MTP) and the same `--mtp-quantization <value> --num-drafts <N>` flags as the head. Otherwise the head's MTP verify command arrives at the worker's SSM layer with no intermediate buffers allocated, and the step crashes with an SSM intermediate-buffer error.
 
-`start-ep2.sh` enforces this. Manual launches where only the head has MTP enabled have bit multiple contributors; the in-code EP=2 MTP guard (wave-5) now produces a clearer error, but the rule is: **head and worker flags must match for speculative, num-drafts, and mtp-quantization**.
+`start-ep2.sh` enforces this. Manual launches where only the head has MTP enabled have bit multiple contributors; the in-code EP=2 MTP guard (wave-5) now produces a clearer error, but the rule is: **head and worker run the same kernel target (MODEL.toml decides MTP) with matching num-drafts and mtp-quantization**.
 
 ## NCCL env vars — what matters on GB10
 

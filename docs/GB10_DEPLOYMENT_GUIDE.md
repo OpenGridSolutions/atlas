@@ -68,7 +68,7 @@ at conc=1; it trades against batch size and KV dtype (see §4).
 | **Qwen3.5-27B** | `Kbenkhaled/Qwen3.5-27B-NVFP4` | 27B dense | NVFP4 | hybrid attn + SSM, dense FFN | ~14 | 24K | Dense; MTP off |
 | **Qwen3-Next-80B-A3B** | `nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4` | 80B / 3B | NVFP4 | hybrid SSM + MoE (512 experts) | ~74–104 | 8K | MTP; NVIDIA reference checkpoint |
 | **Qwen3-Coder-Next** | `Qwen/Qwen3-Coder-Next-FP8` | 80B / 3B | FP8 | hybrid GDN + attn + MoE (same as Qwen3-Next) | ~58 | 16K | **Coding-specialized.** `--kv-cache-dtype bf16` (FP8 KV incompatible), `--ssm-cache-slots 0`, `--oom-guard-mb 1024`, `qwen3_coder` parser. Agentic quality degrades after ~5–8 tool turns (model limitation) |
-| **Qwen4-35B-A3B** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | NVFP4 experts, BF16 rest, n-gram table FP8 on NVMe | 4 residual streams, GDN + sparse attn (QSA) + MoE, hashed n-gram embedding; vision | ~21.5 (~28–48 with MTP) | 1M per session (4 sessions) | NVFP4 KV with `--kv-high-precision-layers 3`; MTP 3 drafts with `--speculative` (output identical to decode); CJK tokens suppressed (`suppress_cjk_tokens`); image input pending server check. See `docs/design/qwen4-moe-port.md` |
+| **Qwen4-35B-A3B** | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B / 3B | NVFP4 experts, BF16 rest, n-gram table FP8 on NVMe | 4 residual streams, GDN + sparse attn (QSA) + MoE, hashed n-gram embedding; vision | ~21.5 (~28–48 with MTP) | 1M per session (4 sessions) | NVFP4 KV with `--kv-high-precision-layers 3`; MTP released in MODEL.toml, 3 drafts (output identical to decode); CJK tokens suppressed (`suppress_cjk_tokens`); image input pending server check. See `docs/design/qwen4-moe-port.md` |
 | **Qwen3-VL-30B-A3B** | `ig1/Qwen3-VL-30B-A3B-Instruct-NVFP4` | 30B / 3B | NVFP4 | **vision** + full-attn MoE | ~97 | 32K | Image input; no thinking mode; MTP off |
 | **Nemotron-3-Nano-30B-A3B** | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4` | 30B / 3.5B | NVFP4 (mixed) | mamba2 + MoE + attn | ~88 | 16K | ModelOpt mixed-precision (nvfp4 + few FP8) |
 | **Nemotron-3-Super-120B-A12B** | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` | 120B / 12B | NVFP4 (mixed) | mamba2 + latent-MoE + attn | ~24 | 64K | LatentMoE; loop-watchdog on. Fits one GB10 |
@@ -187,14 +187,14 @@ The gotchas that cost people an evening, in one place:
    ```bash
    huggingface-cli download Sehyo/Qwen3.5-35B-A3B-NVFP4 --local-dir /models/qwen3.5-35b
    docker run ... -v /models/qwen3.5-35b:/model avarok/atlas-gb10:latest \
-     serve --model-from-path /model --speculative --num-drafts 1
+     serve --model-from-path /model --num-drafts 1
    ```
 2. **High-speed swap silently does nothing / permission errors.** `io_uring`
    needs relaxed container security. Add **`--security-opt seccomp=unconfined
    --ulimit memlock=-1`** to the `docker run` (this is required for
    `--high-speed-swap`, and is easy to miss — it's not in `DEPLOYMENT.md §3`).
 3. **EP=2 crashes with an SSM intermediate-buffer error.** Rank 0 and rank 1 must
-   launch with **identical** `--speculative` / `--mtp-quantization` / `--num-drafts`
+   launch with **identical** kernel targets (MODEL.toml `speculative`) and `--mtp-quantization` / `--num-drafts`
    flags — otherwise rank 0's verify lands on a layer rank 1 never allocated for.
    `scripts/start-ep2.sh` mirrors them; if you hand-write two `docker run`s, copy
    the spec flags verbatim. (See §7.)

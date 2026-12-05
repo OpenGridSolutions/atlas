@@ -16,7 +16,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.88 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4
 ```
 
@@ -25,7 +24,7 @@ What's happening:
 - The container binds the host's network (`--network host`) so port `8888` is reachable on the host directly. `--gpus all` grants the GB10, `--ipc=host` enables shared memory for larger KV buffers.
 - `serve <model-id>` selects the model; the binary auto-detects `model_type` from `config.json` and picks the matching kernel target.
 - `--kv-cache-dtype nvfp4` keeps the KV cache in 4-bit E2M1 — halves memory vs FP8, with no measurable coherence loss for Qwen3.5.
-- `--speculative --mtp-quantization nvfp4` turns on Multi-Token Prediction speculative decoding with the NVFP4 MTP head that ships in the checkpoint. This is the change that takes throughput from ~70 tok/s to ~131 tok/s.
+- `--mtp-quantization nvfp4` selects the NVFP4 MTP head for Multi-Token Prediction speculative decoding, which runs when the model's MODEL.toml `[behavior] speculative` releases it, with the NVFP4 MTP head that ships in the checkpoint. This is the change that takes throughput from ~70 tok/s to ~131 tok/s.
 - `--scheduling-policy slai` enables SLO-aware scheduling — prioritises decode steps approaching their TBT deadline.
 
 First start-up takes **2–5 minutes**: the loader reads 15–40 GB of safetensors through the `O_DIRECT` fast path, CUDA graphs are captured for every batch size, and the HTTP server binds. Watch the log:

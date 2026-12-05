@@ -25,9 +25,9 @@
 # per rank) and causes a silent exit in `build_model`; see
 # docs/EP2-TROUBLESHOOTING.md#5.
 #
-# For MiniMax M2.x checkpoints: do NOT pass --speculative. The loader's
-# per-module MTP extraction is still a TODO; the Atlas pre-flight will
-# bail with a clear error, but easier to drop the flag up-front.
+# Speculative decoding (MTP) is released per model in its MODEL.toml
+# (`[behavior] speculative`), on both ranks alike; MiniMax M2.x does not
+# release it (its per-module MTP extraction is still a TODO).
 # See docs/EP2-TROUBLESHOOTING.md#2.
 
 set -euo pipefail
@@ -121,7 +121,6 @@ sudo docker run -d \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
     --kv-cache-dtype nvfp4 \
     --enable-prefix-caching \
-    --speculative \
     --mtp-quantization "$MTP_QUANT"
 
 # Start rank 1 (worker) — EP worker loop only
@@ -146,7 +145,6 @@ ssh "$WORKER_IP" "sudo docker run -d \
     --gpu-memory-utilization $GPU_MEM_UTIL \
     --kv-cache-dtype nvfp4 \
     --enable-prefix-caching \
-    --speculative \
     --mtp-quantization "$MTP_QUANT""
 
 echo ""

@@ -2,11 +2,11 @@
 """Atlas model test suite.
 
 Usage:
-  python3 run_tests.py <model_id> <port> [--long-context] [--speculative] [extra_args...]
+  python3 run_tests.py <model_id> <port> [--long-context] [extra_args...]
 
 Flags:
   --long-context   Run NIAH (needle-in-a-haystack) tests at 4K-64K context
-  --speculative    Enable MTP speculative decoding
+  (MTP speculative decoding is released per model in MODEL.toml.)
   Other args are passed directly to the Atlas server CLI.
 """
 import sys, json, time, subprocess, re, signal, urllib.request

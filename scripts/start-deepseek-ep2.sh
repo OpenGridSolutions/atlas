@@ -35,7 +35,7 @@ EP_SIZE="${EP_SIZE:-2}"
 EXTRA_FLAGS="${EXTRA_FLAGS:-}"
 
 # DeepSeek-V4 has no MTP weights in the public checkpoint, so
-# --speculative is OFF on both ranks.
+# MTP is off on both ranks (not released in the MODEL.toml).
 
 echo "=== Atlas DeepSeek-V4-Flash EP=2 bring-up (RDMA-enabled) ==="
 echo "Model:   $MODEL"

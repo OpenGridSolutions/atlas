@@ -162,7 +162,7 @@ Einzelheiten der Planung (`plan_chunk`):
 Stehen mehrere Prefills an, während Sessions generieren, wird der älteste
 zuerst fertig eingelesen; die anderen warten.
 
-Mit `--speculative`/MTP gibt es keinen gemeinsamen Durchlauf. Die Stücke
+Mit MTP (`speculative` in `MODEL.toml`) gibt es keinen gemeinsamen Durchlauf. Die Stücke
 laufen dann alle über den normalen Pfad, Stückgröße und Zeitkonto gelten
 trotzdem.
 

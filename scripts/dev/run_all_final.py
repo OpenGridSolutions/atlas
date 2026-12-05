@@ -99,8 +99,8 @@ def test_model(port, is_mistral=False):
 # ═══════════════════════════════════════════════════════════════
 MODELS = [
     # (model, extra_args, node, short_name)
-    ("Sehyo/Qwen3.5-35B-A3B-NVFP4", "--speculative --scheduling-policy slai --max-batch-size 16", "dgx1", "35B+MTP"),
-    ("nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4", "--speculative", "dgx2", "80B+MTP"),
+    ("Sehyo/Qwen3.5-35B-A3B-NVFP4", "--scheduling-policy slai --max-batch-size 16", "dgx1", "35B+MTP"),
+    ("nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4", "", "dgx2", "80B+MTP"),
     ("Sehyo/Qwen3.5-122B-A10B-NVFP4", "", "dgx1", "122B"),
     ("nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4", "", "dgx2", "Nano 30B"),
     ("nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4", "", "dgx1", "Super 120B"),

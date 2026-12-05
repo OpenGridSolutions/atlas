@@ -32,7 +32,7 @@ echo "[$TAG] starting server (MODE=$MODE) ..."
 nohup "$SPARK" serve "$MODEL" \
   --port "$PORT" \
   --max-seq-len 16384 \
-  --speculative --force-speculative \
+  --force-speculative \
   --mtp-quantization bf16 \
   > "$LOG" 2>&1 &
 SRV=$!

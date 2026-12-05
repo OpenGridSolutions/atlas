@@ -86,8 +86,8 @@ Entschieden am 2026-11-11:
 2. **csf-Skalen bleiben komprimiert im Speicher.** Je Schritt werden nur die
    Skalen der gerouteten Experten in einen festen Arbeitspuffer entpackt.
 
-Offen: `[serving].sessions` (nach der ersten Messung), `--speculative`
-(nach PR 6).
+Offen: `[serving].sessions` (nach der ersten Messung), MTP-Freigabe in
+`MODEL.toml` (`speculative`, nach PR 6).
 
 ### Abgleich mit der Modellkarte und den Erfahrungsberichten (2026-11-11)
 

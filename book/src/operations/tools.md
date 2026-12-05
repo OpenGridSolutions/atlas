@@ -219,7 +219,7 @@ Minimum Atlas config for running Claude Code, OpenCode, Cline, or nanobot:
 - `--max-seq-len 16384` or higher (agents regularly exceed 4k).
 - `--enable-prefix-caching` (massive TTFT win on tool schemas).
 - `--scheduling-policy slai` (keeps streaming smooth).
-- `--speculative --mtp-quantization nvfp4` if the model supports it (agents are 50%+ tool calls; MTP + constrained decoding = +37% throughput).
+- MTP (the model's MODEL.toml `[behavior] speculative`, with `--mtp-quantization nvfp4`) if the model supports it (agents are 50%+ tool calls; MTP + constrained decoding = +37% throughput).
 - `--auto-compact 0.85` so long agent sessions don't crash into the seq-len wall.
 
 ## Files to read

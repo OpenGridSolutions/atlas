@@ -43,8 +43,8 @@ NCCL_ENV = {
 # Models to test (model_id, extra_args, node)
 SINGLE_GPU_MODELS = [
     # Pair 1: dgx1 + dgx2 in parallel
-    ("Sehyo/Qwen3.5-35B-A3B-NVFP4", "--speculative", "dgx1"),
-    ("nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4", "--speculative", "dgx2"),
+    ("Sehyo/Qwen3.5-35B-A3B-NVFP4", "", "dgx1"),
+    ("nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4", "", "dgx2"),
     # Pair 2
     ("Sehyo/Qwen3.5-122B-A10B-NVFP4", "", "dgx1"),
     ("nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4", "", "dgx2"),

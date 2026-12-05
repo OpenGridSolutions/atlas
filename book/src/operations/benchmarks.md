@@ -38,7 +38,7 @@ sudo docker run -d --name atlas-35b \
   serve Sehyo/Qwen3.5-35B-A3B-NVFP4 \
     --max-seq-len 8192 --kv-cache-dtype nvfp4 \
     --scheduling-policy slai \
-    --speculative --mtp-quantization nvfp4
+    --mtp-quantization nvfp4
 ```
 
 Wait for `listening`. Then:

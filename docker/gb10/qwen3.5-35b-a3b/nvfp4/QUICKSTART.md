@@ -30,7 +30,7 @@ docker run --gpus all --ipc=host -p 8888:8888 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   avarok/atlas-qwen3.5-35b-a3b-alpha \
   serve Kbenkhaled/Qwen3.5-35B-A3B-NVFP4 \
-  --speculative --kv-cache-dtype nvfp4 --mtp-quantization nvfp4 \
+  --kv-cache-dtype nvfp4 --mtp-quantization nvfp4 \
   --scheduling-policy slai --max-seq-len 131072
 ```
 
@@ -48,7 +48,7 @@ curl http://localhost:8888/v1/chat/completions \
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--speculative` | off | Enable MTP speculative decoding (+27% throughput) |
+| (MODEL.toml) | off | MTP speculative decoding, released per model with MODEL.toml `[behavior] speculative` (+27% throughput) |
 | `--kv-cache-dtype` | `fp8` | KV cache format (`fp8`, `nvfp4`, `bf16`) |
 | `--mtp-quantization` | `bf16` | MTP head quantization (`nvfp4` saves memory) |
 | `--scheduling-policy` | `fifo` | Scheduler (`fifo` or `slai` for SLO-aware) |

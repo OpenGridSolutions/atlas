@@ -59,12 +59,12 @@ This is the most portable approach — mount the model directory and pass the pa
 # 80B with speculative decoding (~106 tok/s counting, ~99 tok/s diverse)
 docker run --gpus all --ipc=host -p 8888:8888 \
   -v /models/qwen3-next-80b:/model \
-  atlas-80b serve --model-from-path /model --speculative --num-drafts 1
+  atlas-80b serve --model-from-path /model --num-drafts 1
 
 # 35B with speculative decoding (~131 tok/s counting, ~127 tok/s diverse)
 docker run --gpus all --ipc=host -p 8888:8888 \
   -v /models/qwen3.5-35b:/model \
-  atlas-35b serve --model-from-path /model --speculative --num-drafts 1
+  atlas-35b serve --model-from-path /model --num-drafts 1
 ```
 
 ### Non-speculative mode
@@ -88,7 +88,7 @@ If you use the default HuggingFace cache (`~/.cache/huggingface/`), mount it and
 ```bash
 docker run --gpus all --ipc=host -p 8888:8888 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
-  atlas-80b serve nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4 --speculative --num-drafts 1
+  atlas-80b serve nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4 --num-drafts 1
 ```
 
 > **Note:** The 35B model's `extra_weights.safetensors` is a symlink that may break with HF cache mounts. Use `--local-dir` download or `--model-from-path` instead.
@@ -129,7 +129,7 @@ curl http://localhost:8888/v1/chat/completions \
 | `--port` | `8888` | HTTP listening port |
 | `--max-seq-len` | `4096` | Maximum sequence length (tokens) |
 | `--gpu-memory-utilization` | `0.90` | GPU memory fraction (0.0-1.0) |
-| `--speculative` | `false` | Enable MTP speculative decoding |
+| (MODEL.toml) | `false` | MTP speculative decoding, released per model with MODEL.toml `[behavior] speculative` |
 | `--num-drafts` | `1` | Draft tokens per speculative step |
 | `--max-batch-size` | `8` | Max concurrent sequences per decode step |
 | `--kv-cache-dtype` | `fp8` | KV cache precision (`fp8` or `bf16`) |

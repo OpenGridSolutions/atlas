@@ -84,7 +84,7 @@ The bandwidth pressure is all in the dispatch + gather, which is why RoCEv2 with
 
 ## The critical MTP-flag symmetry rule
 
-A subtle footgun: when the head (rank 0) runs with `--speculative --mtp-quantization nvfp4 --num-drafts N`, the worker **must** be started with the same flags. If not, the MTP verify command from the head lands in the worker's SSM layer without intermediate buffers allocated and you get an SSM intermediate-buffer error. `scripts/start-ep2.sh` handles this; a manual two-command launch does not, and it has bit multiple contributors. See the [Multi-GPU chapter](../operations/multi-gpu.md).
+A subtle footgun: when the head (rank 0) runs MTP (the model's MODEL.toml `[behavior] speculative`) with `--mtp-quantization nvfp4 --num-drafts N`, the worker **must** be started with the same kernel target and flags. If not, the MTP verify command from the head lands in the worker's SSM layer without intermediate buffers allocated and you get an SSM intermediate-buffer error. `scripts/start-ep2.sh` handles this; a manual two-command launch does not, and it has bit multiple contributors. See the [Multi-GPU chapter](../operations/multi-gpu.md).
 
 ## NCCL safety in tests
 

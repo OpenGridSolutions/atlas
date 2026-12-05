@@ -2,7 +2,7 @@
 # Single-node MiniMax M2 bring-up on GB10.
 #
 # MiniMax doesn't ship MTP weights in the public checkpoint (confirmed on
-# MiniMax-M2 and MiniMax-M2.7), so --speculative is OFF. --kv-cache-dtype
+# MiniMax-M2 and MiniMax-M2.7), so MTP is off (not released in its MODEL.toml). --kv-cache-dtype
 # bf16 for bring-up coherence; can flip to fp8 or nvfp4 once we're sure
 # attention is numerically clean end-to-end.
 set -euo pipefail

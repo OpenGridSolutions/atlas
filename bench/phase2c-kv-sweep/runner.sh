@@ -47,7 +47,7 @@ sudo docker run -d --name atlas-qwen \
     --kv-high-precision-layers "$KV_HP" \
     --fp8-kv-calibration-tokens "$KV_CALIB" \
     --scheduling-policy slai --enable-prefix-caching \
-    --speculative --mtp-quantization bf16 \
+    --mtp-quantization bf16 \
     --dump "$OUT_DIR/dump.jsonl" \
     >/dev/null 2>&1
 

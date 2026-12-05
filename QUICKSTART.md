@@ -194,7 +194,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.88 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4
 ```
 
@@ -217,7 +216,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.88 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4
 ```
 
@@ -267,7 +265,7 @@ Expert Parallelism across two GB10 nodes connected via InfiniBand RoCE.
 128 experts per node, NCCL all-reduce between ranks.
 
 > **⚠ Critical EP=2 constraint:** the worker (rank > 0) **must** be started
-> with the same `--speculative --mtp-quantization <value> --num-drafts <N>`
+> with the same `--mtp-quantization <value> --num-drafts <N>` (speculative decoding itself comes from the model's MODEL.toml `[behavior] speculative`)
 > flags as the head, otherwise the head's MTP verify command will land in
 > the worker's SSM layer with no intermediate buffers allocated and you'll
 > see an SSM intermediate-buffer error. The commands below mirror the flags
@@ -293,7 +291,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.70 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4
 ```
 
@@ -313,7 +310,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.70 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4
 ```
 
@@ -445,7 +441,6 @@ sudo docker run -d \
     --kv-cache-dtype nvfp4 \
     --gpu-memory-utilization 0.88 \
     --scheduling-policy slai \
-    --speculative \
     --mtp-quantization nvfp4 \
     --tool-call-parser hermes
 ```

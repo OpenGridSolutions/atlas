@@ -197,7 +197,7 @@ run_ep2_model() {
       --gpu-memory-utilization 0.70 \
       --max-seq-len 4096 \
       --scheduling-policy slai \
-      --speculative --mtp-quantization nvfp4
+      --mtp-quantization nvfp4
 
   # Start rank 1 (worker)
   ssh "$worker_ip" "sudo docker run -d \
@@ -223,7 +223,7 @@ run_ep2_model() {
       --kv-cache-dtype nvfp4 \
       --gpu-memory-utilization 0.70 \
       --max-seq-len 4096 \
-      --speculative --mtp-quantization nvfp4"
+      --mtp-quantization nvfp4"
 
   local coherence_out bench_out
   if wait_server "$url" "$label"; then
@@ -309,7 +309,6 @@ run_model \
   "Kbenkhaled/Qwen3.5-35B-A3B-NVFP4" \
   "NVFP4 KV cache, max-seq-len=8192, speculative MTP K=2" \
   --max-seq-len 8192 \
-  --speculative \
   --mtp-quantization nvfp4
 
 # ── 4. Qwen3-Next-80B ────────────────────────────────────────────────────────
@@ -318,7 +317,6 @@ run_model \
   "nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4" \
   "NVFP4 KV cache, max-seq-len=8192, speculative MTP K=2" \
   --max-seq-len 8192 \
-  --speculative \
   --mtp-quantization nvfp4
 
 # ── 5. Nemotron-H 30B ────────────────────────────────────────────────────────

@@ -86,7 +86,7 @@ What the launcher does:
 
 ### Critical: MTP / DFlash flag symmetry
 
-**Rank 0 and rank 1 must launch with the same `--speculative` / `--mtp-quantization` / `--num-drafts` flags.** Otherwise rank 0's verify
+**Rank 0 and rank 1 must launch with the same kernel target (its MODEL.toml decides MTP) and the same `--mtp-quantization` / `--num-drafts` flags.** Otherwise rank 0's verify
 command lands on a layer rank 1 didn't allocate intermediate buffers
 for, and you get an SSM intermediate-buffer error.
 

@@ -129,7 +129,7 @@ BF16-Aktivierungen** (wie bei Flash-Next); `input_scale` wird nicht geladen.
   `sessions = 4` (kleinste Zahl, die das Deployment mit `--max-batch-size 4`
   annimmt); gemessen passt das native Fenster 5,11× in den Pool (§5d), jede
   Session bekommt die vollen 1 048 576 Tokens.
-- `default_num_drafts = 3` (MTP, nur mit `--speculative`), §5f.
+- `speculative = true`, `default_num_drafts = 3` (MTP, vom Betreiber je Modell freigegeben; es gibt keinen globalen Schalter mehr), §5f.
 - `suppress_cjk_tokens = true`, §5g.
 - `max_thinking_budget = 16384`.
 
@@ -439,7 +439,7 @@ der letzten Schicht, vor dem Endmischer) und das Token an p + 1; Position des
 Paares = p (wie vLLM). Die Experten (BF16 im Checkpoint, 1,5 GiB) werden beim
 Laden nach NVFP4 quantisiert (≈ 0,45 GiB); das betrifft nur die
 Entwurfsqualität, nicht die Ausgabe. Alle `mtp.*`-Tensoren bleiben auf der
-Platte und werden nur mit `--speculative` gelesen; Arena und Snapshot ändern
+Platte und werden nur gelesen, wenn `MODEL.toml` MTP freigibt (`speculative`); Arena und Snapshot ändern
 sich nicht.
 
 **KV des Kopfes.** Eine zusätzliche Attention-Ebene im gemeinsamen KV-Cache
@@ -459,7 +459,7 @@ GDN-Zwischenzustände mehr (die Familie nutzt sie nicht).
 **Einstellungen.** `MODEL.toml` `default_num_drafts = 3`; gilt je Modell,
 auch nach einem Modellwechsel (der Scheduler übernimmt MTP-Schalter,
 Entwurfszahl und Durchsatz-Gate jetzt je Modell; bisher galten die Werte des
-Boot-Modells). Spekuliert wird nur mit `--speculative` und nur, solange eine
+Boot-Modells). Spekuliert wird nur bei Freigabe in `MODEL.toml` (`speculative`) und nur, solange eine
 Sitzung aktiv ist; das Durchsatz-Gate (`mtp_gate`) schaltet MTP ab, wenn der
 Prüflauf mehr kostet, als die Entwürfe sparen.
 

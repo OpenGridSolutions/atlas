@@ -134,7 +134,7 @@ ROUNDS: List[List[tuple]] = [
     ],
     # Round 6: Mistral-Small-4 (worker) — Coder-Next FP8 has NO MTP head
     # weights in its checkpoint (verified: 0 mtp-* keys in the safetensors
-    # index), so `--speculative` silently falls back to single-token decode
+    # index), so MTP silently falls back to single-token decode
     # and the "+MTP" variant produces the same throughput as baseline.
     # Dropped to avoid reporting a spurious +0% MTP row in the final table.
     [
@@ -303,7 +303,8 @@ def build_serve_cmd(spec: TestSpec, port: int) -> str:
         # Do not force --num-drafts: CLI default is 1 (K=2), and MODEL.toml
         # [behavior].default_num_drafts may override it per model. Benchmarks
         # show K=2 beats K=3 on MoE models like Qwen3.5-35B by ~43%.
-        args += ["--speculative"]
+        # MTP itself runs when the model's MODEL.toml releases it
+        # (`[behavior] speculative`); there is no CLI flag.
         mtp_q = "fp8" if spec.quant == "fp8" else "nvfp4"
         args += ["--mtp-quantization", mtp_q]
     args += spec.extra_args
@@ -568,7 +569,7 @@ def build_ep2_serve_cmd(spec: TestSpec, rank: int) -> str:
         args += ["--kv-cache-dtype", spec.kv_dtype]
     if spec.mtp:
         # Do not force --num-drafts: use CLI default (1) or MODEL.toml default.
-        args += ["--speculative"]
+        # MTP runs when the model's MODEL.toml releases it (`speculative`).
         mtp_q = "fp8" if spec.quant == "fp8" else "nvfp4"
         args += ["--mtp-quantization", mtp_q]
     has_max_seq = any(a == "--max-seq-len" for a in spec.extra_args)

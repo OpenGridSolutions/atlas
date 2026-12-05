@@ -109,7 +109,7 @@ Implement `DraftProposer` for `DeepseekV4MtpHead`:
 
 ## Verification plan (once model local + GPU free)
 
-1. **Load:** server starts with `--speculative`, logs the V4 MTP module loaded (1575 tensors), no missing keys.
+1. **Load:** server starts with `speculative = true` in the model's MODEL.toml, logs the V4 MTP module loaded (1575 tensors), no missing keys.
 2. **Numerical:** per-layer cosine of the MTP body vs. a main-layer forward on the same input (the combiner +
    shared layer kernels are reused, so the body must match main-layer numerics within fp8 noise).
 3. **Acceptance:** measure draft accept rate on coherent prose. DeepSeek-trained MTP heads typically hit

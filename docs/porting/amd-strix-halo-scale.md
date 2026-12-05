@@ -316,8 +316,8 @@ Restoring 16384 ctx needs the arena/graph accounting work noted in §4.
 `MODEL.toml mtp_layers` is **dead config** (read by no Rust code). Native MTP
 loads automatically when the HF checkpoint has the head
 (`config.mtp_num_hidden_layers>0`, true for Qwen3.6-27B-FP8) but only
-**activates with the `--speculative` serve flag** (`--num-drafts 1` = K=2).
-Keep `--speculative` **off on Strix until MTP is validated on a known-good
+**activates when the model's MODEL.toml `[behavior] speculative` releases it** (`--num-drafts 1` = K=2).
+Keep MTP (`speculative` in MODEL.toml) **off on Strix until MTP is validated on a known-good
 CUDA box** (the MTP head itself uses FP8 e4m3 projections → also needs the §4
 `#ifdef`).
 
@@ -330,7 +330,7 @@ CUDA box** (the MTP head itself uses FP8 e4m3 projections → also needs the §4
 3. `cargo build` (strix target) exits 0.
 4. Non-spec correctness vs the GB10 baseline (greedy/temp 0) —
    `bench/qwen36_correctness.py`, `tests/single_gpu_suite.py`.
-5. MTP (`--speculative`) only after a GB10 validation confirms parity.
+5. MTP (MODEL.toml `speculative`) only after a GB10 validation confirms parity.
 6. TTFT/decode tok/s vs GB10 — `bench/qwen36_ttft.py`.
 
 ---

@@ -56,7 +56,7 @@ See [FP8](../deep-dives/fp8.md) and [NVFP4](../deep-dives/nvfp4.md) for the trad
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--speculative` | off | Enable MTP — requires MTP weights in checkpoint |
+| (MODEL.toml) | off | MTP is released per model with MODEL.toml `[behavior] speculative` — requires MTP weights in the checkpoint; no CLI flag |
 | `--num-drafts` | `1` | Draft tokens per verify (K = num_drafts + 1); default per-model from `MODEL.toml` |
 | `--mtp-quantization` | `nvfp4` | Must match main-model checkpoint (`nvfp4`, `fp8`, `bf16`) |
 | `--mtp-vocab` | `0` | Limit MTP LM head to top-N tokens (0 = full vocab) |
@@ -159,7 +159,7 @@ serve Sehyo/Qwen3.5-35B-A3B-NVFP4 \
   --scheduling-policy slai \
   --tbt-deadline-ms 100 \
   --enable-prefix-caching \
-  --speculative --mtp-quantization nvfp4 \
+  --mtp-quantization nvfp4 \
   --auto-compact 0.85 \
   --adaptive-sampling
 ```

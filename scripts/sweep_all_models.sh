@@ -126,7 +126,7 @@ run_batch \
 
 echo "Batch 2: Qwen3.5-35B MTP (node1) + Gemma 31B (node2)"
 run_batch \
-    "qwen35-35b-mtp" "Sehyo/Qwen3.5-35B-A3B-NVFP4" "--kv-cache-dtype fp8 --speculative --mtp-quantization nvfp4" \
+    "qwen35-35b-mtp" "Sehyo/Qwen3.5-35B-A3B-NVFP4" "--kv-cache-dtype fp8 --mtp-quantization nvfp4" \
     "gemma-31b" "nvidia/Gemma-4-31B-IT-NVFP4" "--kv-cache-dtype fp8 --max-batch-size 2"
 
 echo "Batch 3: Gemma 26B MoE (node1) + Qwen3.5-27B (node2)"

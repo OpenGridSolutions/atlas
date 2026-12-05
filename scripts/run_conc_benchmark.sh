@@ -147,7 +147,7 @@ run_model "VL-30B" \
 run_model "35B-MoE" \
     "Kbenkhaled/Qwen3.5-35B-A3B-NVFP4" \
     "atlas-bench" \
-    "--speculative --mtp-quantization nvfp4" \
+    "--mtp-quantization nvfp4" \
     "$ISLS_FULL" \
     "$CONCS_FULL" \
     16 \
@@ -157,7 +157,7 @@ run_model "35B-MoE" \
 run_model "80B-MoE" \
     "nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4" \
     "atlas-bench" \
-    "--speculative --mtp-quantization nvfp4" \
+    "--mtp-quantization nvfp4" \
     "$ISLS_FULL" \
     "$CONCS_FULL" \
     16 \
