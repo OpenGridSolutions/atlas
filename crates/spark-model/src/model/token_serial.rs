@@ -340,6 +340,9 @@ impl TransformerModel {
             at += n;
         }
         seq.kv_valid_tokens = seq.kv_valid_tokens.max(start + len);
+        if end == tokens.len() {
+            self.serial_cache_prompt(tokens, seq);
+        }
         Ok(self.decode_logits_ptr())
     }
 

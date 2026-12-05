@@ -61,9 +61,10 @@ impl TransformerModel {
             }
         }
         seq.disk_block_ids.truncate(keep / bs);
+        // `cached_prefix_tokens` stays what the lookup matched: the cache
+        // nodes the sequence holds references on (balanced by `release`).
         seq.marconi_skip_to = keep;
         seq.marconi_exact_snap = None;
-        seq.cached_prefix_tokens = keep;
         seq.tokens.clear();
         seq.tokens.extend_from_slice(&tokens[..keep]);
         seq.seq_len = keep;
@@ -76,6 +77,24 @@ impl TransformerModel {
             );
         }
         Ok(keep)
+    }
+
+    /// Registers the prompt's blocks in the prefix cache once the prompt is
+    /// computed, as the chunked prefill of the other families does. Without
+    /// it the nodes the checkpoints created lose their last reference when
+    /// the sequence is released and no later prompt matches them.
+    pub(super) fn serial_cache_prompt(&self, tokens: &[u32], seq: &mut SequenceState) {
+        if !self.prefix_cache.is_active() || !seq.block_keys.is_cacheable() {
+            return;
+        }
+        let keys = seq.block_keys.view(tokens, tokens.len());
+        let acquired = self.prefix_cache.insert(
+            &keys,
+            &seq.block_table,
+            &seq.disk_block_ids,
+            seq.cached_prefix_tokens,
+        );
+        super::block_mgmt::cache_acquires_disk_refs(&acquired);
     }
 
     /// State checkpoint after the chunk `[at, at + n)` when it ends on a
