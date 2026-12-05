@@ -33,6 +33,8 @@ pub(crate) mod impl_b1;
 pub(crate) mod impl_b2;
 pub(crate) mod impl_b3;
 pub(crate) mod serial_spec;
+#[cfg(test)]
+mod serial_spec_tests;
 pub(crate) mod ssm_pool;
 pub(crate) mod ssm_snapshot;
 pub(crate) mod token_serial;

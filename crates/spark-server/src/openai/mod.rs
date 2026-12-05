@@ -5,6 +5,8 @@
 mod annotations;
 mod chat_message;
 mod chat_request;
+#[cfg(test)]
+mod chat_request_alias_tests;
 mod chat_response;
 mod completions;
 pub mod embeddings;
