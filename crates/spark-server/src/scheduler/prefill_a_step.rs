@@ -360,6 +360,9 @@ pub fn start_chunked_prefill(
         });
 
         let spontaneous_think = !req_enable_thinking && think_start_token == Some(first);
+        // The template seeds `<think>`; a model that skips its reasoning
+        // closes it with the very first token (Qwen4 at lower efforts).
+        let first_closes_think = req_enable_thinking && think_end_token == Some(first);
         let first_logprobs = (!spontaneous_think && !eos_tokens.contains(&first))
             .then(|| first_token_logprobs(model, logits, first, eos_tokens, req_top_logprobs))
             .flatten();
@@ -495,8 +498,9 @@ pub fn start_chunked_prefill(
                 dry_sequence_breakers: Vec::new(),
                 logit_bias: logit_bias.clone(),
                 pending_drafts: Vec::new(),
-                inside_thinking: spontaneous_think
-                    || (req_enable_thinking && think_end_token.is_some()),
+                inside_thinking: (spontaneous_think
+                    || (req_enable_thinking && think_end_token.is_some()))
+                    && !first_closes_think,
                 enable_thinking: req_enable_thinking,
                 thinking_budget: if spontaneous_think {
                     Some(spontaneous_think_budget)
@@ -517,9 +521,9 @@ pub fn start_chunked_prefill(
                 think_ended: if spontaneous_think {
                     false
                 } else {
-                    !req_enable_thinking && think_end_token.is_some()
+                    (!req_enable_thinking && think_end_token.is_some()) || first_closes_think
                 },
-                think_just_ended: false,
+                think_just_ended: first_closes_think,
                 think_skip_count: 0,
                 require_tool_call: use_legacy_tool_call,
                 tool_request,

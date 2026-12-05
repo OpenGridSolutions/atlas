@@ -107,6 +107,9 @@ fn build_active_seq_from_prefill(
     ssm_ring_capacity: usize,
 ) -> ActiveSeq {
     let temperature = p.temperature;
+    // See prefill_a_step: `</think>` as the first token ends the thinking.
+    let first_closes_think =
+        !immediate_finish && p.enable_thinking && think_end_token == Some(first);
     // F4: sticky tool-request flag — grammar attached OR legacy tool path.
     // Computed before `p.grammar_state` is moved into the struct below.
     let tool_request = p.grammar_state.is_some() || use_legacy_tool_call;
@@ -149,7 +152,8 @@ fn build_active_seq_from_prefill(
         inside_thinking: if immediate_finish {
             p.enable_thinking && think_end_token.is_some()
         } else {
-            spontaneous_think || (p.enable_thinking && think_end_token.is_some())
+            (spontaneous_think || (p.enable_thinking && think_end_token.is_some()))
+                && !first_closes_think
         },
         enable_thinking: p.enable_thinking,
         thinking_budget: if !immediate_finish && spontaneous_think {
@@ -174,9 +178,9 @@ fn build_active_seq_from_prefill(
         think_ended: if !immediate_finish && spontaneous_think {
             false
         } else {
-            !p.enable_thinking && think_end_token.is_some()
+            (!p.enable_thinking && think_end_token.is_some()) || first_closes_think
         },
-        think_just_ended: false,
+        think_just_ended: first_closes_think,
         think_skip_count: 0,
         require_tool_call: use_legacy_tool_call,
         tool_request,

@@ -199,6 +199,8 @@ pub fn prefill_request(
     // Spontaneous <think>: if the first token is <think> and thinking was not
     // requested, suppress it and enter thinking mode on the ActiveSeq.
     let spontaneous_think = !req_enable_thinking && think_start_token == Some(first);
+    // See prefill_a_step: `</think>` as the first token ends the thinking.
+    let first_closes_think = req_enable_thinking && think_end_token == Some(first);
     let first_logprobs =
         first_logprobs.filter(|_| !spontaneous_think && !eos_tokens.contains(&first));
     if !spontaneous_think
@@ -336,7 +338,8 @@ pub fn prefill_request(
         dry_sequence_breakers: Vec::new(),
         logit_bias,
         pending_drafts: Vec::new(),
-        inside_thinking: spontaneous_think || (req_enable_thinking && think_end_token.is_some()),
+        inside_thinking: (spontaneous_think || (req_enable_thinking && think_end_token.is_some()))
+            && !first_closes_think,
         enable_thinking: req_enable_thinking,
         thinking_budget: if spontaneous_think {
             Some(spontaneous_think_budget)
@@ -357,9 +360,9 @@ pub fn prefill_request(
         think_ended: if spontaneous_think {
             false
         } else {
-            !req_enable_thinking && think_end_token.is_some()
+            (!req_enable_thinking && think_end_token.is_some()) || first_closes_think
         },
-        think_just_ended: false,
+        think_just_ended: first_closes_think,
         think_skip_count: 0,
         require_tool_call: use_legacy_tool_call,
         tool_request,
