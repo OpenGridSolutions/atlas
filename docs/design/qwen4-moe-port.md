@@ -1,9 +1,10 @@
 # Qwen4-35B-A3B (`qwen4_moe`) in Atlas
 
 Stand: 2026-12-05 — Text läuft am Server: Volltest bestanden, Messwerte in
-§5d. `/v1/models`-Vertrag umgesetzt (§5a). MTP geschrieben und ohne Modell
-getestet, Prüfung am Server offen (§5f). Offen: Vision, Prefill über 2051
-Token, Schwächen aus §6. Ziel-Checkpoint:
+§5d. `/v1/models`-Vertrag umgesetzt (§5a). MTP am Server geprüft
+(Ausgabe gleich Dekodieren, 1,3–2,2×, §5f). Bildeingabe, gruppierte
+Blockauswahl im Prefill über 2051 Token und die CJK-Sperre sind geschrieben,
+die Prüfung am Server steht aus (§5g). Offen: Schwächen aus §6. Ziel-Checkpoint:
 `RadixArk/Qwen4-35B-A3B-NVFP4` (Revision `7d83fac3`, 11 Shards, 43,6 GiB,
 124 267 Tensoren). Basismodell: `Qwen/Qwen4-35B-A3B` (Apache-2.0).
 
@@ -122,12 +123,14 @@ BF16-Aktivierungen** (wie bei Flash-Next); `input_scale` wird nicht geladen.
 - Sampling nach der Karte des Basismodells: Denken 1,0 / 0,95 / 20;
   ohne Denken 0,7 / 0,80 / 20 mit `presence_penalty` 1,5.
 - Denken an, Stufe `high` ohne Angabe; `preserve_thinking` wie im Template.
-- KV-Cache BF16 (die Attention-Kernel der Familie lesen nur BF16).
+- KV-Cache NVFP4, die Rand-Schichten BF16 (`default_kv_dtype = "nvfp4"`,
+  Deployment `--kv-high-precision-layers 3`; §5b).
 - Kontextfenster: nativ 1 048 576, der Server deckelt jede Session dort.
   `sessions = 4` (kleinste Zahl, die das Deployment mit `--max-batch-size 4`
-  annimmt). Mit BF16-KV ergibt das gerechnet ≈ 880 000 Tokens je Session;
-  volle 1 048 576 × 4 brauchen FP8-KV (§6 Nr. 5) oder die schlankere
-  Index-Ebene (§6 Nr. 4).
+  annimmt); gemessen passt das native Fenster 5,11× in den Pool (§5d), jede
+  Session bekommt die vollen 1 048 576 Tokens.
+- `default_num_drafts = 3` (MTP, nur mit `--speculative`), §5f.
+- `suppress_cjk_tokens = true`, §5g.
 - `max_thinking_budget = 16384`.
 
 ## 5. Schritte
@@ -522,11 +525,74 @@ Behobener Fehler auf dem Weg: der Eingang des nächsten Entwurfs (die Ströme
 der letzten Zeile) wurde gesichert, nachdem der Kopf den gemeinsamen
 Prefill-Puffer überschrieben hatte (1,2 statt 2,1 Token je Schritt).
 
-**Prüfung (nach dem nächsten Neustart, `logs/spec_check.py`):** Logprobs je
-Position mit und ohne Spekulation (nur numerische Abweichung, keine Sprünge),
-Chi²-Test der Antwortanfänge bei Temperatur 1.0, Durchsatz, Annahmequote.
-Ohne Modell geprüft: Kompilieren, Paar-Rechnung und Proposer-Zustand
-(Unit-Tests), Kernel übersetzt (`nvcc -arch=sm_121`).
+
+## 5g. Bildeingabe, langes Prefill, CJK-Sperre (2026-12-05)
+
+Geschrieben ohne Neustart; CPU-Tests grün, GPU-Prüfung beim nächsten
+Neustart (Liste am Ende).
+
+**Prefill über 2051 Token.** Hinter dem Bereich der vollen Attention lief die
+Blockauswahl (Bewertung, Auswahl, Sammeln, Attention) je Token mit je vier
+Kernel-Starts: ≈ 2000 kleine Starts je Attention-Schicht und 512er-Stück,
+das Prefill-Tempo halbierte sich (674 → 336 tok/s, §5d). Die QSA-Kernel
+nehmen jetzt den Index der Abfrage aus `blockIdx.y` und Schrittweiten je
+Abfrage; ein Satz Starts bedient bis zu 32 Abfragen (`qsa_buffers.rs`,
+≈ 170 MiB im Prefill-Arbeitsspeicher). Der Dekodierschritt nutzt denselben
+Code mit einer Abfrage. Jede Abfrage rechnet genau, was sie allein rechnet.
+
+**Bildeingabe.** Der Turm ist der von Qwen3-VL (vLLM baut für die Familie
+`Qwen3_VisionTransformer`): 27 Blöcke, Breite 1152, 2×2-Merger auf 2048,
+kein Deepstack. Das beantwortet die offene Frage aus §7: gleiches Layout wie
+Qwen3.5/3.6, Atlas lädt beide mit demselben Code
+(`weight_loader/qwen3_vl_tower.rs`). Der token-serielle Prefill ersetzt die
+Einbettungen der Bild-Platzhalter (`<|image_pad|>`, 248056) durch die Zeilen
+des Turms, unskaliert, bevor die Schichten sie wie Token-Einbettungen in die
+vier Ströme kopieren. Der k-te Platzhalter des Prompts nimmt Zeile k über den
+ganzen Prompt gezählt, ein Bild darf also über 512er-Stücke reichen.
+Positionen bleiben fortlaufend: vLLM gibt Bild-Tokens auf allen drei
+MRoPE-Achsen dieselbe Position (`get_mrope_input_positions`), das ist 1-D
+RoPE. Die N-Gramm-Schicht hasht die Platzhalter-IDs wie vLLM. Speicher:
+Gewichte 0,85 GiB, Arbeitspuffer des Turms ≈ 0,5 GiB; der KV-Pool wird danach
+bemessen, die 4 Sessions behalten das volle Fenster. Video nicht geprüft.
+Grenze: der Entwurfskopf (MTP) sieht für Bild-Positionen die Einbettung des
+Platzhalters, nicht die Bildzeile; das kostet höchstens Annahmequote im
+Prefill-Anteil, nicht Ausgabequalität.
+
+**CJK-Sperre.** Kein Atlas-Fehler: abwechselnd mit und ohne MTP gemessen
+(`logs/cjk_ab2.py`, 36 + 36 deutsche Antworten ohne Denken) 4 bzw. 2 Treffer,
+über alle Läufe 11 von 76 mit und 2 von 54 ohne MTP (nicht gesichert
+verschieden); der Prüfweg baut die Verteilung wie das Dekodieren (gelesen),
+die Logprob-Gleichheit aus §5f gilt. Vermutlich verstärkt der
+`presence_penalty` 1,5 der Karte (ohne Denken) das Ausweichen auf unbestrafte
+Synonyme („Codebasis … 代码basen“). Messung am Server (`logs/cjk_probe.py`, 20 Prompts je mit
+und ohne Denken, Sampling nach Karte): 8 von 20 deutschen Antworten enthalten
+chinesische Wörter mitten im Satz („überschaubarere 代码basen“,
+„geologischer Zeit尺度“, „Semmelbrösel | 适量“), englisch 1 von 20 (im Denken).
+`[behavior] suppress_cjk_tokens = true` nimmt jedes Token, dessen Text ein
+CJK-Zeichen enthält (Han, Kana, Hangul, Bopomofo, CJK- und vollbreite
+Zeichensetzung; 66 539 von 248 044 Tokens), an jeder Position aus der
+Verteilung, in Antwort und Denken; das Token wird aus dem Rest gezogen, die
+Verhältnisse der übrigen bleiben. Die Maske kommt aus den Bytes der Tokens
+(auch Byte-Stücke, die nur ein CJK-Zeichen beginnen können), gilt in der
+Logits-Pipeline (Dekodieren, Prüflauf), beim ersten Token nach dem Prefill
+und in den GPU-Argmax-Abkürzungen (Rückfall auf den Host-Weg, wenn das
+Argmax gesperrt ist). Bleibt an einer Stelle nichts übrig (eine Grammatik,
+die nur CJK zulässt), bleibt die Stelle ungesperrt. Folge: das Modell kann
+kein Chinesisch, Japanisch oder Koreanisch schreiben, auch nicht auf
+Anfrage; Entscheidung des Betreibers (2026-12-05), fest je Modell.
+
+**Beim nächsten Neustart prüfen:**
+
+- `qwen4_layers_microtest` (Abschnitt mit einem Indexblock Budget: langer
+  Weg gegen Dekodieren), `qwen4_qsa_microtest`, `qwen4_prefill_timing`
+  (neues 512er-Stück hinter 2560 Token); Prefill-Tempo eines Prompts mit
+  ≈ 9000 Token gegen 336 tok/s.
+- Ein beschriebenes Bild; mehrere Bilder in einem Prompt über ein Stück
+  hinaus; `/v1/models` meldet Bild als Eingabe.
+- CJK: `logs/cjk_probe.py` → 0 Treffer; Ladezeile „CJK suppression:
+  66539/…“; Logprob-Gleichheit mit und ohne MTP (`logs/spec_check.py`).
+- Messung über alle 40 Schichten (`qwen4_prefill_timing` mit allen
+  Schichten): Anteile Prefill/Prüflauf/Dekodieren.
 
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
@@ -538,16 +604,16 @@ wenn nicht anders vermerkt.
 |---|---|---|---|
 | 1 | Mehrere Sitzungen werden nacheinander dekodiert, ohne Graph-Replay und mit Umweg der Logits über den Host (`model/trait_impl/decode_a2.rs`, `decode_b.rs`; belegt). | Tempo: bei 4 parallelen Sitzungen geschätzt 2,6× Gesamtdurchsatz mit echtem Stapel, weil nur die gerouteten Experten je Sitzung verschieden sind. | M–L |
 | 2 | Prefill-Stück 512 Zeilen; der gruppierte Experten-GEMM startet ≈ 246 000 Blöcke je Schicht, 7/8 leer, belegte Kacheln zu ≈ 84 % Füllung; Skala wird je Element neu dekodiert (belegt). | Tempo: erklärt ≈ 150 statt > 1500 tok/s. Stück auf 2048, kompakte (Experte, Kachel)-Liste, Skala je K-Schritt einmal. | M |
-| 3 | Kein MTP-Kopf. | Tempo: andere Engines berichten 1,7–2,3×. | L |
+| 3 | Kein MTP-Kopf. **Erledigt** (§5f, Qwen4: 1,3–2,2×). | Tempo: andere Engines berichten 1,7–2,3×. | L |
 | 4 | SSM-Snapshot-Pool wird angelegt, obwohl die Familie ihn nicht nutzt (geschätzt ≈ 6 GiB bei Flash-Next); die Index-Ebene hält die Roh-Keys aller Tokens, gebraucht werden nur die der letzten 4er-Gruppe (≈ 80 % der Ebene; bei Qwen4 ≈ 2,5 GiB je 1M-Session). | Speicher. | S–M |
-| 5 | Nur BF16-KV. | Speicher: FP8 halbiert K/V. Für Qwen4 Voraussetzung für 4 × 1 048 576 Tokens. | M |
+| 5 | Nur BF16-KV. **Erledigt** für Qwen4 (NVFP4-KV, Rand-Schichten BF16; §5b). | Speicher: FP8 halbiert K/V. Für Qwen4 Voraussetzung für 4 × 1 048 576 Tokens. | M |
 | 6 | `lm_head` und Mixer sind die großen BF16-Blöcke je Token (bei Qwen4 dazu die GDN-Projektionen). `--lm-head-dtype fp8` existiert. | Tempo: `lm_head` geschätzt ≈ 10 %, braucht einen Logit-Vergleich. | S |
-| 7 | Hinter 2051 Tokens Blockauswahl je Token im Prefill (4 Starts je Token und Attention-Schicht). | Tempo, sobald 2 behoben ist; entscheidend für lange Kontexte. | M–L |
+| 7 | Hinter 2051 Tokens Blockauswahl je Token im Prefill (4 Starts je Token und Attention-Schicht). **Geschrieben** (Gruppen zu 32 Abfragen, §5g), Messung offen. | Tempo, sobald 2 behoben ist; entscheidend für lange Kontexte. | M–L |
 | 8 | 32–40 Kernel-Starts je Schicht im Decode (Flash-Next: davon 6 csf-Entpackungen; bei Qwen4 entfallen sie). | Tempo: wenige Prozent. | S–M |
 | 9 | Decode klemmt im GDN den Zerfall auf [1e-6, 1−1e-6] und die Zustandsnorm auf 1000, Prefill nicht (belegt). | Qualität: Decode und Prefill rechnen verschieden; bei langen Ausgaben verliert ein Kopf mit Zerfall ≈ 1 Zustand. Ungeklemmte Decode-Variante. | S |
 | 10 | Prefill rundet Mixer-Logits, Faltung, L2-Norm und Rekurrenz-Ausgang auf BF16, Decode hält FP32 (belegt). | Qualität: kann den schwächsten gerouteten Experten kippen. Ein FP32-GEMM-Zwilling existiert. | S |
 | 11 | Flash-Next: `max_thinking_budget = 4096` bei Stufe `xhigh`; dazu Deckel 90 % von `max_tokens`. | Qualität: langes Denken wird abgeschnitten. | S |
-| 12 | `[estimate]` fehlt, `sessions` vorläufig; TTFT-Messwerte passen nicht zu „3,2 s je Stück“ (fester Anteil je Anfrage?). | Messen. | S |
+| 12 | `[estimate]` fehlt, `sessions` vorläufig. **`[estimate]` gemessen** (2026-12-05, ohne MTP: Prefill 652 tok/s, Schritt 45,5/88,6/174,4/175,9 ms bei 1/2/4/8 Sitzungen); `sessions = 4` gemessen (§5d); TTFT-Messwerte passen nicht zu „3,2 s je Stück“ (fester Anteil je Anfrage?). | Messen. | S |
 
 Widerlegt: Ein-Sitzungs-Decode läuft unter Graph-Replay; die csf-Entpackung
 ist nicht der Hauptposten im Prefill.
@@ -558,7 +624,6 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 
 ## 7. Offen
 
-- Ob die Vision-Türme von Qwen3.5/3.6 und Qwen4 dasselbe Layout haben.
 - Ob eine Stelle in Atlas mehr als 262 144 Positionen nicht verträgt.
 - Ob Atlas Nutzertext, der wie ein Steuertoken aussieht, als Steuertoken
   tokenisiert (betrifft alle Modelle, hier von der Karte ausdrücklich
