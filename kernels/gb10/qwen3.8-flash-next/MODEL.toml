@@ -52,6 +52,13 @@ thinking_in_tools = true
 # </think> only for a budget the client or the operator names).
 # The attention kernels of this target read a BF16 KV cache.
 default_kv_dtype = "bf16"
+# Speculative decoding with the checkpoint's MTP head, released by the
+# operator (2026-12-05): the qwen4_exp family's head and verify path, as
+# for Qwen4-35B-A3B (experts NVFP4 per expert here, used as stored). 3
+# drafts per step as for Qwen4; the throughput gate measures verify against
+# decode and drafts only when it pays. Not yet measured on GB10.
+speculative = true
+default_num_drafts = 3
 
 # PROVISIONAL: the smallest value the deployment accepts
 # (--max-batch-size 4). To be set by the operator from the first memory

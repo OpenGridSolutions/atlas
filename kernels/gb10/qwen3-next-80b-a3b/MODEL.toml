@@ -65,6 +65,12 @@ max_thinking_budget = 4096
 # no official thinking-mode template (see header). Forcing thinking_default=true made the reasoning
 # parser mis-capture output as 885-token "reasoning" and never stop. thinking_in_tools stays true.
 thinking_default = false
+# Speculative decoding with the checkpoint's MTP head, released by the
+# operator (2026-12-05) for Qwen3-Next-80B-A3B-Thinking. Its verify path
+# computes the rows batched, not step by step as decode does: output of
+# equal quality, not bit-identical (a near-tie can flip). Qwen3-Coder-Next
+# (same target) ships no MTP head and decodes without.
+speculative = true
 # Benchmarked 2026-04-11: K=2 (1 draft) is the sweet spot for the
 # 80B-A3B MoE — verify overhead at K=3 wipes out acceptance gains.
 default_num_drafts = 1
