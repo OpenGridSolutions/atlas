@@ -1,6 +1,8 @@
 # Atlas — verfügbare Modelle und Endpunkte
 
-Stand: 2026-11-07, Deployment auf der GB10-Box (`serve.sh`, Commit `72c84d2bb`).
+Stand: 2026-12-05, Deployment auf der GB10-Box (`serve.sh`, Commit `3df22a2a4`;
+Kontext, Modalitäten und `max_tokens` in §2.3 an diesem Tag aus `GET /v1/models`
+und den Ladezeilen des Servers übernommen).
 Quelle für die Modellliste ist der laufende Server (`GET /v1/models`),
 Quelle für das Verhalten der Endpunkte ist `crates/spark-server/src/`.
 Die vollständige Kompatibilitätsmatrix aller unterstützten Checkpoints steht
@@ -45,9 +47,10 @@ Endpunkt ergibt `400 model_wrong_category`; ein unbekanntes Modell ergibt
 
 | Modell-ID (`model`) | Was es ist | Besonderheiten |
 |---|---|---|
-| `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell, Boot-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode. |
+| `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell, Boot-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode, mit MTP mehr. |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | 80B MoE (3B aktiv), Coding-Spezialist | Tool-Calling mit `qwen3_coder`-Parser. Agentische Qualität sinkt nach ca. 5–8 Tool-Runden (Modell-Eigenschaft). |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | 30B MoE (3B aktiv), **Vision** | Bild-Eingabe über `image_url` in den Messages. Kein Thinking. |
+| `nvidia/Qwen3.8-Flash-Next-FP4-Local` | 95 GiB MoE, Reasoning, Architektur wie Qwen4 | Denkt per Default (Stufe `low`). Langsam: ~14 tok/s, mit MTP 14–23. Präfix-Cache wie Qwen4 (dort gemessen, hier nicht). |
 | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B MoE (3B aktiv), Reasoning, 1M Kontext | Denkt per Default (Stufe `high`, `reasoning.effort` wählt die Stufe), NVFP4-KV, Text und Bild, Präfix-Cache. Client-Leitfaden: [`AGENT_API_OCR_QWEN4.md`](AGENT_API_OCR_QWEN4.md). |
 
 **Lazy Swap:** Es ist immer nur **ein** Modell im Speicher — über alle
@@ -57,6 +60,12 @@ das gewünschte aus dem Snapshot. Die auslösende Anfrage zahlt den Wechsel
 (einige Sekunden bis ~30 s) und bekommt den Header `X-Atlas-Model-Swap: <ms>`.
 Ein Warmup oder Preload ist nicht vorgesehen; das Verhalten ist gewollt.
 Aktuellen Zustand zeigt `GET /admin/models` oder `GET /health`.
+
+**MTP (Speculative Decoding)** ist je Modell in seiner `MODEL.toml`
+freigegeben (`[behavior] speculative`), nicht über eine Server-Option:
+derzeit Qwen4-35B-A3B, Qwen3-Next-80B-Thinking und Qwen3.8-Flash-Next. Es
+wirkt nur, solange genau eine Sitzung aktiv ist. Eine Anfrage kann mit
+`"speculative": false` verzichten.
 
 ### 2.2 Spezialmodelle (eigene Endpunkte)
 
@@ -78,6 +87,86 @@ jedes andere Modell: Ihr Request reiht sich in die Warteschlange ein, das
 aktive Modell wird entladen, und der nächste Request an ein Arena-Modell
 entlädt den Sidecar wieder.
 
+### 2.3 Kontext, `max_tokens` und Modalitäten je Modell
+
+Maßgeblich ist immer `GET /v1/models`: je Modell `context_length` (natives
+Fenster), `architecture.input_modalities` / `output_modalities` und der
+Block `atlas` (`context.sessions`, `context.per_session`, `inputs`,
+`sampling`, `reasoning`, `tools`, `speculative`, `loaded`). Ein Agent sollte
+diese Werte beim Start abfragen statt sie fest einzubauen.
+`atlas.context.per_session` ist nur beim **geladenen** Modell gefüllt, weil
+der Server das Fenster erst beim Laden aus dem freien Speicher bestimmt.
+
+**Generative Modelle**
+
+| Modell | Eingabe → Ausgabe | natives Fenster | Sitzungen | Fenster je Sitzung | Denken | Tools | MTP |
+|---|---|---|---|---|---|---|---|
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | Text, Bild → Text | 1 048 576 | 4 | 1 048 576 (gemessen) | an, Stufe `high`, abschaltbar | ja | ja |
+| `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | Text → Text | 262 144 | 11 | ≈ 236 000–250 000 (gemessen, schwankt mit dem freien Speicher) | immer | ja | ja |
+| `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | Text → Text | 262 144 | 11 | ≈ 260 000 (gerechnet, heute nicht geladen) | nein | ja | nein (kein MTP-Kopf) |
+| `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | Text, Bild → Text | 262 144 | 6 | heute nicht geladen; `per_session` nach dem Laden lesen | nein | ja | nein |
+| `nvidia/Qwen3.8-Flash-Next-FP4-Local` | Text → Text | 262 144 | 4 | 202 224 (gemessen, mit MTP-Kopf) | an, Stufe `low`, abschaltbar | ja | ja |
+
+**Spezialmodelle**
+
+| Modell | Eingabe → Ausgabe | natives Fenster | Sitzungen |
+|---|---|---|---|
+| `datalab-to/chandra-ocr-2` | Bild oder PDF → Text (HTML, Markdown, Layout-Blöcke) | 262 144 | 11 |
+| `Qwen/Qwen3-Embedding-8B` | Text → Embedding | 40 960 | 26 |
+| `Qwen/Qwen3-VL-Embedding-8B` | Text, Bild → Embedding | 262 144 | 4 |
+| `Qwen/Qwen3-Reranker-8B` | Text → Scores | 40 960 | 26 |
+| `Qwen/Qwen3-VL-Reranker-8B` | Text, Bild → Scores | 262 144 | 4 |
+| `google/translategemma-12b-it` | Text → Text | 131 072 | 4 |
+| `openai/whisper-large-v3` | Audio → Text | – | – |
+| `Qwen/Qwen-Image-2.1` | Text (und Bild beim Bearbeiten) → Bild | – | – |
+
+Video und Audio nimmt kein Chat-Modell an. Bilder gehen als `image_url` mit
+`data:`-URI oder rohem Base64 (keine http-URLs), 262 144 bis 4 194 304 Pixel;
+kleinere werden hochskaliert, größere verkleinert. Ein Bild kostet
+`Breite × Höhe / 1024` Token (bei 1024 × 1024 also 1024). Bild-Eingaben an ein
+Modell ohne Bild-Eingabe werden mit 400 abgelehnt, nicht stillschweigend
+verworfen.
+
+**Wie viel Kontext nutzen?**
+
+- Obergrenze je Anfrage ist das Fenster je Sitzung: Prompt + `max_tokens`
+  müssen hineinpassen, sonst `400 context_length_exceeded`.
+- Das Einlesen kostet Zeit: Qwen4 etwa 600 Token/s (100 000 Token ≈ 3 min
+  beim ersten Mal), das 80B etwa 890 Token/s. Bei gleichem Prompt-Anfang
+  entfällt das beim nächsten Mal (Präfix-Cache; Treffer in
+  `usage.prompt_tokens_details.cached_tokens`). Den Anfang deshalb stabil
+  halten und Wechselndes ans Ende stellen.
+- Mehr gleichzeitige Anfragen als Sitzungen werden eingereiht
+  (`--max-batch-size 4`, gilt für alle Modelle). Bei Qwen4 und Flash-Next
+  bringt Gleichzeitigkeit keinen Zeitgewinn: Sitzungen werden nacheinander
+  gerechnet.
+
+**Welches `max_tokens`?**
+
+- Ohne `max_tokens` gilt der Rest des Fensters (`atlas.max_tokens_default:
+  "rest_of_context"`). Ein Agent sollte immer einen Wert setzen.
+- **Denk-Token zählen mit** (seit 2026-12-05, wie bei OpenAI und Anthropic).
+  Der Wert muss Denken plus Antwort abdecken. Endet die Antwort im Denken,
+  ist `finish_reason: "length"`, `content` leer und der Text steht in
+  `reasoning_content`.
+- Richtwerte aus den Messungen: Qwen4 dachte bei einfachen Aufgaben
+  250–1000 Token (Stufe `low`: oft gar nicht), bei Stufe `high` bis etwa
+  1000 Token für eine Ein-Satz-Bewertung. Das 80B denkt je Antwort typisch
+  180–300 Token.
+
+| Aufgabe | sinnvolles `max_tokens` |
+|---|---|
+| Tool-Aufruf oder kurze strukturierte Antwort ohne Denken | 300–800 |
+| dasselbe mit Denken (`low`/`high`) | 2000–4000 |
+| Analyse eines Prüfpunkts mit Zitaten als JSON | 4000–8000 |
+| Berichtskapitel (Fließtext) | 4000–12 000 je Kapitel; lange Texte kapitelweise erzeugen |
+
+  Die Dauer folgt aus dem Tempo: Qwen4 21,5 Token/s (mit MTP 28–48), das 80B
+  etwa 75 Token/s, Flash-Next 14 Token/s. 8000 Token dauern mit Qwen4 also
+  3–6 Minuten; solche Anfragen streamen (Proxy-Timeout, §1).
+- `/v1/ocr`: `max_tokens` gilt je Seite, Standard 12 384.
+  `/v1/translate`: Standard 1024, gedeckelt auf etwa das Doppelte der Eingabe.
+
 ## 3. Gemeinsame Konventionen
 
 - **Fehlerformat:** OpenAI-Shape `{"error": {"message", "type", "code"}}`.
@@ -94,9 +183,12 @@ entlädt den Sidecar wieder.
 - **Kontextfenster:** je Modell verschieden. Die `MODEL.toml` des Modells
   legt fest, wie viele Sessions parallel warm bleiben (`[serving] sessions`);
   der Server teilt den KV-Cache gleichmäßig auf sie auf. Der aktuelle Wert
-  steht in `GET /internal/state` (`capacity_profile.max_context_tokens`).
+  steht in `GET /v1/models` (`atlas.context.per_session`, §2.3) und in
+  `GET /internal/state` (`capacity_profile.max_context_tokens`).
   Sessions, die ein Modellwechsel aus dem Speicher wirft, liegen im
-  NVMe-Store und werden beim nächsten Request zurückgeholt. Überlaufende Chat-Historien werden komprimiert statt abgelehnt
+  NVMe-Store und werden beim nächsten Request zurückgeholt (nicht bei
+  Qwen4-35B-A3B und Qwen3.8-Flash-Next: deren Präfix-Cache lebt nur im
+  Speicher und ist nach einem Modellwechsel leer). Überlaufende Chat-Historien werden komprimiert statt abgelehnt
   (siehe [`design/context-compaction.md`](design/context-compaction.md)).
 - **Body-Limit:** 32 MB (`ATLAS_MAX_BODY_BYTES`).
 - **Request-ID:** jede Antwort trägt `X-Request-Id`.
@@ -377,8 +469,13 @@ zurückfallen): `/v1/batches*`, `/v1/files*`, `/v1/moderations`.
 - **Proxy-Timeout.** Alles, was länger als etwa 60 s dauert, über
   `/convert` (OCR) oder lokal fahren; `accepted_processing_time` setzen,
   damit der Server statt des Proxys ablehnt.
-- **Thinking-Tokens fressen `max_tokens`.** Bei Reasoning-Modellen ein
-  `thinking_token_budget` setzen oder `max_tokens` großzügig wählen; das
-  Budget wird hart durchgesetzt (`</think>` wird erzwungen).
+- **Thinking-Tokens zählen zu `max_tokens`.** Bei Reasoning-Modellen
+  `max_tokens` für Denken plus Antwort wählen (§2.3) oder ein
+  `thinking_token_budget` setzen; nur ein vom Client genanntes Budget wird
+  durchgesetzt (`</think>` wird dann erzwungen), sonst beendet das Modell
+  sein Denken selbst.
+- **`503 model_wait_too_long`.** Nicht gestreamte Anfrage an ein nicht
+  geladenes Modell, dessen geschätzte Ladezeit über 45 s liegt. Der Server
+  lädt das Modell dann nicht. Streamen oder nach `Retry-After` wiederholen.
 - **`jq` ohne `// empty`.** Bei einem 503 landet sonst der Fehler-JSON in
   der Bilddatei.
