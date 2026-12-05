@@ -33,6 +33,8 @@ pub fn step_verify_dflash(
     num_drafts: usize,
     verify_ctx: &crate::scheduler::logit_processors::LogitsContext,
 ) {
+    use crate::scheduler::mtp_timing::{self, Phase};
+    let step_start = Instant::now();
     if let Err(e) = model.sync_secondary() {
         tracing::error!("sync_secondary: {e:#}");
         a.finished = true;
@@ -44,6 +46,7 @@ pub fn step_verify_dflash(
     tokens.push(a.last_token);
     tokens.extend_from_slice(drafts);
 
+    let t_fwd = Instant::now();
     let verified_argmax = match model.decode_verify_dflash(&tokens, &mut a.seq, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -53,6 +56,8 @@ pub fn step_verify_dflash(
         }
     };
     a.last_token_time = Instant::now();
+    mtp_timing::record(Phase::VerifyForward, t_fwd);
+    let t_host = Instant::now();
 
     // Phase C-2 (2026-05-24): apply the full pre-sample
     // logits-processor pipeline at each verify position before the
@@ -81,6 +86,7 @@ pub fn step_verify_dflash(
         );
         (v, Vec::new())
     };
+    mtp_timing::record(Phase::PipelineProc, t_host);
 
     // `decode_verify` already advanced `seq.seq_len` by `tokens.len()` and
     // pushed all γ+1 tokens into `seq.tokens`. The accept-prefix logic below
@@ -187,6 +193,7 @@ pub fn step_verify_dflash(
     // k_verify = drafts.len() + 1 (the prefix bonus position is also verified).
     let k_verify = drafts.len() + 1;
     let total_accepted = num_accepted + 1; // bonus is always "accepted"
+    let t_commit = Instant::now();
     if let Err(e) = model.commit_verify_state_async(&mut a.seq, total_accepted, k_verify) {
         tracing::error!("commit_verify_state_async (dflash): {e:#}");
         a.finished = true;
@@ -204,6 +211,7 @@ pub fn step_verify_dflash(
         tracing::error!("trim_proposer_state: {e:#}");
     }
 
+    mtp_timing::record(Phase::Commit, t_commit);
     // Re-propose for next step. Under a grammar one draft only, as in the
     // bootstrap step (step_mtp, BUG#4): later drafts are not masked.
     let _mtp_grammar_mask = mtp_grammar_mask_for(a);
@@ -212,6 +220,7 @@ pub fn step_verify_dflash(
     } else {
         num_drafts
     };
+    let t_propose = Instant::now();
     match model.run_mtp_propose_multi(
         a.last_token,
         a.seq.seq_len,
@@ -224,4 +233,6 @@ pub fn step_verify_dflash(
         Ok(_) => {}
         Err(e) => tracing::error!("run_mtp_propose_multi (dflash): {e:#}"),
     }
+    mtp_timing::record(Phase::Propose, t_propose);
+    mtp_timing::step_done(step_start, a.seq.seq_len);
 }

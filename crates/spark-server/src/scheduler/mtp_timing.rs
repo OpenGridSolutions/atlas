@@ -99,7 +99,8 @@ pub(crate) fn record(phase: Phase, since: Instant) {
 }
 
 /// Mark one verify step complete (records `StepTotal` from `step_start`) and
-/// emit the periodic summary. Call once per `step_verify_k2` invocation.
+/// emit the periodic summary. Call once per verify step (`step_verify_k2`,
+/// `step_verify_dflash`).
 pub(crate) fn step_done(step_start: Instant, seq_len: usize) {
     if !enabled() {
         return;
@@ -123,5 +124,5 @@ pub(crate) fn step_done(step_start: Instant, seq_len: usize) {
         let fires = cnt as f64 / SUMMARY_PERIOD as f64;
         let _ = write!(line, " {}={per_step_ms:.2}ms(x{fires:.1})", NAMES[i]);
     }
-    tracing::info!("MTP K2 timing [{SUMMARY_PERIOD} steps, seq_len={seq_len}]:{line}");
+    tracing::info!("MTP verify timing [{SUMMARY_PERIOD} steps, seq_len={seq_len}]:{line}");
 }

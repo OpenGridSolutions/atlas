@@ -40,6 +40,7 @@ pub(crate) mod ssm_snapshot;
 pub(crate) mod token_serial;
 pub(crate) mod trait_impl;
 pub(crate) mod types;
+mod verify_timing;
 
 pub use ssm_pool::ssm_state_pool_bytes;
 pub use types::TransformerModel;

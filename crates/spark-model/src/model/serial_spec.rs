@@ -27,6 +27,7 @@ use spark_runtime::kv_cache::PagedKvCache;
 use super::block_mgmt::ensure_blocks_through_decode;
 use super::token_serial::{DECODE_BLOCK_TABLE_AT, RowLogits};
 use super::types::TransformerModel;
+use super::verify_timing;
 use crate::layer::{AttnMetadataDev, EmptyLayerState, SsmLayerState};
 use crate::layers::ops;
 use crate::serial_draft::{
@@ -318,12 +319,16 @@ impl TransformerModel {
                 tokens.len()
             );
         }
+        let t0 = std::time::Instant::now();
         self.set_row_slots(seq, true)?;
         let run = self.prefill_rows(tokens, seq, RowLogits::All, false, None);
         self.set_row_slots(seq, false)?;
         run?;
+        let enqueued = t0.elapsed();
         let stream = self.gpu.default_stream();
-        self.argmax_batch(self.buffers.logits(), tokens.len(), stream)
+        let ids = self.argmax_batch(self.buffers.logits(), tokens.len(), stream)?;
+        verify_timing::record(enqueued, t0.elapsed());
+        Ok(ids)
     }
 
     /// After a verify step. The scheduler has cut the sequence to the
