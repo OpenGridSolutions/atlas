@@ -5,10 +5,11 @@
 //! All `mtp.*` tensors stay in the checkpoint files ([`super::inventory`]);
 //! they are read only when a server builds the head (MODEL.toml `speculative`), so the
 //! weights arena and its snapshot do not change. The head's routed experts
-//! are BF16 in the checkpoint (`[E, 2 * inter, H]` gate/up stacked, `[E, H,
-//! inter]` down) and are quantised to NVFP4 here, the format the family's
-//! expert kernels read. That affects only how good the drafts are: every
-//! draft is verified against the target model.
+//! come in one of two forms: BF16 stacked (`[E, 2 * inter, H]` gate/up,
+//! `[E, H, inter]` down; Qwen4), quantised to NVFP4 here, the format the
+//! family's expert kernels read (that affects only how good the drafts are:
+//! every draft is verified against the target model); or NVFP4 per expert
+//! with plain block scales (Qwen3.8-Flash-Next), used as they are.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -30,6 +31,8 @@ pub const PROBE: &str = "mtp.fc_hidden.weight";
 const GATE_UP: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
 const DOWN: &str = "mtp.layers.0.mlp.experts.down_proj";
 const LAYER: &str = "mtp.layers.0";
+/// The first NVFP4 expert of a head whose experts are stored per expert.
+const PER_EXPERT_PROBE: &str = "mtp.layers.0.mlp.experts.0.gate_proj.weight";
 
 /// Whether the checkpoint has a draft head.
 pub fn has_draft_head(store: &WeightStore) -> bool {
@@ -55,6 +58,11 @@ pub fn build_draft_head(
         .map(|l| l.shared.clone())
         .context("draft head: the target has no qwen4_exp layers")?;
     let head = upload_dense_tensors(store, gpu)?;
+    let moe = if head.contains(PER_EXPERT_PROBE) {
+        super::layers::moe(&head, gpu, &shared, config, &format!("{LAYER}.mlp"))?
+    } else {
+        moe(&head, store, gpu, config)?
+    };
     let (h, hc, rank) = (config.hidden_size, config.hc_mult, q.hc_lowrank);
     let layer = Qwen4ExpLayer {
         shared,
@@ -86,7 +94,7 @@ pub fn build_draft_head(
             rank,
             true,
         )?,
-        moe: moe(&head, store, gpu, config)?,
+        moe,
         final_mixer: Some(mixer(
             &head,
             gpu,
@@ -114,20 +122,43 @@ fn read_disk(file: &File, t: &DiskTensor, at: usize, len: usize) -> Result<Vec<u
     Ok(buf)
 }
 
-/// Every `mtp.*` tensor except the stacked experts, uploaded into a store
-/// of their own so the family's tensor helpers read them by name.
+/// Every `mtp.*` tensor except the stacked BF16 experts, uploaded into a
+/// store of their own so the family's tensor helpers read them by name.
+/// One allocation holds them all (a per-expert head has thousands of small
+/// tensors), each at a 256-byte boundary.
 fn upload_dense_tensors(store: &WeightStore, gpu: &dyn GpuBackend) -> Result<WeightStore> {
-    let mut head = WeightStore::empty();
-    let names: Vec<String> = store
+    let mut names: Vec<String> = store
         .on_disk_names()
         .filter(|n| n.starts_with("mtp.") && *n != GATE_UP && *n != DOWN)
         .map(str::to_string)
         .collect();
-    for name in names {
-        let t = store.on_disk(&name)?;
+    names.sort();
+    let mut at = Vec::with_capacity(names.len());
+    let mut total = 0usize;
+    for name in &names {
+        let t = store.on_disk(name)?;
         let len = t.shape.iter().product::<usize>() * t.dtype.byte_size();
-        let file = File::open(&t.path).with_context(|| format!("open {}", t.path.display()))?;
-        let ptr = upload(gpu, &read_disk(&file, t, 0, len)?)?;
+        at.push((total, len));
+        total += len.div_ceil(256) * 256;
+    }
+    let mut head = WeightStore::empty();
+    if total == 0 {
+        return Ok(head);
+    }
+    let base = gpu
+        .alloc(total)
+        .with_context(|| format!("draft head tensors ({total} bytes)"))?;
+    let mut files: std::collections::HashMap<std::path::PathBuf, File> = Default::default();
+    for (name, (offset, len)) in names.into_iter().zip(at) {
+        let t = store.on_disk(&name)?;
+        let file = match files.entry(t.path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(File::open(&t.path).with_context(|| format!("open {}", t.path.display()))?)
+            }
+        };
+        let ptr = base.offset(offset);
+        gpu.copy_h2d(&read_disk(file, t, 0, len)?, ptr)?;
         let tensor = WeightTensor {
             ptr,
             shape: t.shape.clone(),

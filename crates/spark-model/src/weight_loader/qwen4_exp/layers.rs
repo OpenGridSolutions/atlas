@@ -133,7 +133,7 @@ fn expert_proj(
     })
 }
 
-fn moe(
+pub(super) fn moe(
     store: &WeightStore,
     gpu: &dyn GpuBackend,
     shared: &Qwen4ExpShared,
