@@ -109,7 +109,11 @@ fn verify_positions(
         };
         logprobs.push(lp(token));
         picks.push(token);
-        if i + 1 == k {
+        // `</think>` ends the step: the positions behind it were not
+        // processed as content (grammar and thinking masks follow
+        // `inside_thinking`, which `emit_token` flips only afterwards).
+        let closes_thinking = a.inside_thinking && ctx.think_end_token == Some(token);
+        if i + 1 == k || closes_thinking {
             break;
         }
         // The next position sees this token as emitted: penalty history

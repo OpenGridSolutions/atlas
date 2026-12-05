@@ -344,6 +344,10 @@ pub fn verify_pick_all_with_pipeline(
         let slice = &buf[i * vocab * elem_bytes..(i + 1) * vocab * elem_bytes];
         let pick = verify_pick_with_pipeline(slice, false, vocab, a, ctx);
         picks.push(pick);
+        // `</think>` ends the step (see `verify_sampled::verify_positions`).
+        if a.inside_thinking && ctx.think_end_token == Some(pick) {
+            break;
+        }
 
         // Speculatively advance the matcher with `pick[i]` so the next
         // position's bitmask reflects post-emit state. Skip on the last
