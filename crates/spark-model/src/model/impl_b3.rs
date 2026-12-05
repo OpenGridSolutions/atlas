@@ -127,9 +127,8 @@ impl TransformerModel {
     /// `dflash_capture_layers` is non-empty (factory.rs populates it before
     /// construction), so this method only swaps the proposer slot.
     ///
-    /// Mutually exclusive with `--speculative` MTP at the CLI level
-    /// (clap `conflicts_with`); this method does not enforce that — the
-    /// caller is expected to have validated the flag combination already.
+    /// Replaces an MTP proposer the build installed before it (a model with
+    /// `speculative` in its MODEL.toml served with `--dflash`).
     pub fn set_dflash_proposer(&mut self, proposer: std::sync::Arc<dyn DraftProposer>) {
         if self.proposer.is_some() {
             tracing::info!("DFlash: replacing existing MTP proposer with BlockDiffusionDraftHead");

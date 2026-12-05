@@ -140,7 +140,7 @@ pub fn build_model(
     // — the `DeepseekV4MtpHead` proposer is built from it after the model is
     // constructed (it needs the resolved draft NVFP4 LM head + the model's
     // owned GPU backend) and installed via `set_dflash_proposer`. Only built
-    // when `--speculative` is set; otherwise the module is loaded for
+    // when speculative decoding is released; otherwise the module is loaded for
     // verification then dropped.
     // Only rank 0 runs the MTP draft (no-EP, all experts local). Skip loading it
     // on the worker ranks — they never call propose(), so it would be dead weight.
@@ -172,13 +172,13 @@ pub fn build_model(
             None
         };
 
-    // Capability warning: user asked for `--speculative` but the model has no
+    // Capability warning: speculative decoding is released but the model has no
     // MTP head bundled, so speculative decoding will silently no-op. Surface
     // this loudly so the user knows the flag was inert.
     if use_speculative && mtp_weights.is_empty() && serial_draft.is_none() {
         tracing::warn!(
-            "`--speculative` was requested but no MTP weights were loaded for this \
-             model — speculative decoding will be disabled. Either drop `--speculative` \
+            "speculative decoding is released (MODEL.toml `speculative`) but no MTP weights were loaded for this \
+             model — speculative decoding will be disabled. Either drop `speculative` \
              or use a checkpoint that ships an MTP head (e.g. `mtp.safetensors`)."
         );
     }
@@ -637,8 +637,8 @@ pub fn build_model(
     // Built here (not inside `new()`, which only knows the Qwen-shaped
     // `MtpWeights`) because it needs the model's owned GPU backend, the
     // resolved draft NVFP4 head, and the shared embedding. Installed via the
-    // existing proposer setter. DFlash (below) is CLI-exclusive with
-    // `--speculative`, so the two never both install.
+    // existing proposer setter. DFlash (below) installs its drafter through
+    // the same setter after it, so the last one installed drafts.
     if let Some(v4_module) = v4_mtp_module {
         match crate::layers::DeepseekV4MtpHead::new(
             v4_module,

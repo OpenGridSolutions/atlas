@@ -91,7 +91,7 @@ pub(super) fn build_mtp_proposer(
     if !use_speculative {
         if !mtp_weights.is_empty() {
             tracing::info!(
-                "MTP weights available ({} module(s)) but --speculative not set, skipping MTP head construction",
+                "MTP weights available ({} module(s)) but speculative decoding is not released for this model (MODEL.toml `speculative`), skipping MTP head construction",
                 mtp_weights.len()
             );
         }

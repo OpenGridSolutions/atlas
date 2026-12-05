@@ -158,6 +158,8 @@ pub struct SchedulerModelParams {
     /// Drafts per speculative step for this model (MODEL.toml
     /// `default_num_drafts` unless `--num-drafts` is given).
     pub num_drafts: usize,
+    /// Speculative decoding is released for this model (`speculative_for`).
+    pub speculative: bool,
 }
 
 /// Result of a hot-swap load: the rebuilt model, its scheduler params, and
@@ -247,7 +249,6 @@ pub fn run(
     reload: ModelReloader,
     params: SchedulerModelParams,
     max_batch_size: usize,
-    use_speculative: bool,
     policy: Box<dyn SchedulingPolicy>,
     max_prefill_tokens: usize,
     max_batch_tokens: usize,
@@ -282,6 +283,7 @@ pub fn run(
         mut grammar_engine,
         mut spontaneous_think_budget,
         num_drafts: model_num_drafts,
+        speculative: mut use_speculative,
     } = params;
     let mut model = model;
     model
@@ -431,6 +433,7 @@ pub fn run(
                     tool_call_end_token = p.tool_call_end_token;
                     grammar_engine = p.grammar_engine;
                     spontaneous_think_budget = p.spontaneous_think_budget;
+                    use_speculative = p.speculative;
                     use_mtp = use_speculative && model.has_proposer();
                     num_drafts = drafts_per_step(spec_on(use_mtp), p.num_drafts);
                     mtp_gate = new_mtp_gate(use_mtp, num_drafts);

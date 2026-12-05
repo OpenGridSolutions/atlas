@@ -151,6 +151,14 @@ pub struct ModelBehavior {
     /// languages (Qwen4 on German prompts: about 4 of 10 answers). Default
     /// `false`: a model with the flag cannot write in these scripts at all.
     pub suppress_cjk_tokens: bool,
+    /// Speculative decoding with the checkpoint's MTP head, released per
+    /// model (the server has no global switch). The head is built when the
+    /// model loads; the scheduler still measures verify against decode and
+    /// drafts only when it pays, and a request can opt out
+    /// (`"speculative": false`). Release a model only after checking that
+    /// its verify path keeps the output (temperature 0 identical, logprobs
+    /// equal). Default `false`.
+    pub speculative: bool,
 }
 
 /// Phase-C: maximum number of watchdog-triggered rollbacks a single
@@ -201,6 +209,7 @@ impl Default for ModelBehavior {
             rom_head: "",
             tool_retry: true,
             suppress_cjk_tokens: false,
+            speculative: false,
         }
     }
 }

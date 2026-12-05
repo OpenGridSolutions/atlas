@@ -372,7 +372,7 @@ impl ModelWeightLoader for MinimaxM2WeightLoader {
         anyhow::bail!(
             "minimax_m2: MTP module weights detected at layer {first_mtp_idx} \
              but the MiniMax loader hasn't implemented per-module extraction \
-             yet. Run with --speculative 0 for non-MTP decode, or await \
+             yet. Remove `speculative` from the model's MODEL.toml, or await \
              MiniMax M5 phase-3 (populate load_mtp_weights_multi with the \
              concrete Mixtral-convention weight keys)."
         )

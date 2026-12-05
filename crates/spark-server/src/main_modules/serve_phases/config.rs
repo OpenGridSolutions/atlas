@@ -131,6 +131,16 @@ pub(crate) fn apply_model_default_num_drafts(
     }
 }
 
+/// Whether the model of `ptx_set` decodes speculatively: MTP when its
+/// MODEL.toml releases it (`[behavior] speculative`), or a DFlash drafter
+/// (`--dflash`). The single rule for boot, hot-swap and `/v1/models`.
+pub(crate) fn speculative_for(
+    args: &cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+) -> bool {
+    args.dflash || ptx_set.behavior.speculative
+}
+
 /// Drafts per speculative step for the model of `ptx_set`: its MODEL.toml
 /// `default_num_drafts` unless `--num-drafts` was given (any value but the
 /// CLI default 1); DFlash drafts its block length minus one.

@@ -61,8 +61,9 @@ pub struct ModelCard {
     pub sampling_non_thinking: SamplingCard,
     /// Only when the model selects a separate preset for tool turns.
     pub sampling_tools: Option<SamplingCard>,
-    /// A draft head for speculative decoding would be built (`--speculative`
-    /// and draft-head weights the model family can use).
+    /// A draft head for speculative decoding would be built: released
+    /// (MODEL.toml `[behavior] speculative`, or `--dflash`) and with
+    /// draft-head weights the model family can use.
     pub speculative: bool,
 }
 
@@ -136,7 +137,7 @@ pub fn build(
         .ok()
         .flatten()
         .map(|p| p.name().to_string());
-    let speculative = (args.speculative || args.dflash)
+    let speculative = super::serve_phases::speculative_for(args, ptx_set)
         && (has_mtp_weights(model_dir, config) || ptx_set.dflash.is_some())
         && spark_model::factory::loader_for_config(config)
             .is_ok_and(|loader| loader.supports_draft_head());

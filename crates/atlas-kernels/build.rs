@@ -95,6 +95,7 @@ struct Target {
     behavior_rom_head: String,
     behavior_tool_retry: bool,
     behavior_suppress_cjk_tokens: bool,
+    behavior_speculative: bool,
     /// HuggingFace checkpoint id from `[model].hf_id` in MODEL.toml
     /// ("" when absent). Exact-match runtime selector that wins over the
     /// `(model_type, hidden_size)` matching below.
@@ -843,6 +844,7 @@ fn resolve_targets(workspace_root: &std::path::Path) -> Vec<Target> {
                 behavior_rom_head: pb.rom_head,
                 behavior_tool_retry: pb.tool_retry,
                 behavior_suppress_cjk_tokens: pb.suppress_cjk_tokens,
+                behavior_speculative: pb.speculative,
                 hf_id,
                 model_type_matches,
                 dflash,

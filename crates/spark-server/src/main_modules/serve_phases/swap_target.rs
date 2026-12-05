@@ -11,8 +11,8 @@
 //! params, loop-watchdog flag, TSCG) — call it only while the scheduler is
 //! parked (state != Running), never while requests are decoding.
 //!
-//! Boot-fixed, args-scale values (max_batch_tokens, prefill budget,
-//! speculative flags) are deliberately NOT recomputed — they are
+//! Boot-fixed, args-scale values (max_batch_tokens, prefill budget, the
+//! self-/n-gram-speculative flags) are deliberately NOT recomputed — they are
 //! scheduler-level and stay at their boot values across swaps. The
 //! inference reserve is NOT one of them: it depends on the target's SSM
 //! state sizes and GDN dims, so the reloader recomputes it per swap
@@ -45,6 +45,8 @@ pub(crate) struct PreparedSwap {
     pub hss_cache_blocks_per_seq: Option<u32>,
     /// MODEL.toml `default_mtp_quantization` of the target (may be "").
     pub default_mtp_quantization: &'static str,
+    /// The target decodes speculatively (`speculative_for`).
+    pub speculative: bool,
     /// Where the target's context window comes from; the model build
     /// resolves it once the KV pool is sized.
     pub context_window: spark_model::factory::ContextWindow,
@@ -194,6 +196,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         grammar_engine: tr.grammar_engine,
         spontaneous_think_budget,
         num_drafts: super::config::num_drafts_for(args, &ptx_set),
+        speculative: super::config::speculative_for(args, &ptx_set),
     };
 
     Ok(PreparedSwap {
@@ -209,6 +212,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         layer_dtypes: kv.layer_dtypes,
         hss_cache_blocks_per_seq: kv.hss_cache_blocks_per_seq,
         default_mtp_quantization: ptx_set.behavior.default_mtp_quantization,
+        speculative: super::config::speculative_for(args, &ptx_set),
         context_window,
     })
 }

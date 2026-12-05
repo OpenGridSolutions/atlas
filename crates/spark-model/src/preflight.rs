@@ -28,7 +28,7 @@ use spark_runtime::weights::WeightStore;
 /// `WeightStore` is populated and before `spark_comm::NcclBackend::new`
 /// runs, so a bad checkpoint aborts rank 0 before rank 1 even connects.
 ///
-/// `use_speculative` is the final resolved flag (user `--speculative`
+/// `use_speculative` is the final resolved flag (MODEL.toml `speculative`
 /// OR model default). It gates MiniMax-specific MTP-presence diagnostics:
 /// if the user didn't ask for speculative decoding, MTP tensors in the
 /// checkpoint are harmless dead weight and do not warrant a bail.
@@ -273,9 +273,10 @@ fn check_mtp_consumability(config: &ModelConfig) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "Pre-flight: `--speculative` requested, but the checkpoint for model_type='{}' \
+        "Pre-flight: speculative decoding is released for this model (MODEL.toml \
+         `[behavior] speculative`), but the checkpoint for model_type='{}' \
          ships MTP module layers that Atlas's loader doesn't consume yet. \
-         Either retry without `--speculative`, or pick a checkpoint variant that \
+         Either drop `speculative` from its MODEL.toml, or pick a checkpoint variant that \
          omits the MTP layers. Supported MTP model_types: {:?}.",
         config.model_type,
         MTP_SUPPORTED_MODEL_TYPES,

@@ -25,7 +25,7 @@ pub(super) use build::{
 };
 pub(super) use config::{
     apply_lm_head_dtype_override, apply_model_default_num_drafts, cap_vocab_size_to_tokenizer,
-    load_model_config, merge_sidecar_quant_config, resolve_model_dir,
+    load_model_config, merge_sidecar_quant_config, resolve_model_dir, speculative_for,
 };
 pub(super) use context_window::resolve_context_window;
 pub(super) use kv_cache::{

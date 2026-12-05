@@ -340,7 +340,7 @@ impl TransformerModel {
                         "rollback_ssm_states: cannot restore SSM to N={num_accepted} \
                          without per-token intermediates (layer {i}). \
                          self-speculative / ngram with SSM models needs MTP \
-                         intermediates support; use --speculative (MTP) or \
+                         intermediates support; use MTP (MODEL.toml `speculative`) or \
                          --num-drafts 1 for SSM models."
                     );
                 }

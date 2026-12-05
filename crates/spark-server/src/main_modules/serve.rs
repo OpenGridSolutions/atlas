@@ -178,6 +178,8 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
                 )
             })?;
     let sampling_presets = ptx_set.sampling;
+    // Speculative decoding of the boot model (MODEL.toml or --dflash).
+    let speculative = serve_phases::speculative_for(&args, &ptx_set);
 
     // QV1 (2026-05-26): kernel ↔ model quant compatibility validation.
     //
@@ -249,7 +251,13 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         gdn_two_phase_bytes,
         ssm_prefill_chunk,
         max_batch_tokens_pre,
-    } = serve_phases::preflight_reserve(&args, &config, free_mem, context_window.upper_bound())?;
+    } = serve_phases::preflight_reserve(
+        &args,
+        &config,
+        speculative,
+        free_mem,
+        context_window.upper_bound(),
+    )?;
     let total_reserve = inference_reserve + buffer_arena_bytes;
 
     // 2a-2. OOM watchdog: background async task that polls GPU memory every 2s.
@@ -314,7 +322,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // MiniMax M2.7 hang on NCCL init today because the actual mismatch
     // only surfaces later inside `build_model`; this check surfaces it
     // up-front.
-    spark_model::preflight::preflight(&store, &config, args.speculative)
+    spark_model::preflight::preflight(&store, &config, speculative)
         .context("Checkpoint pre-flight check failed")?;
 
     // Resolve and log the QuantFormat dispatch decision now so a silent
@@ -364,6 +372,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         spec_tokens: _spec_tokens,
     } = serve_phases::resolve_prefill_budget(
         &args,
+        speculative,
         ssm_prefill_chunk,
         context_window.upper_bound(),
     );
@@ -497,6 +506,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         dflash_args,
         ptx_set.behavior.default_mtp_quantization,
         context_window,
+        speculative,
     )?;
     // Stop recording: serving-time allocations come from pre-allocated
     // pools (runtime invariant); anything allocated after this line is not
@@ -871,6 +881,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
                 let r = serve_phases::preflight_reserve(
                     &reload_args,
                     &config,
+                    prep.speculative,
                     usize::MAX,
                     prep.context_window.upper_bound(),
                 )
@@ -908,6 +919,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
                     None, // dflash out of hot-swap scope
                     prep.default_mtp_quantization,
                     prep.context_window,
+                    prep.speculative,
                 ) {
                     Ok(m) => {
                         crate::memdebug::on_build_phase("ok", &prep.model_id);
@@ -1056,9 +1068,9 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // dispatches both MTP and DFlash proposers via the shared `DraftProposer`
     // trait + the `drafts.len() ≥ 4` ladder route to `step_verify_dflash`
     // (scheduler.rs:3013). So `--dflash` enables `use_speculative` too.
-    // Per model: the scheduler enables MTP for every loaded model that built
-    // a proposer, including models loaded later by a hot-swap.
-    let use_speculative = args.speculative || args.dflash;
+    // Per model (MODEL.toml `[behavior] speculative`): a hot-swap hands the
+    // scheduler the new model's value with its params.
+    let use_speculative = speculative;
     let use_self_spec = args.self_speculative && scheduler_model.has_self_speculative();
     let use_ngram_spec = args.ngram_speculative;
     // For DFlash, force `num_drafts = γ - 1` so the scheduler asks the
@@ -1089,13 +1101,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     } else if use_speculative && scheduler_model.has_proposer() {
         tracing::info!("Speculative decoding: ENABLED ({num_drafts} drafts/step)");
     } else if use_speculative {
-        tracing::info!(
-            "Speculative decoding requested; this model has no draft head (models loaded later may)"
-        );
-    } else if scheduler_model.has_proposer() {
-        tracing::info!(
-            "MTP proposer available but speculative decoding disabled (use --speculative to enable)"
-        );
+        tracing::info!("Speculative decoding released for this model, but it has no draft head");
     }
 
     let policy: Box<dyn scheduling_policy::SchedulingPolicy> = match args.scheduling_policy.as_str()
@@ -1167,6 +1173,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         grammar_engine,
         spontaneous_think_budget: scheduler_spontaneous_think_budget,
         num_drafts,
+        speculative: use_speculative,
     };
     let scheduler_run_handle = scheduler_handle.clone();
     let scheduler_hotswap = hotswap_ctx.clone();
@@ -1181,7 +1188,6 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
             reload,
             scheduler_params,
             max_batch_size,
-            use_speculative,
             policy,
             max_prefill_tokens,
             max_batch_tokens,

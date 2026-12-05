@@ -19,6 +19,7 @@ pub(crate) struct ReservePreflight {
 pub(crate) fn preflight_reserve(
     args: &cli::ServeArgs,
     config: &ModelConfig,
+    speculative: bool,
     free_mem: usize,
     max_seq_len: usize,
 ) -> Result<ReservePreflight> {
@@ -34,14 +35,11 @@ pub(crate) fn preflight_reserve(
     let ssm_pool_bytes = spark_model::model::ssm_state_pool_bytes(
         config,
         args.max_batch_size,
-        (args.speculative && !token_serial) || args.self_speculative || args.ngram_speculative,
+        (speculative && !token_serial) || args.self_speculative || args.ngram_speculative,
         args.num_drafts + 1,
     );
-    let spec_tokens_pre = if args.speculative || args.self_speculative || args.ngram_speculative {
-        args.num_drafts + 2
-    } else {
-        1
-    };
+    let spec_on = speculative || args.self_speculative || args.ngram_speculative;
+    let spec_tokens_pre = if spec_on { args.num_drafts + 2 } else { 1 };
     // B4 (chunked-prefill BF16 KV cliff): the prior `.min(8192)` cap forced
     // every prompt > 8 k to chunk, which compounds K-side BF16 rounding noise
     // at chunk boundaries (per the 4-agent audit 2026-05-27). When the user
@@ -100,12 +98,11 @@ pub(crate) fn preflight_reserve(
     let ssm_snapshot_bytes = (args.ssm_cache_slots + decode_ring_slots * args.max_batch_size)
         * config.num_ssm_layers()
         * (h_state_bytes + conv_state_bytes);
-    let cuda_headroom: usize =
-        if args.speculative || args.self_speculative || args.ngram_speculative {
-            4 * 1024 * 1024 * 1024
-        } else {
-            512 * 1024 * 1024
-        };
+    let cuda_headroom: usize = if spec_on {
+        4 * 1024 * 1024 * 1024
+    } else {
+        512 * 1024 * 1024
+    };
     let gdn_two_phase_bytes: usize = {
         let key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
         let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
@@ -171,7 +168,6 @@ pub(crate) fn preflight_reserve(
     // jumps are diagnosable from the log alone. Each line is dropped at
     // debug to avoid noise on hot startup paths; flip to info if you
     // need to trace a specific deployment's reserve.
-    let spec_on = args.speculative || args.self_speculative || args.ngram_speculative;
     tracing::debug!(
         "Preflight reserve breakdown: \
          ssm_pool={} MB ({} slots incl. dummy × {} ssm_layers × (h+conv)), \

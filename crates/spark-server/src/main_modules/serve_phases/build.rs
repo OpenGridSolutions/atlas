@@ -91,6 +91,7 @@ pub(crate) fn build_model(
     dflash_args: Option<spark_model::factory::DflashBuildArgs<'_>>,
     default_mtp_quantization: &str,
     context_window: spark_model::factory::ContextWindow,
+    speculative: bool,
 ) -> Result<spark_model::factory::BuiltModel> {
     // Same MODEL.toml-first contract as resolve_kv_cache_config (Todo.md
     // 0.7): explicit --mtp-quantization wins, else the kernel target's
@@ -137,7 +138,7 @@ pub(crate) fn build_model(
         context_window,
         args.max_batch_size,
         mtp_quant,
-        args.speculative || args.dflash,
+        speculative,
         prefix_cache,
         args.mtp_vocab,
         comm,
@@ -239,36 +240,8 @@ pub(crate) fn maybe_run_ep_worker(
     }
     let rank = args.rank;
     let model_owned = model.take().expect("EP worker requires owned model");
-    let model_has_proposer = model_owned.has_proposer();
-    if !args.speculative && !args.self_speculative && !args.ngram_speculative && model_has_proposer
-    {
-        let override_set = matches!(
-            std::env::var("ATLAS_ALLOW_SPEC_MISMATCH").as_deref(),
-            Ok("1") | Ok("true")
-        );
-        if !override_set {
-            anyhow::bail!(
-                "EP worker (rank {rank}) started WITHOUT any --speculative flag, \
-                 but this checkpoint has MTP weights and the head will likely use them. \
-                 Mirror the head's --speculative / --mtp-quantization / --num-drafts \
-                 flags here, or set ATLAS_ALLOW_SPEC_MISMATCH=1 if the head is also \
-                 non-speculative."
-            );
-        }
-        tracing::warn!(
-            "EP worker (rank {rank}) running WITHOUT speculative flags but \
-             ATLAS_ALLOW_SPEC_MISMATCH=1 — head must NOT issue MTP commands."
-        );
-    } else if !model_has_proposer
-        && !args.speculative
-        && !args.self_speculative
-        && !args.ngram_speculative
-    {
-        tracing::info!(
-            "EP worker (rank {rank}): checkpoint has no MTP weights; \
-             spec-mismatch guard auto-skipped (head can't use MTP either)."
-        );
-    }
+    // Speculative decoding comes from the model's MODEL.toml on every rank,
+    // so head and workers cannot disagree about the MTP head.
     let worker_hss_cfg = early_high_speed_swap_cfg.clone();
     // Copy primitives out of `args` so the worker thread (which is
     // `'static`) doesn't capture the function-scoped `&ServeArgs` ref.

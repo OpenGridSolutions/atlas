@@ -299,7 +299,7 @@ impl Qwen3SsmLayer {
         // bare `debug_assert!` is a no-op in release and produces an opaque
         // out-of-bounds panic instead of an actionable error (see #bugs
         // m0t0chan EP=2 2026-04-05). Most-common cause: EP=2 worker started
-        // without `--speculative --mtp-quantization` to mirror the head.
+        // with a different `--mtp-quantization`/`--num-drafts` than the head.
         if ssm_state.h_state_intermediates.len() < num_tokens
             || ssm_state.conv_state_intermediates.len() < num_tokens
         {
@@ -307,8 +307,9 @@ impl Qwen3SsmLayer {
                 "SSM MTP intermediate buffers not allocated (h_state_intermediates.len()={}, \
                  conv_state_intermediates.len()={}, num_tokens={}). \
                  If this is an EP=2 worker, the head node is sending MTP verify commands \
-                 but the worker was started without `--speculative` (and matching \
-                 `--mtp-quantization`/`--num-drafts`). Add those flags to the worker invocation.",
+                 but the worker built no MTP head: start head and workers from the same \
+                 kernel target (MODEL.toml `speculative`) with matching \
+                 `--mtp-quantization`/`--num-drafts`.",
                 ssm_state.h_state_intermediates.len(),
                 ssm_state.conv_state_intermediates.len(),
                 num_tokens,

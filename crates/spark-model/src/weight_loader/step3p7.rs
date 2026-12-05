@@ -211,7 +211,7 @@ impl ModelWeightLoader for Step3p7WeightLoader {
 
         tracing::info!(
             "step3p7: MTP module weights detected at layers {}-{} but MTP loader \
-             not yet implemented. Run with --speculative 0 for non-MTP decode.",
+             not yet implemented; decoding without MTP.",
             first_mtp_idx,
             first_mtp_idx + config.mtp_num_hidden_layers - 1,
         );

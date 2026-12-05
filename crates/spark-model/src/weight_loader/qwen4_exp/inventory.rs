@@ -15,7 +15,7 @@ pub fn is_ngram_table_row_tensor(name: &str) -> bool {
 }
 
 /// True for the draft head's tensors (`mtp.*`). They stay on disk and are
-/// read only when a server builds the head (`--speculative`), so the
+/// read only when a server builds the head (MODEL.toml `speculative`), so the
 /// weights arena does not carry them.
 pub fn is_draft_head_tensor(name: &str) -> bool {
     name.starts_with("mtp.")

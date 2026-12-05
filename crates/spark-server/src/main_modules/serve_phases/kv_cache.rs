@@ -16,10 +16,11 @@ pub(crate) struct PrefillBudget {
 
 pub(crate) fn resolve_prefill_budget(
     args: &cli::ServeArgs,
+    speculative: bool,
     ssm_prefill_chunk: usize,
     max_seq_len: usize,
 ) -> PrefillBudget {
-    let spec_tokens = if args.speculative || args.self_speculative || args.ngram_speculative {
+    let spec_tokens = if speculative || args.self_speculative || args.ngram_speculative {
         args.num_drafts + 2
     } else {
         1

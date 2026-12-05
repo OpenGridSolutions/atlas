@@ -283,7 +283,7 @@ pub trait ModelWeightLoader {
     /// With `token_serial`: the family's draft head for speculative decoding
     /// (`crate::serial_draft`), built on the target's `layers`, its attention
     /// layer being KV layer `kv_layer`. `None` when the checkpoint has none.
-    /// Called only with `--speculative`.
+    /// Called only when speculative decoding is released for the model.
     fn build_serial_draft_head(
         &self,
         _store: &WeightStore,

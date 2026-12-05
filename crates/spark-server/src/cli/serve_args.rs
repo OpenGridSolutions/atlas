@@ -135,14 +135,6 @@ pub struct ServeArgs {
     #[arg(long, value_name = "JSON")]
     pub default_chat_template_kwargs: Option<String>,
 
-    /// Enable MTP speculative decoding. The scheduler then MEASURES the
-    /// verify-step cost over the first decode steps of serving and auto-disables
-    /// MTP if it is provably net-negative (verify multiplier ≥ 1 + num_drafts),
-    /// so this flag never regresses decode on configs where MTP does not pay
-    /// off. See `scheduler::mtp_gate`.
-    #[arg(long, default_value_t = false)]
-    pub speculative: bool,
-
     /// Enable self-speculative decoding: draft via layer-skipping (no MTP weights needed).
     /// Skips SSM layers during drafting for cheap predictions, then verifies with full model.
     #[arg(long, default_value_t = false)]
@@ -157,8 +149,9 @@ pub struct ServeArgs {
     /// arXiv 2602.06036). Pairs the target with a small Qwen3-architecture
     /// drafter (e.g. `z-lab/Qwen3.6-35B-A3B-DFlash`) that emits γ tokens
     /// per step via bidirectional in-block attention conditioned on captured
-    /// target hidden states. Mutually exclusive with `--speculative`.
-    #[arg(long, default_value_t = false, conflicts_with = "speculative")]
+    /// target hidden states. MTP speculative decoding is released per model
+    /// (MODEL.toml `[behavior] speculative`), not by a flag.
+    #[arg(long, default_value_t = false)]
     pub dflash: bool,
 
     /// HuggingFace id (or local path) of the DFlash drafter checkpoint.

@@ -3,7 +3,7 @@
 //! The MTP (draft) head of a `qwen4_exp` checkpoint.
 //!
 //! All `mtp.*` tensors stay in the checkpoint files ([`super::inventory`]);
-//! they are read only when a server builds the head (`--speculative`), so the
+//! they are read only when a server builds the head (MODEL.toml `speculative`), so the
 //! weights arena and its snapshot do not change. The head's routed experts
 //! are BF16 in the checkpoint (`[E, 2 * inter, H]` gate/up stacked, `[E, H,
 //! inter]` down) and are quantised to NVFP4 here, the format the family's

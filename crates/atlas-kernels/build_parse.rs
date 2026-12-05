@@ -173,6 +173,7 @@ pub(super) struct ParsedBehavior {
     pub rom_head: String,
     pub tool_retry: bool,
     pub suppress_cjk_tokens: bool,
+    pub speculative: bool,
 }
 
 impl Default for ParsedBehavior {
@@ -204,6 +205,7 @@ impl Default for ParsedBehavior {
             rom_head: String::new(),
             tool_retry: true,
             suppress_cjk_tokens: false,
+            speculative: false,
         }
     }
 }
@@ -312,6 +314,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .to_string();
     let tool_retry = flag("tool_retry", true);
     let suppress_cjk_tokens = flag("suppress_cjk_tokens", false);
+    let speculative = flag("speculative", false);
     ParsedBehavior {
         thinking_in_tools,
         max_thinking_budget,
@@ -339,6 +342,7 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         rom_head,
         tool_retry,
         suppress_cjk_tokens,
+        speculative,
     }
 }
 
