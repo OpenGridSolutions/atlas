@@ -581,7 +581,46 @@ die nur CJK zulässt), bleibt die Stelle ungesperrt. Folge: das Modell kann
 kein Chinesisch, Japanisch oder Koreanisch schreiben, auch nicht auf
 Anfrage; Entscheidung des Betreibers (2026-12-05), fest je Modell.
 
-**Beim nächsten Neustart prüfen:**
+**Ergebnisse nach dem Neustart (2026-12-05 mittags).**
+
+- GPU, freies Fenster: `qwen4_layers_microtest` PASS (Stücke mit 4 und 1
+  Token exakt gleich Dekodieren; Abschnitt mit einem Indexblock Budget über
+  den gruppierten Langweg), `qwen4_verify_rows_microtest` PASS,
+  `qwen4_qsa_microtest` PASS (Flash-Next-Target), Flash-Next
+  `qwen4_layers_microtest` PASS (Stücke mit 4 und 1 Token exakt: der
+  MXFP8-Mehrzeilen-GEMV rechnet je Zeile wie der Dekodier-Kernel).
+- 40 Schichten (`qwen4_prefill_timing … 40`, GPU-Zeit in den Schichten mit
+  Stufenmessung): Dekodieren 31,3 ms, Prüflauf (4 Token) 41,7 ms,
+  Prefill 512 Token 468 ms, hinter 2560 Token 714 ms (Attention-Schicht
+  35–40 statt 10–12 ms); CPU-Vorbereitung (N-Gramm-Zeilen) 2,7 / 3,4 /
+  303 / 275 ms.
+- Server: Prefill 10 400 Token **600 tok/s** (vorher 336); CJK 0 von 40
+  (vorher 9 von 40); MTP Temperatur 0 3/3 gleich, Logprob-Abweichung 0,000,
+  Chi² p = 0,31; erstes Token mit Logprobs; `max_tokens` 20 mit Denken →
+  `length` nach 20 Token.
+- MTP-Zeitmessung am Server (`ATLAS_MTP_TIMING=1`): Schritt ≈ 70–73 ms =
+  Prüflauf 59–62 ms (davon Einreihen auf der CPU 26–27 ms, parallel zur
+  GPU) + Auswertung 2 ms + Entwürfe 8,5–9 ms. Der Prüflauf ist GPU-gebunden;
+  ein CUDA-Graph spart geschätzt höchstens 5–10 ms (nicht umgesetzt).
+- Gefunden und behoben: der Arena-Snapshot von Qwen4 stammte von vor der
+  Bildeingabe und enthielt den Turm nicht; der Server nahm Bilder trotzdem
+  an und das Modell riet (8db9d368e: Snapshot-Schlüssel mit Lader-Layout;
+  e7859d8f1: Bilder nur mit geladenem Turm). Eine im Denken abgeschnittene
+  Antwort stand in `content` statt `reasoning_content` (b5fe53c17).
+
+- MTP der anderen freigegebenen Modelle: 80B Temperatur 0 3/3 gleich,
+  Logprob-Abweichung ≤ 0,07 (gestapelter Prüfweg, wie erwartet nicht
+  bitgleich); Flash-Next allein 3/3 gleich, Abweichung 0,000 (Kopf mit
+  NVFP4-Experten je Experte, Prüflauf decode-exakt), Gate: Prüfschritt
+  1,96 Dekodierschritte bei 79 ms Dekodieren.
+- **Übersprechen zwischen gleichzeitigen Sitzungen (gefunden, behoben in
+  f8a35b551):** zwei gleichzeitige Anfragen an Qwen4 oder Flash-Next
+  tauschten beim Hinzukommen der zweiten für einige Schritte ihre Tokens
+  (auch ohne MTP, Temperatur 0): gemischte Schritte legten Decode- und
+  Prefill-Logits in dieselben Zeilen. Prüfung nach dem Neustart:
+  `logs/concurrent_both.py` → beide SAME.
+
+**Beim nächsten Neustart prüfen (ursprüngliche Liste):**
 
 - `qwen4_layers_microtest` (Abschnitt mit einem Indexblock Budget: langer
   Weg gegen Dekodieren), `qwen4_qsa_microtest`, `qwen4_prefill_timing`
