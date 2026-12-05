@@ -689,6 +689,18 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 
 ## 7. Offen
 
+- **Tool-Aufrufe mit Denkstufe `low`/`medium`** (gefunden 2026-12-05):
+  das Modell schreibt nach dem vom Template gesetzten `<think>` direkt die
+  Antwort und will das Tool aufrufen, ohne `</think>` zu setzen; der Server
+  sperrt `<tool_call>` im Denken, das Modell schreibt Prosa bis `max_tokens`
+  (gestreamt als `content`, gezählt als Denken). Mit `high` (Standard), ohne
+  Denken und mit `tool_choice: required` kommt der Aufruf.
+- **`response_format: json_schema` mit Denken**: die Antwort ist Markdown,
+  das Schema greift nicht; ohne Denken gültiges JSON.
+- **Keine Wiederverwendung von Präfixen und Sitzungen** für die Familie
+  (`token_serial`): 12 664 Token Prompt kosten bei jeder Anfrage 21,5 s
+  (`logs/prefix_reuse.py`, `cached_tokens` 0).
+
 - Ob eine Stelle in Atlas mehr als 262 144 Positionen nicht verträgt.
 - Ob Atlas Nutzertext, der wie ein Steuertoken aussieht, als Steuertoken
   tokenisiert (betrifft alle Modelle, hier von der Karte ausdrücklich
