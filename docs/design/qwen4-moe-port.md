@@ -620,6 +620,20 @@ Anfrage; Entscheidung des Betreibers (2026-12-05), fest je Modell.
   Prefill-Logits in dieselben Zeilen. Prüfung nach dem Neustart:
   `logs/concurrent_both.py` → beide SAME.
 
+- Nachtrag (2026-12-05 nachmittags, nach 43690b8eb): das Übersprechen kam
+  nicht von der Zeilenbelegung, sondern vom Stream: `decode()` und der
+  token-serielle Prefill rechnen auf dem Stream des Backends, die
+  Logits-Kopien je Sitzung warteten auf den Stream des Aufrufers (im
+  Prefill-Abschnitt des Schedulers ein anderer). `logs/concurrent_both.py`:
+  Qwen4 und Flash-Next beide SAME. Bildeingabe Qwen4 mit neuem Snapshot
+  richtig (Rot/Blau; grüner Kreis und gelbes Quadrat über zwei Stücke).
+- Flash-Next mit MTP (3 Entwürfe): Temperatur 0 3/3 gleich, Logprob-
+  Abweichung 0,000, Chi² p = 0,94; Prüfschritt = 2,34 Dekodierschritte
+  (163 gegen 70 ms); 14 tok/s ohne, mit MTP 23,0 (Zählen, 1,64×), 21,0
+  (Rechnen mit Denken, 1,52×), 17,2 (Hash-Map, 1,22×), 14,0 (Absatz,
+  1,01×); Fenster 202 224 Token je Session (4 Sessions). Offen: warum der
+  Prüflauf hier 2,3 statt 1,5 Dekodierschritte kostet (Qwen4: 1,5).
+
 **Beim nächsten Neustart prüfen (ursprüngliche Liste):**
 
 - `qwen4_layers_microtest` (Abschnitt mit einem Indexblock Budget: langer
