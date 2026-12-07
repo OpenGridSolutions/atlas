@@ -659,6 +659,60 @@ Anfrage; Entscheidung des Betreibers (2026-12-05), fest je Modell.
 - Erstes Token mit Logprobs; Denk-Tokens gegen `max_tokens`
   (`finish_reason: length` im Denken).
 
+## 5h. NVMe-Auslagerung und parallele Sitzungen (2026-12-07, GPU-Prüfung offen)
+
+**Auslagerung.** Bis hierher blieb die Familie aus dem NVMe-Tier heraus:
+ein Block-Datensatz trug nur K und V, die Index-Ebene der Sparse-Attention
+(Aux-Ebene des KV-Caches, 1536 Byte je Block und Schicht) fehlte, und die
+Familie kann Zustand nicht über wiederhergestellte Blöcke nachrechnen.
+
+- Der Datensatz eines Blocks ist jetzt K, V und Aux-Daten je Schicht
+  (`export_kv_block_dispatch`, `import_cached_blocks_dispatch`,
+  `PagedKvCache::{read_aux_block, write_aux_block_async}`). Für Modelle
+  ohne Aux-Ebene ändert sich das Format nicht.
+- `Model::restore_needs_state_point` (wahr für `token_serial`): eine
+  Wiederherstellung lädt Blöcke nur bis zum tiefsten Zustands-Datensatz
+  (`.ssm`) und ohne einen solchen nichts (`KvTier::probe_state_point`).
+  Zustands-Datensätze liegen an Blockgrenzen: die Prefill-Checkpoints
+  (jedes 512er-Stück, die letzte Blockgrenze vor dem Prompt-Ende), von
+  denen der Snapshot-Pool die letzten 16 hält. Eine Folgeanfrage setzt am
+  Prompt-Ende der Voranfrage auf und rechnet deren Antwort neu (bei
+  Denken ohnehin, das Template lässt den Denkteil weg).
+- Kein Tail-Datensatz für diese Modelle.
+- Schreibweg (alle Modelle): die Schreibwarteschlange synchronisiert nicht
+  mehr je Datensatz, sondern wenn sie leer läuft und nach jedem GiB.
+  Gemessen auf der NVMe der GB10 mit 244-KiB-Dateien: 55 MB/s mit
+  `fdatasync` je Datei, 1,2 GB/s ohne. Ein Qwen4-Block hat 242 KiB; die
+  828 911-Token-Sitzung (13,5 GB, 55 800 Blöcke) hätte 4 Minuten gebraucht.
+  Ein nach einem Absturz fehlender oder halber Datensatz ist ein
+  Cache-Fehlgriff (Prüfsumme beim Lesen).
+- Aufräumen (alle Modelle): `--session-ttl-hours` steht auf 720 (30 Tage
+  seit dem letzten Zugriff) und gilt auch für die Verzeichnisse der nicht
+  geladenen Modelle (`BlockStore::sweep_other_models`); bisher räumte der
+  GC nur im Verzeichnis des geladenen Modells auf.
+
+Offen daran: der Export läuft am Ende der Anfrage im Scheduler-Thread, je
+Block 33 Kopien (11 Schichten × K, V, Aux). Für sehr große Sitzungen kann
+das Sekunden dauern; messen, bei Bedarf zusammenhängende Blöcke in einem
+Zug kopieren.
+
+**Parallele Sitzungen** (§6 Nr. 1). `decode_batch` rechnete die Sitzungen
+nacheinander, jede las alle Gewichte neu. Der Pfad für wenige Zeilen aus
+dem Verify-Schritt (§5f) liest jedes Gewicht einmal für alle Zeilen und
+rechnet jede Zeile wie ein Decode-Schritt. Seine Zeilen dürfen jetzt zu
+verschiedenen Sitzungen gehören (`Qwen4ExpLayer::decode_multi_seq`,
+`model/serial_batch.rs`): GDN-Zustand, n-Gramm-Historie, KV-Slot,
+Blocktabelle und Position werden je Zeile adressiert, Index-Schreiben und
+Blockauswahl laufen je Zeile durch die Blocktabelle ihrer Sitzung. 2 bis
+4 Sitzungen nehmen den gemeinsamen Schritt; der Entwurfskopf bekommt die
+Zeilen wie nach Einzelschritten. Erwartung aus den Verify-Messungen
+(4 Zeilen ≈ 60 ms gegen 4 × 45 ms): bei 4 Sitzungen etwa 2,5-facher
+Gesamtdurchsatz. MTP bleibt auf eine einzelne aktive Sitzung beschränkt.
+
+Zu prüfen: `logs/concurrent_both.py` (Antworten bei Temperatur 0 gleich
+denen der Einzelsitzung), Schrittzeiten für 2 und 4 Sitzungen, danach
+`[estimate] decode_step_ms` neu messen.
+
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
 Durchsicht des `qwen4_exp`-Codes, nur gelesen, nichts gemessen. „belegt“ =
@@ -667,7 +721,7 @@ wenn nicht anders vermerkt.
 
 | # | Befund | Wirkung | Aufwand |
 |---|---|---|---|
-| 1 | Mehrere Sitzungen werden nacheinander dekodiert, ohne Graph-Replay und mit Umweg der Logits über den Host (`model/trait_impl/decode_a2.rs`, `decode_b.rs`; belegt). | Tempo: bei 4 parallelen Sitzungen geschätzt 2,6× Gesamtdurchsatz mit echtem Stapel, weil nur die gerouteten Experten je Sitzung verschieden sind. | M–L |
+| 1 | Mehrere Sitzungen werden nacheinander dekodiert, ohne Graph-Replay und mit Umweg der Logits über den Host (`model/trait_impl/decode_a2.rs`, `decode_b.rs`; belegt). **Geschrieben** (§5h), Messung offen. | Tempo: bei 4 parallelen Sitzungen geschätzt 2,6× Gesamtdurchsatz mit echtem Stapel, weil nur die gerouteten Experten je Sitzung verschieden sind. | M–L |
 | 2 | Prefill-Stück 512 Zeilen; der gruppierte Experten-GEMM startet ≈ 246 000 Blöcke je Schicht, 7/8 leer, belegte Kacheln zu ≈ 84 % Füllung; Skala wird je Element neu dekodiert (belegt). | Tempo: erklärt ≈ 150 statt > 1500 tok/s. Stück auf 2048, kompakte (Experte, Kachel)-Liste, Skala je K-Schritt einmal. | M |
 | 3 | Kein MTP-Kopf. **Erledigt** (§5f, Qwen4: 1,3–2,2×). | Tempo: andere Engines berichten 1,7–2,3×. | L |
 | 4 | SSM-Snapshot-Pool wird angelegt, obwohl die Familie ihn nicht nutzt (geschätzt ≈ 6 GiB bei Flash-Next); die Index-Ebene hält die Roh-Keys aller Tokens, gebraucht werden nur die der letzten 4er-Gruppe (≈ 80 % der Ebene; bei Qwen4 ≈ 2,5 GiB je 1M-Session). | Speicher. | S–M |
@@ -689,17 +743,20 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 
 ## 7. Offen
 
-- **Tool-Aufrufe mit Denkstufe `low`/`medium`** (gefunden 2026-12-05):
-  das Modell schreibt nach dem vom Template gesetzten `<think>` direkt die
-  Antwort und will das Tool aufrufen, ohne `</think>` zu setzen; der Server
-  sperrt `<tool_call>` im Denken, das Modell schreibt Prosa bis `max_tokens`
-  (gestreamt als `content`, gezählt als Denken). Mit `high` (Standard), ohne
-  Denken und mit `tool_choice: required` kommt der Aufruf.
-- **`response_format: json_schema` mit Denken**: die Antwort ist Markdown,
-  das Schema greift nicht; ohne Denken gültiges JSON.
-- **Keine Wiederverwendung von Präfixen und Sitzungen** für die Familie
-  (`token_serial`): 12 664 Token Prompt kosten bei jeder Anfrage 21,5 s
-  (`logs/prefix_reuse.py`, `cached_tokens` 0).
+- **GPU-Prüfung von §5h** (NVMe-Auslagerung, gemeinsamer Decode-Schritt):
+  geschrieben und committet am 2026-12-07, noch nicht auf der GB10 gelaufen.
+- **Antworten aus dem Präfix-Cache weichen bei Temperatur 0 mitten im Text
+  ab** (etwa jede zweite ohne `logprobs`, keine mit `logprobs: true`,
+  15 von 15 gleich); Ursache offen.
+- Präfix-Cache mit Dokumenten über 12 700 Token, mit Bildern und bei
+  Flash-Next nicht gemessen.
+- Prompt-Länge je Anfrage ist nicht gedeckelt: 828 911 Token liefen
+  1 h 46 min im Prefill (385 tok/s am Anfang, 76 tok/s am Ende; die
+  Blockauswahl bewertet alle Indexblöcke je Token).
+
+Erledigt seit 2026-12-05: Tool-Aufrufe mit Denkstufe `low`/`medium`,
+`response_format: json_schema` mit Denken, Wiederverwendung von Präfixen
+im Speicher (12 663 Token: 21,5 s → 0,4 s).
 
 - Ob eine Stelle in Atlas mehr als 262 144 Positionen nicht verträgt.
 - Ob Atlas Nutzertext, der wie ein Steuertoken aussieht, als Steuertoken
