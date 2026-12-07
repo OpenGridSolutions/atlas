@@ -178,6 +178,14 @@ impl Model for TransformerModel {
     ) -> usize {
         self.prefix_cache.peek_matched_tokens(keys)
     }
+    fn peek_state_point_tokens(
+        &self,
+        keys: &spark_runtime::block_keys::BlockKeysView<'_>,
+        max_tokens: usize,
+    ) -> usize {
+        let hit = self.prefix_cache.peek_snapshot(keys, max_tokens, 0);
+        hit.map_or(0, |(_, tokens)| tokens)
+    }
     fn import_cached_blocks(
         &self,
         prompt_tokens: &[u32],

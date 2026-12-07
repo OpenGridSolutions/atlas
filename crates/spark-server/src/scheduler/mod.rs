@@ -489,9 +489,13 @@ pub fn run(
                             Some(Instant::now() + std::time::Duration::from_secs(5));
                     }
                     // SSM resume point (SSM-4): only valid when the KV
-                    // import actually covers it.
+                    // blocks — imported now or in memory already — cover it.
+                    let have = covered
+                        .max(model.peek_prefix_cached_tokens(
+                            &st.chain.view(&st.prompt, st.prompt.len()),
+                        ));
                     if let Some((tokens, payload)) = st.ssm.take()
-                        && covered >= tokens
+                        && have >= tokens
                         && let Err(e) =
                             model.import_ssm_snapshot(&st.prompt, &mut st.chain, tokens, &payload)
                     {
@@ -541,7 +545,10 @@ pub fn run(
                     let prompt = req.prompt_tokens_arc();
                     let digests = req.media_digests();
                     let chain = model.build_block_key_chain(&prompt, &digests);
-                    let (start_block, keys): (usize, Vec<[u8; 16]>) = {
+                    // `state_key`: for models that resume at state records
+                    // only, the record to load and the tokens it covers.
+                    type Staged = (usize, Vec<[u8; 16]>, Option<([u8; 16], usize)>);
+                    let (start_block, keys, state_key): Staged = {
                         if !chain.is_cacheable() {
                             i += 1;
                             continue;
@@ -558,15 +565,35 @@ pub fn run(
                             .iter()
                             .map(|k| k.0)
                             .collect();
-                        let mut avail = tier.probe_restore(&keys);
+                        let avail = tier.probe_restore(&keys);
                         if model.restore_needs_state_point() {
-                            avail = tier.probe_state_point(&keys[..avail]);
+                            // The deepest state record among the blocks in
+                            // memory and on disk, before the final token
+                            // (whose logits the prefill computes). Worth
+                            // loading when it is deeper than the deepest
+                            // snapshot in memory — also when the blocks
+                            // themselves are all in memory already.
+                            let full = view.full_keys();
+                            let usable = (ram_blocks + avail)
+                                .min(prompt.len().saturating_sub(1) / bs)
+                                .min(full.len());
+                            let all: Vec<[u8; 16]> = full[..usable].iter().map(|k| k.0).collect();
+                            let point = tier.probe_state_point(&all);
+                            let have = model.peek_state_point_tokens(&view, usable * bs) / bs;
+                            if point <= have || (point - have) * bs < min_tokens {
+                                i += 1;
+                                continue;
+                            }
+                            let from_disk = point.saturating_sub(ram_blocks);
+                            let state = (all[point - 1], point * bs);
+                            (ram_blocks, keys[..from_disk].to_vec(), Some(state))
+                        } else {
+                            if avail * bs < min_tokens {
+                                i += 1;
+                                continue;
+                            }
+                            (ram_blocks, keys[..avail].to_vec(), None)
                         }
-                        if avail * bs < min_tokens {
-                            i += 1;
-                            continue;
-                        }
-                        (ram_blocks, keys[..avail].to_vec())
                     };
                     // Stage: hand the request to the fetch thread.
                     let req = new_reqs.remove(i);
@@ -583,8 +610,12 @@ pub fn run(
                         // and let the Marconi replay recompute SSM state.
                         let mut kv_keys: &[[u8; 16]] = &keys;
                         let mut ssm: Option<(usize, Vec<u8>)> = None;
-                        if hybrid {
-                            use spark_storage::block_store::Kind;
+                        use spark_storage::block_store::Kind;
+                        if let Some((key, tokens)) = state_key {
+                            ssm = store.get(&key, Kind::Ssm).map(|rec| {
+                                ((rec.header.token_count as usize).min(tokens), rec.payload)
+                            });
+                        } else if hybrid {
                             for j in (0..keys.len()).rev() {
                                 if !store.contains(&keys[j], Kind::Ssm) {
                                     continue;

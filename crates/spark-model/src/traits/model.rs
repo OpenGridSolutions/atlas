@@ -221,6 +221,17 @@ pub trait Model: Send + Sync {
         0
     }
 
+    /// Tokens covered by the deepest state snapshot in memory at or below
+    /// `max_tokens` for this chain (0: none). Read-only probe for the
+    /// NVMe-restore staging of models that resume at state points only.
+    fn peek_state_point_tokens(
+        &self,
+        _keys: &spark_runtime::block_keys::BlockKeysView<'_>,
+        _max_tokens: usize,
+    ) -> usize {
+        0
+    }
+
     /// Upload NVMe-restored block payloads into freshly allocated KV
     /// blocks and register them in the RAM prefix cache as cache-owned
     /// entries (BAT-6). `payloads` are `(logical_block_index, bytes)` in
