@@ -738,8 +738,22 @@ denen der Einzelsitzung), Schrittzeiten für 2 und 4 Sitzungen, danach
   `cache_sequence_dispatch`). Danach `logs/after_concurrency2.py`: zwei
   Runden mit 4 parallelen Sitzungen und die Einzelläufe danach gleich dem
   Einzellauf davor, Logprobs exakt. Der allgemeine Pfad der anderen
-  Familien trägt Tail-Blöcke genauso ohne KV-Referenz ein (gelesen, nicht
-  getestet).
+  Familien trug Tail-Blöcke genauso ohne KV-Referenz ein.
+- **Derselbe Fehler im allgemeinen Pfad (alle Familien), 2026-12-07:**
+  Ein Tail-Treffer übernahm den Block per `inc_ref`, auch wenn er längst
+  frei oder neu vergeben war, und die neue Sequenz schrieb ihre eigenen
+  Token hinter den geteilten Teil; die Eviction gab Tail-Blöcke über
+  `return_evicted_block` ein zweites Mal frei. Nachgestellt mit
+  `logs/tail_probe.py` (A mit kurzer Antwort → anderer Prompt → A erneut,
+  Kontrolle: C zweimal direkt hintereinander): Qwen3-VL-30B erster Token
+  in 3 von 4 Runden anders (Kontrolle gleich); Qwen3-Next-80B ein
+  Tokenwechsel und Logprob-Sprünge bis 0,31 (Kontrolle ≤ 0,04). Behoben
+  im Radix-Baum selbst (`radix_tree/inner.rs`): es gibt keine
+  Tail-Einträge mehr, Treffer sind immer blockgenau. Eine wortgleiche
+  Wiederholung rechnet die letzten `len % 16` Token neu; Hybrid-Modelle
+  setzen am Prompt-Tail-Checkpoint der letzten Blockgrenze auf. Teilen
+  angebrochener Blöcke bräuchte Copy-on-Write (KV-9). Lauf mit der
+  Korrektur auf der GB10 steht aus.
 - NVMe (`logs/nvme_roundtrip.py`, 12 662 Token, Wechsel zum 80B und
   zurück): 791 Blöcke in 51 ms importiert, Zustandspunkt bei 12 656,
   Antwort identisch. Eine andere Frage zum selben Dokument fand danach
@@ -778,8 +792,9 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 ## 7. Offen
 
 - Zustandspunkt-Nachladen bei Blöcken im Speicher (§5h) auf der GB10 prüfen;
-  Export-Dauer am Anfrageende bei großen Sitzungen messen; Tail-Einträge
-  der anderen Familien prüfen.
+  Export-Dauer am Anfrageende bei großen Sitzungen messen;
+  `logs/tail_probe.py` mit VL-30B und 80B nach dem Neustart wiederholen
+  (Tail-Korrektur im Radix-Baum).
 - Präfix-Cache mit Dokumenten über 12 700 Token, mit Bildern und bei
   Flash-Next nicht gemessen.
 - Prompt-Länge je Anfrage ist nicht gedeckelt: 828 911 Token liefen
