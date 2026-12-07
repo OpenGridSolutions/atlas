@@ -21,6 +21,15 @@ use crate::layers::ops;
 use crate::weight_loader::qwen4_exp::ngram::NgramHasher;
 use crate::weight_map::DenseWeight;
 
+/// The convolution histories a chunk's rows read and advance.
+pub(super) enum RowHistory<'a> {
+    /// Consecutive tokens of one sequence: its history, and (a speculative
+    /// verify step) a slot per row for the history after that row.
+    Chunk(DevicePtr, &'a [DevicePtr]),
+    /// Every row the next token of another sequence: each one's history.
+    Seqs(&'a [DevicePtr]),
+}
+
 pub struct Ple {
     pub weights: PleWeights,
     pub hasher: NgramHasher,
@@ -39,7 +48,8 @@ impl Ple {
 
     /// Reads the table rows of `tokens` (which follow `history`) and uploads
     /// them token by token: the first plane to `rows_dev`, the block scales
-    /// of an NVFP4 table to `scales_dev`.
+    /// of an NVFP4 table to `scales_dev`, both from token row `row` on.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &self,
         history: &[u32],
@@ -47,6 +57,7 @@ impl Ple {
         gpu: &dyn GpuBackend,
         rows_dev: DevicePtr,
         scales_dev: DevicePtr,
+        row: usize,
         stream: u64,
     ) -> Result<()> {
         // The hash reads a token and its context_len predecessors.
@@ -75,11 +86,12 @@ impl Ple {
         let mut bytes = vec![0u8; addresses.len() * plane_bytes.iter().sum::<usize>()];
         self.rows.lock().read_rows(&reads, &mut bytes)?;
         let (rows, scales) = bytes.split_at(addresses.len() * plane_bytes[0]);
-        gpu.copy_h2d_async(rows, rows_dev, stream)?;
+        gpu.copy_h2d_async(rows, rows_dev.offset(row * heads * plane_bytes[0]), stream)?;
         if scales.is_empty() {
             return Ok(());
         }
-        gpu.copy_h2d_async(scales, scales_dev, stream)
+        let at = row * heads * plane_bytes[1];
+        gpu.copy_h2d_async(scales, scales_dev.offset(at), stream)
     }
 
     /// Table rows of `n` tokens (staged by [`Self::prepare`]) -> BF16
@@ -120,14 +132,14 @@ impl Ple {
 
     /// The n-gram features of a chunk: `p.s.streams += ple(streams, rows)`
     /// for `p.n` tokens whose rows are staged in the prefill scratch.
-    /// `first_position` is the first token's position (u32 on the device).
+    /// `first_position` holds the first token's position (u32 on the
+    /// device), for rows of different sequences every row's.
     pub(super) fn forward_prefill(
         &self,
         p: &Pass<'_>,
         d: StreamDims,
-        state: DevicePtr,
+        history: RowHistory<'_>,
         first_position: DevicePtr,
-        row_states: &[DevicePtr],
     ) -> Result<()> {
         let (w, s) = (&self.weights, p.s);
         let heads = self.hasher.heads() as u32;
@@ -161,6 +173,34 @@ impl Ple {
             .arg_u32(d.hc)
             .arg_f32(d.eps)
             .launch(p.stream)?;
+        if let RowHistory::Seqs(states) = history {
+            // Every row is the next token of another sequence: its own
+            // history, read and advanced as a decode step does.
+            let row = channels as usize * 4;
+            for (t, &state) in states.iter().enumerate().take(p.n as usize) {
+                let conv_in = s.ple_conv_in.offset(t * row);
+                self.conv(
+                    p.gpu,
+                    p.k,
+                    p.s1,
+                    (
+                        s.ple_gated.offset(t * row),
+                        conv_in,
+                        s.streams.offset(t * row),
+                    ),
+                    state,
+                    first_position.offset(t * 4),
+                    channels,
+                    1,
+                    p.stream,
+                )?;
+                self.update_state(p.gpu, p.k, p.s1, conv_in, state, channels, 1, p.stream)?;
+            }
+            return Ok(());
+        }
+        let RowHistory::Chunk(state, row_states) = history else {
+            unreachable!()
+        };
         self.conv(
             p.gpu,
             p.k,

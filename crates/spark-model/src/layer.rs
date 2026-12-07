@@ -208,6 +208,10 @@ pub struct DecodePrep<'a> {
     pub tokens: &'a [u32],
     /// Whether the next call is `prefill` (else `decode`).
     pub prefill: bool,
+    /// Row of the chunk the first of `tokens` takes. Not 0 only for a
+    /// chunk whose rows belong to different sequences
+    /// (`decode_multi_seq`), prepared sequence by sequence.
+    pub row: usize,
     pub gpu: &'a dyn GpuBackend,
     pub stream: u64,
 }

@@ -87,6 +87,10 @@ impl TransformerModel {
         // not the default.
         let mla_perseq_fallback = self.is_mla_dispatch()
             && std::env::var("ATLAS_MLA_PERSEQ_FALLBACK").is_ok_and(|v| v == "1" || v == "true");
+        if self.serial_batch_fits(n) {
+            // Token-serial families: all sequences as the rows of one pass.
+            return self.serial_decode_batch(tokens, seqs);
+        }
         if mla_perseq_fallback || self.token_serial {
             use std::sync::atomic::Ordering;
             // `decode()` runs on the backend's own stream whatever stream the

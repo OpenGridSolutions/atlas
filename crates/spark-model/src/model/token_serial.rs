@@ -54,10 +54,24 @@ impl TransformerModel {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
+        self.prepare_layers_at(seq, tokens, prefill, 0, stream)
+    }
+
+    /// [`Self::prepare_layers`] for tokens that take the chunk's rows from
+    /// `row` on (a chunk whose rows belong to different sequences).
+    pub(super) fn prepare_layers_at(
+        &self,
+        seq: &SequenceState,
+        tokens: &[u32],
+        prefill: bool,
+        row: usize,
+        stream: u64,
+    ) -> Result<()> {
         let prep = DecodePrep {
             history: &seq.tokens,
             tokens,
             prefill,
+            row,
             gpu: self.gpu.as_ref(),
             stream,
         };
@@ -197,6 +211,22 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        self.rows_logits(n, logits, stream)?;
+        if feed_draft && let Some(d) = &self.serial_draft {
+            let rows = d.head.prefill_streams();
+            self.feed_draft_rows(seq, rows, start, tokens, &mut kv_cache, stream)?;
+        }
+        seq.tokens.extend_from_slice(tokens);
+        seq.seq_len += n;
+        Ok(())
+    }
+
+    /// Final norm and LM head over the rows `logits` selects of an
+    /// `n`-row chunk whose final hidden states the layers left in the
+    /// hidden buffer.
+    pub(super) fn rows_logits(&self, n: usize, logits: RowLogits, stream: u64) -> Result<()> {
+        let (gpu, h) = (self.gpu.as_ref(), self.config.hidden_size);
+        let hidden = self.buffers.hidden_states();
         let normed = self.buffers.norm_output();
         let (first, rows) = match logits {
             RowLogits::None => (0, 0),
@@ -227,12 +257,6 @@ impl TransformerModel {
                 }
             }
         }
-        if feed_draft && let Some(d) = &self.serial_draft {
-            let rows = d.head.prefill_streams();
-            self.feed_draft_rows(seq, rows, start, tokens, &mut kv_cache, stream)?;
-        }
-        seq.tokens.extend_from_slice(tokens);
-        seq.seq_len += n;
         Ok(())
     }
 

@@ -160,7 +160,7 @@ impl Qwen4ExpLayer {
             return Ok(());
         };
         let (rows, scales) = if p.prefill {
-            if p.tokens.len() > PREFILL_ROWS {
+            if p.row + p.tokens.len() > PREFILL_ROWS {
                 bail!("{} tokens exceed a prefill chunk", p.tokens.len());
             }
             let s = &self.shared.prefill_scratch;
@@ -169,7 +169,103 @@ impl Qwen4ExpLayer {
             let s = &self.shared.scratch;
             (s.ple_rows, s.ple_row_scales)
         };
-        ple.prepare(p.history, p.tokens, p.gpu, rows, scales, p.stream)
+        ple.prepare(p.history, p.tokens, p.gpu, rows, scales, p.row, p.stream)
+    }
+
+    /// `n` rows through the layer: a chunk of one sequence's tokens at
+    /// positions `start..` (`states` = that sequence's state), or the next
+    /// token of `n` different sequences (`states` = one per row).
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        &self,
+        hidden: DevicePtr,
+        n: usize,
+        states: &[&dyn LayerState],
+        kv_cache: &PagedKvCache,
+        start: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let (config, d) = (ctx.config, self.shared.dims);
+        let multi = states.len() > 1;
+        if n == 0 || n > PREFILL_ROWS {
+            bail!("qwen4_exp prefill takes 1..={PREFILL_ROWS} tokens, got {n}");
+        }
+        let Some(meta) = ctx.attn_metadata.as_ref() else {
+            bail!("qwen4_exp layers need the prefill metadata (positions, KV slots)");
+        };
+        let p = Pass {
+            gpu: ctx.gpu,
+            k: &self.shared.kernels,
+            pk: &self.shared.prefill_kernels,
+            s: &self.shared.prefill_scratch,
+            s1: &self.shared.scratch,
+            stream,
+            n: n as u32,
+        };
+        let s = p.s;
+        let mark = |stage| prefill::timing::mark(p.gpu, stream, stage);
+        prefill::timing::start(p.gpu, stream)?;
+
+        if self.is_first {
+            p.expand(d, hidden)?;
+        }
+        if let Some(ple) = &self.ple {
+            // History lives behind the GDN conv state in the layer's slot.
+            let gdn_bytes = config.gdn_conv_state_bytes();
+            let mut histories = Vec::with_capacity(states.len());
+            for st in states {
+                histories.push(self.gdn_state(*st)?.conv_state.offset(gdn_bytes));
+            }
+            if multi {
+                ple.forward_prefill(&p, d, ple::RowHistory::Seqs(&histories), meta.positions)?;
+            } else {
+                // Per-row history slots of a speculative verify step (see
+                // prefill::gdn_rows), behind the GDN part of each row's slot.
+                let st = self.gdn_state(states[0])?;
+                let rows: Vec<DevicePtr> = if n as u32 <= prefill::FEW_ROWS {
+                    let slots = st.conv_state_intermediates.iter().take(n);
+                    slots.map(|c| c.offset(gdn_bytes)).collect()
+                } else {
+                    Vec::new()
+                };
+                let rows = if rows.len() == n { rows } else { Vec::new() };
+                let history = ple::RowHistory::Chunk(histories[0], &rows);
+                ple.forward_prefill(&p, d, history, meta.positions)?;
+            }
+            mark("ple")?;
+        }
+
+        p.mix(d, &self.attn_mixer, s.inj_a, s.x)?;
+        mark("mix")?;
+        match &self.sublayer {
+            Sublayer::Gdn(w) => {
+                let sigmoid = self.shared.family.gdn_output_gate_sigmoid;
+                let mut gdn = Vec::with_capacity(states.len());
+                for st in states {
+                    gdn.push(self.gdn_state(*st)?);
+                }
+                prefill::gdn(&p, config, sigmoid, w, &gdn)?;
+            }
+            Sublayer::Attn(w) => {
+                let q = &self.shared.family;
+                prefill::attention(&p, config, q, w, kv_cache, meta, start, multi)?;
+            }
+        }
+        p.post(d, s.y, s.inj_a)?;
+        mark("post")?;
+
+        p.mix(d, &self.mlp_mixer, s.inj_b, s.x)?;
+        mark("mix")?;
+        prefill::moe(&p, config, &self.moe)?;
+        p.post(d, s.y, s.inj_b)?;
+        mark("post")?;
+
+        if let Some(m) = &self.final_mixer {
+            p.mix(d, m, DevicePtr::NULL, hidden)?;
+            mark("mix_final")?;
+        }
+        Ok(())
     }
 
     fn gdn_state<'a>(&self, state: &'a dyn LayerState) -> Result<&'a SsmLayerState> {
@@ -289,76 +385,42 @@ impl TransformerLayer for Qwen4ExpLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        let (config, d) = (ctx.config, self.shared.dims);
-        if num_tokens == 0 || num_tokens > PREFILL_ROWS {
-            bail!("qwen4_exp prefill takes 1..={PREFILL_ROWS} tokens, got {num_tokens}");
-        }
-        let Some(meta) = ctx.attn_metadata.as_ref() else {
-            bail!("qwen4_exp layers need the prefill metadata (positions, KV slots)");
-        };
-        let p = Pass {
-            gpu: ctx.gpu,
-            k: &self.shared.kernels,
-            pk: &self.shared.prefill_kernels,
-            s: &self.shared.prefill_scratch,
-            s1: &self.shared.scratch,
+        self.rows(
+            hidden,
+            num_tokens,
+            &[&*state],
+            kv_cache,
+            seq_len_start,
+            ctx,
             stream,
-            n: num_tokens as u32,
-        };
-        let s = p.s;
-        let mark = |stage| prefill::timing::mark(p.gpu, stream, stage);
-        prefill::timing::start(p.gpu, stream)?;
+        )
+    }
 
-        if self.is_first {
-            p.expand(d, hidden)?;
+    /// One token each of `num_seqs` sequences (2 to the few-row limit), the
+    /// embeddings in `hidden` (`[N, H]`), positions, KV slots and block
+    /// tables (`[N, max_blocks_per_seq]`) in the metadata. Every row is
+    /// computed as its sequence's decode step computes it; the weights are
+    /// read once for all rows.
+    fn decode_multi_seq<'a, 'b: 'a>(
+        &self,
+        hidden: DevicePtr,
+        _residual: DevicePtr,
+        num_seqs: usize,
+        states: &'a mut [&'b mut (dyn LayerState + 'static)],
+        kv_cache: &mut PagedKvCache,
+        _seq_lens: &[usize],
+        _block_tables: &[Vec<u32>],
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        if num_seqs < 2 || num_seqs > prefill::FEW_ROWS as usize || states.len() != num_seqs {
+            bail!(
+                "qwen4_exp decodes 2..={} sequences per step, got {num_seqs}",
+                prefill::FEW_ROWS
+            );
         }
-        if let Some(ple) = &self.ple {
-            let st = self.gdn_state(state)?;
-            let gdn_bytes = config.gdn_conv_state_bytes();
-            let history = st.conv_state.offset(gdn_bytes);
-            // Per-row history slots of a speculative verify step (see
-            // prefill::gdn_rows), behind the GDN part of each row's slot.
-            let rows: Vec<DevicePtr> = if num_tokens as u32 <= prefill::FEW_ROWS {
-                let slots = st.conv_state_intermediates.iter().take(num_tokens);
-                slots.map(|c| c.offset(gdn_bytes)).collect()
-            } else {
-                Vec::new()
-            };
-            let rows = if rows.len() == num_tokens {
-                rows
-            } else {
-                Vec::new()
-            };
-            ple.forward_prefill(&p, d, history, meta.positions, &rows)?;
-            mark("ple")?;
-        }
-
-        p.mix(d, &self.attn_mixer, s.inj_a, s.x)?;
-        mark("mix")?;
-        match &self.sublayer {
-            Sublayer::Gdn(w) => {
-                let sigmoid = self.shared.family.gdn_output_gate_sigmoid;
-                prefill::gdn(&p, config, sigmoid, w, self.gdn_state(state)?)?;
-            }
-            Sublayer::Attn(w) => {
-                let q = &self.shared.family;
-                prefill::attention(&p, config, q, w, kv_cache, meta, seq_len_start)?;
-            }
-        }
-        p.post(d, s.y, s.inj_a)?;
-        mark("post")?;
-
-        p.mix(d, &self.mlp_mixer, s.inj_b, s.x)?;
-        mark("mix")?;
-        prefill::moe(&p, config, &self.moe)?;
-        p.post(d, s.y, s.inj_b)?;
-        mark("post")?;
-
-        if let Some(m) = &self.final_mixer {
-            p.mix(d, m, DevicePtr::NULL, hidden)?;
-            mark("mix_final")?;
-        }
-        Ok(())
+        let states: Vec<&dyn LayerState> = states.iter().map(|s| &**s as &dyn LayerState).collect();
+        self.rows(hidden, num_seqs, &states, kv_cache, 0, ctx, stream)
     }
 
     fn prepare_decode(&self, p: &DecodePrep) -> Result<()> {

@@ -19,14 +19,20 @@ use crate::layers::qwen4_exp::weights::{AttnWeights, GdnWeights};
 use crate::weight_map::DenseWeight;
 
 /// Gated delta net: the recurrence runs over the chunk in one launch and
-/// leaves the sequence state where a decode step continues.
+/// leaves the sequence state where a decode step continues. `states`: the
+/// chunk's sequence, or (rows of different sequences, a few-row chunk) one
+/// state per row.
 pub(in crate::layers::qwen4_exp) fn gdn(
     p: &Pass<'_>,
     config: &ModelConfig,
     sigmoid_gate: bool,
     w: &GdnWeights,
-    state: &SsmLayerState,
+    states: &[&SsmLayerState],
 ) -> Result<()> {
+    let state = states[0];
+    if states.len() > 1 && (states.len() != p.n as usize || p.n > super::FEW_ROWS) {
+        anyhow::bail!("{} states for a chunk of {} rows", states.len(), p.n);
+    }
     let (gpu, s, stream, n) = (p.gpu, p.s, p.stream, p.n);
     let (nk, nv) = (
         config.linear_num_key_heads as u32,
@@ -60,7 +66,7 @@ pub(in crate::layers::qwen4_exp) fn gdn(
         .launch(stream)?;
     mark("gdn_gates")?;
     if n <= super::FEW_ROWS {
-        return gdn_rows(p, config, sigmoid_gate, w, state, (qkv, z, normed));
+        return gdn_rows(p, config, sigmoid_gate, w, states, (qkv, z, normed));
     }
     // Conv over [q | k | v] with SiLU, in place; then q and k heads are
     // L2-normalised.
@@ -137,12 +143,14 @@ pub(in crate::layers::qwen4_exp) fn gdn(
 /// step), the state after every row is stored there; the model then keeps
 /// the state after the last accepted token without running it again. The
 /// n-gram history in the convolution slot is stored by the n-gram layer.
+/// With one state per row (rows of different sequences) every row advances
+/// its own sequence's state.
 fn gdn_rows(
     p: &Pass<'_>,
     config: &ModelConfig,
     sigmoid_gate: bool,
     w: &GdnWeights,
-    state: &SsmLayerState,
+    states: &[&SsmLayerState],
     (qkv, z, normed): (DevicePtr, DevicePtr, DevicePtr),
 ) -> Result<()> {
     let (gpu, s, s1, stream, n) = (p.gpu, p.s, p.s1, p.stream, p.n as usize);
@@ -158,8 +166,12 @@ fn gdn_rows(
     let conv_dim = 2 * nk * kd + nv * vd;
     let value_dim = (nv * vd) as usize;
     let (hb, gb) = (config.ssm_h_state_bytes(), config.gdn_conv_state_bytes());
-    let keep = state.h_state_intermediates.len() >= n && state.conv_state_intermediates.len() >= n;
+    let multi = states.len() > 1;
+    let keep = !multi
+        && states[0].h_state_intermediates.len() >= n
+        && states[0].conv_state_intermediates.len() >= n;
     for t in 0..n {
+        let state = if multi { states[t] } else { states[0] };
         ops::conv1d_update_l2norm(
             gpu,
             p.k.conv1d_l2norm_f32,
@@ -219,6 +231,11 @@ fn gdn_rows(
 /// of the whole chunk are stored first. Queries that still see the whole
 /// context run as one causal attention pass over the cache; beyond that every
 /// query selects its own blocks.
+///
+/// `multi`: the rows are the next token of `n` different sequences instead
+/// (a few-row chunk). Row `t` is at `positions[t]`, writes its K/V to
+/// `slot[t]` and reads its sequence's blocks through row `t` of the block
+/// tables (`[n, max_blocks_per_seq]`); `start` is unused.
 pub(in crate::layers::qwen4_exp) fn attention(
     p: &Pass<'_>,
     config: &ModelConfig,
@@ -227,9 +244,13 @@ pub(in crate::layers::qwen4_exp) fn attention(
     kv: &PagedKvCache,
     meta: &AttnMetadataDev,
     start: usize,
+    multi: bool,
 ) -> Result<()> {
     let (gpu, s, stream, n) = (p.gpu, p.s, p.stream, p.n);
     let g = AttnGeom::new(config, q, w, kv)?;
+    if multi && (n > super::FEW_ROWS || meta.num_seqs != n) {
+        anyhow::bail!("{n} rows of {} sequences", meta.num_seqs);
+    }
     let q_dim = g.nq * g.hd;
     let index_width = ((g.heads + 1) * g.dim) as usize;
     // wide = per head [query | gate], then [.. | all gates]; mid_a = queries,
@@ -288,24 +309,46 @@ pub(in crate::layers::qwen4_exp) fn attention(
     cache_write(gpu, p.k, &g, s.k, s.v, meta.slot, n, stream)?;
     mark("attn_cache_write")?;
     p.linear(s.x, &w.index_qk, s.index_qk)?;
-    index_write(
-        gpu,
-        p.k,
-        &g,
-        w,
-        s.index_qk,
-        meta.block_table,
-        meta.positions,
-        n,
-        stream,
-    )?;
+    if !multi {
+        index_write(
+            gpu,
+            p.k,
+            &g,
+            w,
+            s.index_qk,
+            meta.block_table,
+            meta.positions,
+            n,
+            stream,
+        )?;
+    }
 
     mark("attn_index")?;
     let end = start + n as usize;
     let inv_sqrt_d = 1.0 / (g.hd as f32).sqrt();
-    // A few-row chunk attends query by query like decode (select_attend),
-    // so a verify step computes exactly what the decode steps would.
-    if end <= g.full_attention_tokens() && n > super::FEW_ROWS {
+    if multi {
+        // Index write and block selection row by row, each through its own
+        // sequence's block table, as that sequence's decode step does them.
+        let table_bytes = meta.max_blocks_per_seq as usize * 4;
+        for t in 0..n as usize {
+            let (index_qk, position) = (
+                s.index_qk.offset(t * index_width * 2),
+                meta.positions.offset(t * 4),
+            );
+            let table = meta.block_table.offset(t * table_bytes);
+            index_write(gpu, p.k, &g, w, index_qk, table, position, 1, stream)?;
+            let row = (
+                queries.offset(t * q_dim as usize * 2),
+                index_qk,
+                position,
+                out.offset(t * q_dim as usize * 2),
+            );
+            select_attend(gpu, p.k, &s.qsa, config, q, &g, w, row, table, 1, stream)?;
+        }
+    } else if end <= g.full_attention_tokens() && n > super::FEW_ROWS {
+        // (A few-row chunk attends query by query like decode,
+        // select_attend, so a verify step computes exactly what the decode
+        // steps would.)
         match g.nvfp4 {
             None => ops::prefill_attention_paged(
                 gpu,
