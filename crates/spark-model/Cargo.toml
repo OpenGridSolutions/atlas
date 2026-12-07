@@ -117,6 +117,10 @@ name = "qwen4_verify_rows_microtest"
 required-features = ["cuda", "gpu-examples"]
 
 [[example]]
+name = "qwen4_multi_seq_microtest"
+required-features = ["cuda", "gpu-examples"]
+
+[[example]]
 name = "qwen4_qsa_microtest"
 required-features = ["cuda", "gpu-examples"]
 

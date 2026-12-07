@@ -64,7 +64,15 @@ impl TransformerModel {
                 // ~nothing. Save logic + the secondary-stream ordering guard
                 // live in decode_checkpoint.rs (finish_leaf_snapshot).
                 let finish_snap = self.finish_leaf_snapshot(seq);
-                let keys = seq.block_keys.view(&seq.tokens, seq.tokens.len());
+                // Token-serial families resume at block boundaries only:
+                // no tail entry for the trailing partial block (see
+                // `serial_cache_prompt`).
+                let cached_len = if self.token_serial {
+                    seq.tokens.len() / bs * bs
+                } else {
+                    seq.tokens.len()
+                };
+                let keys = seq.block_keys.view(&seq.tokens, cached_len);
                 let acquired = if let Some(snap_id) = finish_snap {
                     let (displaced, acquired) = self.prefix_cache.insert_with_snapshot(
                         &keys,

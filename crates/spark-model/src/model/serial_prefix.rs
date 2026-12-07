@@ -87,7 +87,14 @@ impl TransformerModel {
         if !self.prefix_cache.is_active() || !seq.block_keys.is_cacheable() {
             return;
         }
-        let keys = seq.block_keys.view(tokens, tokens.len());
+        // Full blocks only. A view with a trailing partial block would
+        // register that block as a tail entry, and the cache takes no
+        // reference on tail blocks: the entry outlives the block. The next
+        // request with this prompt then matched the freed block; handing
+        // it back (`serial_resume`) put it on the free list a second time,
+        // and two owners got the same block later on.
+        let bs = self.kv_cache.lock().block_size();
+        let keys = seq.block_keys.view(tokens, tokens.len() / bs * bs);
         let acquired = self.prefix_cache.insert(
             &keys,
             &seq.block_table,

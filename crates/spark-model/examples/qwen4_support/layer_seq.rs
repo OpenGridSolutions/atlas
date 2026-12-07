@@ -104,6 +104,7 @@ impl<'a> Seq<'a> {
             history: &TOKENS[..start],
             tokens: &TOKENS[start..start + n],
             prefill,
+            row: 0,
             gpu,
             stream,
         };

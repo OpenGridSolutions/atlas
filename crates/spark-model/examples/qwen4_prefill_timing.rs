@@ -156,6 +156,7 @@ impl Bench<'_> {
             history: &history,
             tokens: &tokens,
             prefill,
+            row: 0,
             gpu: self.gpu,
             stream,
         };
