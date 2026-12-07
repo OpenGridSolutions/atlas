@@ -73,8 +73,7 @@ impl TransformerModel {
         media_digests: &[spark_runtime::block_keys::MediaDigest],
     ) -> spark_runtime::block_keys::BlockKeyChain {
         // Token-serial families reuse prefixes at block boundaries
-        // (`serial_prefix`); they stay out of the NVMe tier
-        // (`persists_to_kv_tier`).
+        // (`serial_prefix`), from memory and from the NVMe tier.
         let block_size = self.kv_cache.lock().block_size();
         spark_runtime::block_keys::BlockKeyChain::new(
             self.block_key_seed,

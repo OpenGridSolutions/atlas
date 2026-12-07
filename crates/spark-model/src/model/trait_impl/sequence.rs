@@ -395,8 +395,11 @@ impl TransformerModel {
         {
             let gpu = self.gpu.as_ref();
             let mut kv = self.kv_cache.lock();
+            // K, V and the auxiliary data of every layer, as
+            // `export_kv_block_dispatch` wrote them.
+            let aux = kv.aux_block_bytes();
             let expected_len: usize = (0..kv.num_layers())
-                .map(|l| kv.block_stride_bytes_for_layer(l) * 2)
+                .map(|l| kv.block_stride_bytes_for_layer(l) * 2 + aux)
                 .sum();
             for (next, (idx, payload)) in (ram_blocks..).zip(sorted) {
                 if *idx != next || *idx >= num_keys {
@@ -440,6 +443,20 @@ impl TransformerModel {
                         break;
                     }
                     off += 2 * stride;
+                    if aux > 0 {
+                        if let Err(e) = kv.write_aux_block_async(
+                            l,
+                            block_idx,
+                            &payload[off..off + aux],
+                            gpu,
+                            self.restore_stream,
+                        ) {
+                            tracing::error!("nvme-restore: aux write failed: {e:#}");
+                            write_ok = false;
+                            break;
+                        }
+                        off += aux;
+                    }
                 }
                 if !write_ok {
                     kv.free_block(block_idx);
@@ -473,9 +490,10 @@ impl TransformerModel {
         Ok(covered)
     }
 
-    /// NVMe-tier persist payload: K then V of every attention layer for
-    /// ONE logical block, concatenated in layer order. The counterpart
-    /// import re-splits by each layer's `block_stride_bytes_for_layer`.
+    /// NVMe-tier persist payload: K, V and the auxiliary data (where the
+    /// cache has an aux plane) of every attention layer for ONE logical
+    /// block, concatenated in layer order. The counterpart import re-splits
+    /// by each layer's `block_stride_bytes_for_layer` and the aux size.
     pub(super) fn export_kv_block_dispatch(
         &self,
         seq: &SequenceState,
@@ -491,6 +509,7 @@ impl TransformerModel {
             let (k_data, v_data) = kv.read_block(layer_idx, block_idx, gpu)?;
             out.extend_from_slice(&k_data);
             out.extend_from_slice(&v_data);
+            out.extend_from_slice(&kv.read_aux_block(layer_idx, block_idx, gpu)?);
         }
         Ok(out)
     }

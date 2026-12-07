@@ -141,6 +141,14 @@ impl KvTier {
             .count()
     }
 
+    /// Blocks of `keys` up to and including the deepest one with a state
+    /// record (`.ssm`) behind it; 0 when there is none (index-only).
+    pub fn probe_state_point(&self, keys: &[[u8; 16]]) -> usize {
+        keys.iter()
+            .rposition(|k| self.store.contains(k, Kind::Ssm))
+            .map_or(0, |j| j + 1)
+    }
+
     /// Staging fetch (runs on a blocking thread, NOT the scheduler):
     /// read `keys` in chain order, stopping at the first missing or
     /// invalid record (NVM-6 — the rest is recomputed). Returns
@@ -179,10 +187,7 @@ impl KvTier {
     /// to the writer queue; rejections land in the retry buffer.
     pub fn persist_sequence(&self, model: &dyn Model, seq: &mut SequenceState) {
         seq.block_keys.extend_to(&seq.tokens);
-        if !model.persists_to_kv_tier()
-            || !seq.block_keys.is_cacheable()
-            || seq.hss_window_start() != 0
-        {
+        if !seq.block_keys.is_cacheable() || seq.hss_window_start() != 0 {
             return;
         }
         // Validity cap (mirrors the prefill stale-V cap): prefill wrote
@@ -286,8 +291,11 @@ impl KvTier {
         // one framed payload — `[u64 kv_len][kv][ssm]` (ssm empty for
         // attention-only models, SSM-8). Only when every full block is
         // valid — a tail behind an unwritten gap would be unreachable
-        // anyway (its predecessors get GC'd as orphans).
-        if valid_tokens == seq.tokens.len()
+        // anyway (its predecessors get GC'd as orphans). Not for models
+        // that resume at state records only: those sit on block
+        // boundaries, a partial block is never taken up again.
+        if !model.restore_needs_state_point()
+            && valid_tokens == seq.tokens.len()
             && seq.block_table.len() > full
             && full == keys.len()
             && let Some(tail_key) = view.tail_key()

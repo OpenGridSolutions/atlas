@@ -575,12 +575,13 @@ pub trait Model: Send + Sync {
         Ok(0)
     }
 
-    /// Whether finished sequences of this model may be persisted to and
-    /// restored from the NVMe KV tier. Token-serial families keep
-    /// per-sequence data the tier does not carry (index plane, draft-head
-    /// layer) and stay in memory only.
-    fn persists_to_kv_tier(&self) -> bool {
-        true
+    /// Whether a restore from the NVMe KV tier is only usable up to a
+    /// stored state record (`.ssm`). Hybrid models recompute their
+    /// recurrent state over restored KV blocks; token-serial families
+    /// cannot (their layers advance state and KV together), so for them
+    /// blocks behind the deepest state record are not loaded.
+    fn restore_needs_state_point(&self) -> bool {
+        false
     }
 
     /// Whether the loaded model has a vision encoder: the server takes image

@@ -46,6 +46,52 @@ impl PagedKvCache {
         self.aux_block_bytes
     }
 
+    /// Host copy of `block_idx`'s auxiliary data in `layer_idx` (empty
+    /// without planes).
+    pub fn read_aux_block(
+        &self,
+        layer_idx: usize,
+        block_idx: u32,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Vec<u8>> {
+        let Some(pool) = self.aux_pool_ptr(layer_idx) else {
+            return Ok(Vec::new());
+        };
+        let mut data = vec![0u8; self.aux_block_bytes];
+        gpu.copy_d2h(
+            pool.offset(block_idx as usize * self.aux_block_bytes),
+            &mut data,
+        )?;
+        Ok(data)
+    }
+
+    /// Uploads `data` (one block's auxiliary data, as `read_aux_block`
+    /// returned it) into `block_idx` of `layer_idx` on `stream`.
+    pub fn write_aux_block_async(
+        &self,
+        layer_idx: usize,
+        block_idx: u32,
+        data: &[u8],
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let Some(pool) = self.aux_pool_ptr(layer_idx) else {
+            bail!("KV aux plane: no plane allocated");
+        };
+        if data.len() != self.aux_block_bytes {
+            bail!(
+                "KV aux plane: block of {} bytes, the plane holds {}",
+                data.len(),
+                self.aux_block_bytes
+            );
+        }
+        gpu.copy_h2d_async(
+            data,
+            pool.offset(block_idx as usize * self.aux_block_bytes),
+            stream,
+        )
+    }
+
     /// Blocks that fit into `available_bytes` when every block also carries
     /// `aux_bytes_per_block` in each layer's auxiliary plane.
     pub fn compute_num_blocks_with_aux(

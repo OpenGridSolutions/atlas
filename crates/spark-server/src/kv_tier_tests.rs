@@ -100,6 +100,24 @@ fn probe_restore_counts_only_the_contiguous_prefix() {
     assert_eq!(tier.probe_restore(&[]), 0);
 }
 
+/// A model that resumes at state records only gets the blocks up to the
+/// deepest one; without a record nothing is worth loading.
+#[test]
+fn probe_state_point_ends_at_the_deepest_state_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = open(dir.path(), 1 << 20);
+    for n in 1..=4 {
+        put(&tier, Kind::Kv, n, n - 1);
+    }
+    let keys = [key(1), key(2), key(3), key(4)];
+    assert_eq!(tier.probe_state_point(&keys), 0);
+    put(&tier, Kind::Ssm, 1, 1);
+    put(&tier, Kind::Ssm, 3, 3);
+    assert_eq!(tier.probe_state_point(&keys), 3);
+    assert_eq!(tier.probe_state_point(&keys[..2]), 1);
+    assert_eq!(tier.probe_state_point(&[]), 0);
+}
+
 /// T-NVM-03 / T-NVM-04: a flipped payload byte or a truncated file ends
 /// the restore chain BEFORE that block, deletes the record, and leaves
 /// the rest to recomputation. Nothing invalid is ever returned.

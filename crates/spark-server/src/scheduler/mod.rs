@@ -542,7 +542,7 @@ pub fn run(
                     let digests = req.media_digests();
                     let chain = model.build_block_key_chain(&prompt, &digests);
                     let (start_block, keys): (usize, Vec<[u8; 16]>) = {
-                        if !chain.is_cacheable() || !model.persists_to_kv_tier() {
+                        if !chain.is_cacheable() {
                             i += 1;
                             continue;
                         }
@@ -558,7 +558,10 @@ pub fn run(
                             .iter()
                             .map(|k| k.0)
                             .collect();
-                        let avail = tier.probe_restore(&keys);
+                        let mut avail = tier.probe_restore(&keys);
+                        if model.restore_needs_state_point() {
+                            avail = tier.probe_state_point(&keys[..avail]);
+                        }
                         if avail * bs < min_tokens {
                             i += 1;
                             continue;
@@ -571,6 +574,7 @@ pub fn run(
                     let store = Arc::clone(tier.store());
                     let tx = staged_tx.clone();
                     let hybrid = model.has_recurrent_state();
+                    let needs_point = model.restore_needs_state_point();
                     let bs = chain.block_size();
                     std::thread::spawn(move || {
                         // Hybrid models (SSM-4): pick the deepest `.ssm`
@@ -602,6 +606,11 @@ pub fn run(
                                     None => continue,
                                 }
                             }
+                        }
+                        if needs_point && ssm.is_none() {
+                            // No usable state record: blocks alone are of
+                            // no use to this model.
+                            kv_keys = &[];
                         }
                         let payloads =
                             crate::kv_tier::KvTier::fetch_blocks(&store, start_block, kv_keys);

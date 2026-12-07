@@ -40,8 +40,8 @@ impl Model for TransformerModel {
     fn has_vision_encoder(&self) -> bool {
         self.vision_encoder.is_some()
     }
-    fn persists_to_kv_tier(&self) -> bool {
-        !self.token_serial
+    fn restore_needs_state_point(&self) -> bool {
+        self.token_serial
     }
     fn prepare_vision_embed(&self, images: &[(Vec<f32>, usize, usize)]) -> Result<()> {
         self.prepare_vision_embed_dispatch(images)
