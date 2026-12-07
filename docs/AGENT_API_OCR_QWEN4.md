@@ -138,7 +138,7 @@ Je Seite: `page`, `html`, `markdown`, `chunks` (Layout-Blöcke `{label, bbox:
 | Kontextfenster | 1 048 576 Token je Sitzung, 4 Sitzungen |
 | Eingaben | Text und Bild (`image_url` als `data:`-URI oder Base64, keine http-URLs) |
 | Tempo (gemessen) | Einlesen etwa 600 Token/s; Ausgabe 21,5 Token/s, mit MTP 28–48 bei einer einzelnen Sitzung |
-| Gleichzeitige Anfragen | bis 4, sie werden nacheinander gerechnet: kein Zeitgewinn, und MTP greift nur bei genau einer aktiven Sitzung |
+| Gleichzeitige Anfragen | bis 4 in einem gemeinsamen Rechenschritt. Gemessen ohne MTP, Token/s je Sitzung bei 1 / 2 / 3 / 4 Sitzungen: 21,5 / 17,5 / 15,0 / 12,6 (gesamt 21,5 / 35 / 45 / 50). MTP greift nur bei genau einer aktiven Sitzung |
 | Schriften | chinesische, japanische und koreanische Zeichen kann das Modell auf diesem Server nicht ausgeben (`suppress_cjk_tokens`) |
 
 ### 4.2 Denken
@@ -210,9 +210,11 @@ Regeln für den Client:
 4. **Chat:** den Verlauf unverändert wieder mitschicken. Der Server setzt am
    Ende des vorigen Prompts auf und liest nur die letzte Antwort und die neue
    Nachricht ein.
-5. Der Cache lebt nur im Speicher: Er ist leer nach einem Modellwechsel (also
-   auch nach einem OCR-Lauf) und nach einem Server-Neustart. Die erste Anfrage
-   danach liest das Dokument einmal voll ein.
+5. Nach einem Modellwechsel (also auch nach einem OCR-Lauf) und nach einem
+   Server-Neustart holt der Server die Sitzung von der NVMe zurück, wenn
+   die Anfrage fertig gelaufen war. Gemessen mit 12 662 Token: 791 Blöcke in
+   51 ms geladen, Antwort identisch. Sitzungen liegen dort 30 Tage seit dem
+   letzten Zugriff. Die Wartezeit auf den Modellwechsel selbst bleibt.
 
 ### 4.6 Streaming
 

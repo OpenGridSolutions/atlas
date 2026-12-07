@@ -72,16 +72,16 @@ default_num_drafts = 3
 suppress_cjk_tokens = true
 
 # Admission cost constants (docs/design/deadline-admission.md), measured
-# 2026-12-05 on GB10 with tests/estimate_calibration.py --no-speculative
+# 2026-12-07 on GB10 with tests/estimate_calibration.py --no-speculative
 # against serve.sh (--max-batch-size 4): MTP's speed-up depends on the
-# text, the estimate must not. Sessions decode one after the other, so the
-# step grows with the batch (docs/design/qwen4-moe-port.md §6 No. 1);
+# text, the estimate must not. Up to 4 sessions decode in one joint step
+# (docs/design/qwen4-moe-port.md §5h; before: 45.5 / 88.6 / 174.4 ms);
 # batch 8 queues behind --max-batch-size 4. prefill_tok_s is the
-# 2000-token prompt (full attention); prompts beyond 2051 tokens ran at
-# about 336 tok/s before the grouped block selection, to be measured again.
+# 2000-token prompt; it falls with the depth of the context (385 tok/s
+# over the first 100k tokens, 76 tok/s at 800k).
 [estimate]
-prefill_tok_s = 652
-decode_step_ms = [45.5, 88.6, 174.4, 175.9]
+prefill_tok_s = 684
+decode_step_ms = [46.2, 56.5, 74.4, 75.6]
 
 # The native window is 1048576 tokens (config.json); the server caps every
 # session's window there. A session's window is the KV pool divided by

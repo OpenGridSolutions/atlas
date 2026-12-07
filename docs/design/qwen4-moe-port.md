@@ -713,6 +713,40 @@ Zu prüfen: `logs/concurrent_both.py` (Antworten bei Temperatur 0 gleich
 denen der Einzelsitzung), Schrittzeiten für 2 und 4 Sitzungen, danach
 `[estimate] decode_step_ms` neu messen.
 
+### Messung auf der GB10 (2026-12-07)
+
+- Gemeinsamer Schritt, ohne MTP (`logs/concurrent_speed.py`): 21,5 / 17,5 /
+  15,0 / 12,6 tok/s je Sitzung bei 1 / 2 / 3 / 4 Sitzungen, gesamt 21,5 /
+  35 / 45 / 50 (vorher bei 4: 5,7 je Sitzung). `[estimate] decode_step_ms`
+  = 46,2 / 56,5 / 74,4 / 75,6 (vorher 45,5 / 88,6 / 174,4 / 175,9).
+  Erwartet waren ≈ 60 ms bei 4; der Entwurfskopf wird weiter je Sitzung
+  einzeln nachgeführt (nicht profiliert).
+- `qwen4_multi_seq_microtest`: Ströme jeder Zeile nach jeder der ersten
+  vier Schichten und die Zustände danach bitgleich zu den Einzelschritten
+  (3 Sitzungen, 4 Schritte).
+- **Fehler in der Präfix-Wiederverwendung vom 2026-12-05, hier gefunden:**
+  Prompt und fertige Sequenz wurden mit ihrem angefangenen letzten Block
+  als Tail-Eintrag in den Radix-Cache eingetragen. Der Cache hält auf
+  Tail-Blöcke keine KV-Referenz; der Eintrag überlebte den Block. Die
+  nächste Anfrage mit demselben Prompt traf den freigegebenen Block, nahm
+  eine Referenz und gab ihn zurück (`serial_resume`): er stand zweimal in
+  der Frei-Liste und ging später an zwei Besitzer. Eine Sitzung nullte
+  dann beim Wechsel in einen neuen Block Blöcke ihres eigenen Kontexts
+  (erste Abweichung immer bei Position % 16 = 0, Logprob-Sprünge bis 0,9).
+  Einzeln selten, nach parallelen Sitzungen häufig. Behoben: keine
+  Tail-Einträge für `token_serial` (`serial_cache_prompt`,
+  `cache_sequence_dispatch`). Danach `logs/after_concurrency2.py`: zwei
+  Runden mit 4 parallelen Sitzungen und die Einzelläufe danach gleich dem
+  Einzellauf davor, Logprobs exakt. Der allgemeine Pfad der anderen
+  Familien trägt Tail-Blöcke genauso ohne KV-Referenz ein (gelesen, nicht
+  getestet).
+- NVMe (`logs/nvme_roundtrip.py`, 12 662 Token, Wechsel zum 80B und
+  zurück): 791 Blöcke in 51 ms importiert, Zustandspunkt bei 12 656,
+  Antwort identisch. Eine andere Frage zum selben Dokument fand danach
+  keinen Zustandspunkt (Blöcke im Speicher, nur der eine Punkt am
+  Prompt-Ende) und rechnete neu; die Staging-Regel lädt jetzt den tiefsten
+  Datensatz auch dann (Commit vom 2026-12-07, noch nicht gelaufen).
+
 ## 6. Schwächen der bisherigen Familien-Implementierung (Durchsicht 2026-12-04)
 
 Durchsicht des `qwen4_exp`-Codes, nur gelesen, nichts gemessen. „belegt“ =
@@ -743,11 +777,9 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 
 ## 7. Offen
 
-- **GPU-Prüfung von §5h** (NVMe-Auslagerung, gemeinsamer Decode-Schritt):
-  geschrieben und committet am 2026-12-07, noch nicht auf der GB10 gelaufen.
-- **Antworten aus dem Präfix-Cache weichen bei Temperatur 0 mitten im Text
-  ab** (etwa jede zweite ohne `logprobs`, keine mit `logprobs: true`,
-  15 von 15 gleich); Ursache offen.
+- Zustandspunkt-Nachladen bei Blöcken im Speicher (§5h) auf der GB10 prüfen;
+  Export-Dauer am Anfrageende bei großen Sitzungen messen; Tail-Einträge
+  der anderen Familien prüfen.
 - Präfix-Cache mit Dokumenten über 12 700 Token, mit Bildern und bei
   Flash-Next nicht gemessen.
 - Prompt-Länge je Anfrage ist nicht gedeckelt: 828 911 Token liefen

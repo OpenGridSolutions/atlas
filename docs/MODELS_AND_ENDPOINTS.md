@@ -137,9 +137,11 @@ verworfen.
   `usage.prompt_tokens_details.cached_tokens`). Den Anfang deshalb stabil
   halten und Wechselndes ans Ende stellen.
 - Mehr gleichzeitige Anfragen als Sitzungen werden eingereiht
-  (`--max-batch-size 4`, gilt für alle Modelle). Bei Qwen4 und Flash-Next
-  bringt Gleichzeitigkeit keinen Zeitgewinn: Sitzungen werden nacheinander
-  gerechnet.
+  (`--max-batch-size 4`, gilt für alle Modelle). Qwen4 rechnet bis zu 4
+  Sitzungen in einem gemeinsamen Schritt (gemessen ohne MTP: 21,5 / 17,5 /
+  15,0 / 12,6 Token/s je Sitzung bei 1 / 2 / 3 / 4 Sitzungen, gesamt bis
+  50); MTP greift nur bei einer einzelnen Sitzung. Flash-Next nutzt
+  denselben Code, dort nicht gemessen.
 
 **Welches `max_tokens`?**
 
@@ -186,9 +188,10 @@ verworfen.
   steht in `GET /v1/models` (`atlas.context.per_session`, §2.3) und in
   `GET /internal/state` (`capacity_profile.max_context_tokens`).
   Sessions, die ein Modellwechsel aus dem Speicher wirft, liegen im
-  NVMe-Store und werden beim nächsten Request zurückgeholt (nicht bei
-  Qwen4-35B-A3B und Qwen3.8-Flash-Next: deren Präfix-Cache lebt nur im
-  Speicher und ist nach einem Modellwechsel leer). Überlaufende Chat-Historien werden komprimiert statt abgelehnt
+  NVMe-Store und werden beim nächsten Request zurückgeholt (seit
+  2026-12-07 auch bei Qwen4-35B-A3B und Qwen3.8-Flash-Next; bei
+  Flash-Next nicht gemessen). Der Store hält sie 30 Tage seit dem letzten
+  Zugriff. Überlaufende Chat-Historien werden komprimiert statt abgelehnt
   (siehe [`design/context-compaction.md`](design/context-compaction.md)).
 - **Body-Limit:** 32 MB (`ATLAS_MAX_BODY_BYTES`).
 - **Request-ID:** jede Antwort trägt `X-Request-Id`.
