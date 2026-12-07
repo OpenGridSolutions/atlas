@@ -598,8 +598,9 @@ pub struct ServeArgs {
     pub persist_mode: String,
 
     /// Age (hours since last access) after which the GC deletes store
-    /// records (Ausgelagert → Gelöscht).
-    #[arg(long, default_value_t = 24)]
+    /// records (Ausgelagert → Gelöscht), in the directory of the loaded
+    /// model and in those of every other model. 720 h = 30 days.
+    #[arg(long, default_value_t = 720)]
     pub session_ttl_hours: u64,
 
     /// Garbage-collector interval in seconds.

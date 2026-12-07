@@ -231,6 +231,7 @@ fn worker(
                 if last_gc.elapsed() >= gc_interval {
                     last_gc = Instant::now();
                     store.run_gc();
+                    store.sweep_other_models();
                 }
                 let q = shared.queue.lock().expect("queue lock");
                 if q.closed && q.jobs.is_empty() {

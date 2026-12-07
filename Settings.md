@@ -181,7 +181,7 @@ ist.
 |---|---|---|
 | `--nvme-cache-dir` | – (aus) | Wurzel des content-addressierten KV-Block-Stores |
 | `--persist-mode` | `on_release` | `write_through` ist Stufe 2 und wird abgelehnt |
-| `--session-ttl-hours` | 24 | GC-Alter der Store-Dateien |
+| `--session-ttl-hours` | 720 | GC-Alter der Store-Dateien (30 Tage seit dem letzten Zugriff); gilt auch für die Verzeichnisse der nicht geladenen Modelle |
 | `--gc-interval-s` | 600 | GC-Intervall |
 | `--nvme-min-free-pct` | 10 | Mindestreserve auf der NVMe |
 | `--write-queue-max-mb` | 2048 | Byte-Limit der Schreib-Queue (voll ⇒ Block bleibt im RAM) |

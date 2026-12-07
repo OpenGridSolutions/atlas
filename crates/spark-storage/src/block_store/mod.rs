@@ -20,6 +20,7 @@
 mod gc;
 mod header;
 mod index;
+mod sweep;
 mod writer;
 
 pub use gc::GcOutcome;
