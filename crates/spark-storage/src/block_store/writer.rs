@@ -172,6 +172,9 @@ impl Drop for StoreWriter {
     }
 }
 
+/// Bytes written without a sync before the worker forces one.
+const SYNC_EVERY_BYTES: u64 = 1 << 30;
+
 fn worker(
     shared: Arc<Shared>,
     store: Arc<BlockStore>,
@@ -180,6 +183,7 @@ fn worker(
 ) {
     let mut last_gc = Instant::now();
     let mut last_index = Instant::now();
+    let mut unsynced = 0u64;
     loop {
         let job = {
             let mut q = shared.queue.lock().expect("queue lock");
@@ -206,13 +210,22 @@ fn worker(
 
         match job {
             Some(job) => {
-                if let Err(e) =
-                    store.put(job.kind, job.key, job.pred, job.token_count, &job.payload)
+                match store.put_unsynced(job.kind, job.key, job.pred, job.token_count, &job.payload)
                 {
-                    tracing::error!(
+                    Ok(true) => unsynced += job.payload.len() as u64,
+                    Ok(false) => {}
+                    Err(e) => tracing::error!(
                         key = %super::hex(&job.key),
                         "block-store write failed: {e:#}"
-                    );
+                    ),
+                }
+                // One sync for the run of records instead of one each: when
+                // the queue runs empty (a flush waits for exactly that) and
+                // every SYNC_EVERY_BYTES in between.
+                let empty = shared.queue.lock().expect("queue lock").jobs.is_empty();
+                if unsynced > 0 && (empty || unsynced >= SYNC_EVERY_BYTES) {
+                    store.sync_written();
+                    unsynced = 0;
                 }
                 shared.in_flight.store(false, Ordering::Release);
                 let q = shared.queue.lock().expect("queue lock");
