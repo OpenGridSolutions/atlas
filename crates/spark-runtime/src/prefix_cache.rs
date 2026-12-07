@@ -80,8 +80,8 @@ pub struct PrefixMatch {
     /// before treating them as live (the cache itself does not
     /// retain disk-side refs — see `RadixTree::lookup` for the bump).
     pub matched_disk_block_ids: Vec<u32>,
-    /// Number of tokens matched. Block-aligned, except when the view's
-    /// exact tail key also matched (then it equals the view length).
+    /// Number of tokens matched. Always block-aligned: the trailing
+    /// partial block of a sequence is never cached.
     pub matched_tokens: usize,
     /// SSM state snapshot ID at the deepest matched node (Marconi caching).
     /// When `Some`, the caller can restore SSM h_state + conv_state from
@@ -136,7 +136,7 @@ pub trait PrefixCache: Send + Sync {
     }
 
     /// Look up a key chain and return cached KV blocks for the longest
-    /// matching prefix (block-aligned, plus an optional exact-tail hit).
+    /// matching prefix (block-aligned).
     ///
     /// Increments ref_count on matched nodes so they survive eviction
     /// while the sequence is active. `session_hash` is used for SSM

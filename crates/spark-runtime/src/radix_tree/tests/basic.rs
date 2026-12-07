@@ -259,57 +259,6 @@ fn test_sub_block_tokens_ignored() {
     assert!(tree.lookup(&c.view(&tokens, 10), 0).is_empty());
 }
 
-#[test]
-fn test_exact_tail_reuse() {
-    let tree = RadixTree::new();
-    // 20 tokens: 1 full block + 4-token tail. block_table carries the
-    // tail's physical block as the extra entry.
-    let tokens: Vec<u32> = (0..20).collect();
-    let c = chain(&tokens);
-    tree.insert(&c.view(&tokens, 20), &[10, 11], &[], 0);
-
-    // Identical 20-token prompt: full block AND exact tail match.
-    let m = tree.lookup(&c.view(&tokens, 20), 0);
-    assert_eq!(m.matched_tokens, 20);
-    assert_eq!(m.matched_blocks, vec![10, 11]);
-    tree.release(&c.view(&tokens, 20));
-
-    // A longer prompt sharing the first 20 tokens matches only the full
-    // block — the tail block's KV covers positions 16..20 of a DIFFERENT
-    // physical layout and is matched exactly or not at all.
-    let longer: Vec<u32> = (0..36).collect();
-    let cl = chain(&longer);
-    let m = tree.lookup(&cl.view(&longer, 36), 0);
-    assert_eq!(m.matched_tokens, 16);
-    assert_eq!(m.matched_blocks, vec![10]);
-    tree.release(&cl.view(&longer, 36));
-}
-
-#[test]
-fn test_divergent_tails_coexist() {
-    let tree = RadixTree::new();
-    // Two sequences share block 0 but end in different tails.
-    let mut tokens_a: Vec<u32> = (0..16).collect();
-    tokens_a.extend([100, 101]);
-    let mut tokens_b: Vec<u32> = (0..16).collect();
-    tokens_b.extend([200, 201, 202]);
-
-    let ca = chain(&tokens_a);
-    let cb = chain(&tokens_b);
-    tree.insert(&ca.view(&tokens_a, 18), &[10, 50], &[], 0);
-    tree.insert(&cb.view(&tokens_b, 19), &[10, 60], &[], 0);
-
-    let ma = tree.lookup(&ca.view(&tokens_a, 18), 0);
-    assert_eq!(ma.matched_tokens, 18);
-    assert_eq!(ma.matched_blocks, vec![10, 50]);
-    tree.release(&ca.view(&tokens_a, 18));
-
-    let mb = tree.lookup(&cb.view(&tokens_b, 19), 0);
-    assert_eq!(mb.matched_tokens, 19);
-    assert_eq!(mb.matched_blocks, vec![10, 60]);
-    tree.release(&cb.view(&tokens_b, 19));
-}
-
 /// Issue #17 regression: when HSS is active, the cache must report which
 /// disk_block_ids it newly takes ownership of so the caller can balance
 /// `inc_disk_ref`/`dec_disk_ref`. Without this, the second request panics

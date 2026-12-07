@@ -15,13 +15,6 @@ use crate::prefix_cache::EvictGuard;
 
 type NodeId = usize;
 
-/// Cap on exact-tail entries stored per node. Tails are per-sequence
-/// endings (one per released conversation turn); a handful per node
-/// covers the realistic reuse window, and the cap bounds the growth of
-/// un-refcounted partial blocks (the pre-key code had a single slot
-/// whose overwrite had the same dropped-block semantics).
-const MAX_TAILS_PER_NODE: usize = 8;
-
 pub(super) struct RadixNode {
     /// Children keyed by the child block's chain key.
     children: HashMap<BlockKey, NodeId>,
@@ -40,12 +33,6 @@ pub(super) struct RadixNode {
     parent: Option<NodeId>,
     /// Chain key that leads from parent to this node (for cleanup).
     parent_key: Option<BlockKey>,
-    /// Exact-tail entries: the trailing sub-block of a cached sequence,
-    /// keyed by its tail key (`H(k_i ‖ tail_tokens ‖ tail_digests)`).
-    /// Value: `(physical_block, disk_block_id)`. Matched only exactly —
-    /// key equality implies identical tail tokens AND media. Insertion
-    /// order preserved for the size cap (oldest dropped first).
-    tails: Vec<(BlockKey, u32, u32)>,
 }
 
 /// Inner state protected by mutex.
@@ -67,7 +54,6 @@ impl RadixTreeInner {
             last_access: 0,
             parent: None,
             parent_key: None,
-            tails: Vec::new(),
         };
         Self {
             nodes: vec![root],
@@ -98,21 +84,18 @@ impl RadixTreeInner {
     /// disk-id vec parallels matched_blocks; entries are `u32::MAX` on
     /// nodes that were inserted before HSS engaged (caller's
     /// responsibility to filter / treat MAX as "no disk-side ref to
-    /// bump"). `tail_key`/`tail_len` describe the view's trailing
-    /// sub-block (if any): after the deepest full-block match, an exact
-    /// tail entry on the current node extends the match to the full view.
-    pub(super) fn walk(
-        &self,
-        keys: &[BlockKey],
-        tail_key: Option<BlockKey>,
-        tail_len: usize,
-        block_size: usize,
-    ) -> (Vec<u32>, Vec<u32>, usize) {
+    /// bump"). Full blocks only: the trailing partial block of a sequence
+    /// is never cached. The cache holds no KV reference on it, and the
+    /// sequence that would take it over writes its own tokens behind the
+    /// shared part — so the entry outlived its block (freed, handed to
+    /// another sequence) or was overwritten by a second user. Sharing
+    /// part of a block needs copy-on-write; until then a repeated prompt
+    /// recomputes its last `len % block_size` tokens.
+    pub(super) fn walk(&self, keys: &[BlockKey], block_size: usize) -> (Vec<u32>, Vec<u32>, usize) {
         let mut current = self.root;
         let mut matched_blocks = Vec::new();
         let mut matched_disk = Vec::new();
         let mut matched_tokens = 0;
-        let mut complete = true;
 
         for key in keys {
             match self.nodes[current].children.get(key) {
@@ -123,22 +106,8 @@ impl RadixTreeInner {
                     matched_tokens += block_size;
                     current = child;
                 }
-                _ => {
-                    complete = false;
-                    break;
-                }
+                _ => break,
             }
-        }
-
-        // Exact-tail matching: only when every full block matched does the
-        // view's tail key apply at `current`.
-        if complete
-            && let Some(tk) = tail_key
-            && let Some(&(_, block, disk)) = self.nodes[current].tails.iter().find(|t| t.0 == tk)
-        {
-            matched_blocks.push(block);
-            matched_disk.push(disk);
-            matched_tokens += tail_len;
         }
 
         (matched_blocks, matched_disk, matched_tokens)
@@ -196,9 +165,8 @@ impl RadixTreeInner {
     /// Insert blocks into the tree. Skips blocks that already exist.
     /// Snapshot storage is handled externally by SsmSnapshotIndex.
     ///
-    /// `keys` are the chain keys of the sequence's full blocks;
-    /// `tail_key` the exact key of the trailing sub-block (when
-    /// `block_table` has one more entry than `keys` covers).
+    /// `keys` are the chain keys of the sequence's full blocks; a
+    /// trailing partial block in `block_table` is not cached (see `walk`).
     ///
     /// `matched_tokens` is the prefix length the inserting sequence already
     /// acquired via `lookup()`'s `inc_refs` (those nodes' ref_count was
@@ -211,7 +179,6 @@ impl RadixTreeInner {
     pub(super) fn insert(
         &mut self,
         keys: &[BlockKey],
-        tail_key: Option<BlockKey>,
         block_table: &[u32],
         disk_block_ids: &[u32],
         block_size: usize,
@@ -279,7 +246,6 @@ impl RadixTreeInner {
                     last_access: access,
                     parent: Some(current),
                     parent_key: Some(*key),
-                    tails: Vec::new(),
                 };
                 let child_id = self.alloc_node(node);
                 self.nodes[current].children.insert(*key, child_id);
@@ -287,39 +253,6 @@ impl RadixTreeInner {
                     newly_acquired.push(disk_id);
                 }
                 current = child_id;
-            }
-        }
-
-        // Trailing sub-block: store as an exact-tail entry on the deepest
-        // node reached (never on the root — a tail without any full block
-        // in front has no stable anchor, matching the old partial_suffix
-        // root guard).
-        if let Some(tk) = tail_key
-            && block_table.len() > num_blocks
-            && current != self.root
-        {
-            let tail_block = block_table[num_blocks];
-            let tail_disk = if hss_active && disk_block_ids.len() > num_blocks {
-                disk_block_ids[num_blocks]
-            } else {
-                u32::MAX
-            };
-            let node = &mut self.nodes[current];
-            if let Some(entry) = node.tails.iter_mut().find(|t| t.0 == tk) {
-                // Same key = same content; refresh the stored block ids.
-                entry.1 = tail_block;
-                entry.2 = tail_disk;
-            } else {
-                if node.tails.len() >= MAX_TAILS_PER_NODE {
-                    // Drop the oldest tail. Its physical block stays with
-                    // whatever refcount the kv_cache holds — identical
-                    // semantics to the pre-key single-slot overwrite.
-                    node.tails.remove(0);
-                }
-                node.tails.push((tk, tail_block, tail_disk));
-                if hss_active && tail_disk != u32::MAX {
-                    newly_acquired.push(tail_disk);
-                }
             }
         }
 
@@ -378,8 +311,7 @@ impl RadixTreeInner {
                 Some((node_id, _)) => {
                     if let Some(g) = guard {
                         let node = &self.nodes[node_id];
-                        let persisted = node.parent_key.as_ref().is_none_or(|k| g(&k.0, false))
-                            && node.tails.iter().all(|(tk, _, _)| g(&tk.0, true));
+                        let persisted = node.parent_key.as_ref().is_none_or(|k| g(&k.0, false));
                         if !persisted {
                             unpersisted += 1;
                         }
@@ -388,12 +320,6 @@ impl RadixTreeInner {
                     let disk = self.nodes[node_id].disk_block_id;
                     freed_phys.push(block);
                     freed_disk.push(disk);
-
-                    for (_, tail_block, tail_disk) in std::mem::take(&mut self.nodes[node_id].tails)
-                    {
-                        freed_phys.push(tail_block);
-                        freed_disk.push(tail_disk);
-                    }
 
                     if let Some(parent_id) = self.nodes[node_id].parent
                         && let Some(key) = self.nodes[node_id].parent_key
@@ -406,7 +332,6 @@ impl RadixTreeInner {
                     self.nodes[node_id].children.clear();
                     self.nodes[node_id].parent = None;
                     self.nodes[node_id].parent_key = None;
-                    self.nodes[node_id].tails = Vec::new();
                     self.free_nodes.push(node_id);
                 }
                 None => break,

@@ -61,12 +61,10 @@ impl PrefixCache for RadixTree {
             return PrefixMatch::empty();
         }
         let block_size = keys.block_size();
-        let tail_len = keys.total_tokens() % block_size;
         // Phase 1: walk tree (lock inner, then release)
         let (matched_blocks, matched_disk_block_ids, matched_tokens) = {
             let mut inner = self.inner.lock();
-            let (blocks, disk, matched) =
-                inner.walk(keys.full_keys(), keys.tail_key(), tail_len, block_size);
+            let (blocks, disk, matched) = inner.walk(keys.full_keys(), block_size);
             if matched > 0 {
                 inner.inc_refs(keys.full_keys(), matched / block_size);
                 crate::prefix_cache::record_cache_hit(matched);
@@ -108,11 +106,7 @@ impl PrefixCache for RadixTree {
             return 0;
         }
         let block_size = keys.block_size();
-        let tail_len = keys.total_tokens() % block_size;
-        self.inner
-            .lock()
-            .walk(keys.full_keys(), keys.tail_key(), tail_len, block_size)
-            .2
+        self.inner.lock().walk(keys.full_keys(), block_size).2
     }
 
     fn insert(
@@ -127,7 +121,6 @@ impl PrefixCache for RadixTree {
         }
         self.inner.lock().insert(
             keys.full_keys(),
-            keys.tail_key(),
             block_table,
             disk_block_ids,
             keys.block_size(),
@@ -150,7 +143,6 @@ impl PrefixCache for RadixTree {
         // Phase 1: insert tree nodes (lock inner, then release)
         let newly_acquired = self.inner.lock().insert(
             keys.full_keys(),
-            keys.tail_key(),
             block_table,
             disk_block_ids,
             keys.block_size(),

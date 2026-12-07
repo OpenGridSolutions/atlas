@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Snapshot-side tests: intermediate snapshots, exact-tail matching,
+//! Snapshot-side tests: intermediate snapshots, partial trailing blocks,
 //! and the standalone snapshot index LRU/session/overwrite behaviours.
 
 use crate::block_keys::{BlockKeyChain, seed};
@@ -116,120 +116,54 @@ fn test_intermediate_snapshot_survives_tree_eviction() {
     assert_eq!(snap, Some(50));
 }
 
-// ── Exact-tail tests (sub-block trailing remainder) ──
+// ── Trailing partial block: never cached ──
 
 #[test]
-fn test_tail_insert_and_lookup() {
+fn test_partial_block_is_never_handed_out() {
+    // The cache holds no KV reference on a trailing partial block and
+    // the next user would write its own tokens into it: a repeated
+    // prompt matches the full blocks only.
     let tree = RadixTree::new();
-    // 20 tokens = 1 full block (16) + 4 tail
+    // 20 tokens = 1 full block (16) + 4 in a partial block
     let tokens: Vec<u32> = (0..20).collect();
-    let block_table = vec![10, 20]; // block for full + block for tail
     let c = chain(&tokens);
 
-    tree.insert(&c.view(&tokens, 20), &block_table, &[], 0);
+    tree.insert(&c.view(&tokens, 20), &[10, 20], &[], 0);
+    assert_eq!(tree.peek_matched_tokens(&c.view(&tokens, 20)), 16);
     let m = tree.lookup(&c.view(&tokens, 20), 0);
 
-    // Should match all 20 tokens (16 full + 4 exact tail)
-    assert_eq!(m.matched_tokens, 20);
-    assert_eq!(m.matched_blocks, vec![10, 20]);
+    assert_eq!(m.matched_tokens, 16);
+    assert_eq!(m.matched_blocks, vec![10]);
     tree.release(&c.view(&tokens, 20));
 }
 
 #[test]
-fn test_tail_no_match_different_suffix() {
+fn test_eviction_leaves_the_partial_block_to_its_sequence() {
     let tree = RadixTree::new();
-    // Insert 20 tokens
-    let tokens_a: Vec<u32> = (0..20).collect();
-    let ca = chain(&tokens_a);
-    tree.insert(&ca.view(&tokens_a, 20), &[10, 20], &[], 0);
-
-    // Lookup 20 tokens with different suffix (same first 16, different last 4)
-    let mut tokens_b: Vec<u32> = (0..16).collect();
-    tokens_b.extend(100..104);
-    let cb = chain(&tokens_b);
-    let m = tree.lookup(&cb.view(&tokens_b, 20), 0);
-
-    // Should match only 16 full-block tokens (tail key differs)
-    assert_eq!(m.matched_tokens, 16);
-    assert_eq!(m.matched_blocks, vec![10]);
-    tree.release(&cb.view(&tokens_b, 20));
-}
-
-#[test]
-fn test_tail_not_matched_for_full_block_request() {
-    let tree = RadixTree::new();
-    // Insert 20 tokens (1 full + 4 tail)
-    let tokens: Vec<u32> = (0..20).collect();
-    let c = chain(&tokens);
-    tree.insert(&c.view(&tokens, 20), &[10, 20], &[], 0);
-
-    // Lookup 32 tokens — 2 full blocks in request; no tail in the view
-    // (32 % 16 == 0), so the tail entry is skipped.
-    let tokens_32: Vec<u32> = (0..32).collect();
-    let c32 = chain(&tokens_32);
-    let m = tree.lookup(&c32.view(&tokens_32, 32), 0);
-
-    // Only first full block matches (second block [16..32] has no matching tree node)
-    assert_eq!(m.matched_tokens, 16);
-    assert_eq!(m.matched_blocks, vec![10]);
-    tree.release(&c32.view(&tokens_32, 32));
-}
-
-#[test]
-fn test_tail_eviction_frees_both_blocks() {
-    let tree = RadixTree::new();
-    // Insert 20 tokens (1 full block + 4 tail) + release inserting seq
     let tokens: Vec<u32> = (0..20).collect();
     let c = chain(&tokens);
     tree.insert(&c.view(&tokens, 20), &[10, 20], &[], 0);
     tree.release(&c.view(&tokens, 20));
 
-    // Evict 1 — should free block 10 (full) AND block 20 (tail entry)
-    let evicted = tree.evict(1);
-    assert!(evicted.physical.contains(&10));
-    assert!(evicted.physical.contains(&20));
+    // Block 20 belongs to the sequence alone (freed with it, possibly
+    // owned by another one by now): eviction must not free it again.
+    let evicted = tree.evict(8);
+    assert_eq!(evicted.physical, vec![10]);
 }
 
 #[test]
-fn test_tail_coexists_with_extension() {
+fn test_partial_block_multi_block_prefix() {
     let tree = RadixTree::new();
-    // Insert 20 tokens (1 full + 4 tail)
-    let tokens_20: Vec<u32> = (0..20).collect();
-    let c20 = chain(&tokens_20);
-    tree.insert(&c20.view(&tokens_20, 20), &[10, 20], &[], 0);
-
-    // Insert 32 tokens (2 full blocks, extends past the tail). Tail keys
-    // are content-addressed, so the extension does NOT clear the tail —
-    // both the 20-token ending and the 32-token path stay reachable.
-    let tokens_32: Vec<u32> = (0..32).collect();
-    let c32 = chain(&tokens_32);
-    tree.insert(&c32.view(&tokens_32, 32), &[10, 30], &[], 0);
-
-    let m = tree.lookup(&c20.view(&tokens_20, 20), 0);
-    assert_eq!(m.matched_tokens, 20);
-    assert_eq!(m.matched_blocks, vec![10, 20]);
-    tree.release(&c20.view(&tokens_20, 20));
-
-    let m = tree.lookup(&c32.view(&tokens_32, 32), 0);
-    assert_eq!(m.matched_tokens, 32);
-    assert_eq!(m.matched_blocks, vec![10, 30]);
-    tree.release(&c32.view(&tokens_32, 32));
-}
-
-#[test]
-fn test_tail_multi_block_prefix() {
-    let tree = RadixTree::new();
-    // 396 tokens = 24 full blocks + 12 tail
+    // 396 tokens = 24 full blocks + 12 in a partial block
     let tokens: Vec<u32> = (0..396).collect();
     let block_table: Vec<u32> = (0..25).collect();
     let c = chain(&tokens);
-    // block_table[24] = tail block
 
     tree.insert(&c.view(&tokens, 396), &block_table, &[], 0);
     let m = tree.lookup(&c.view(&tokens, 396), 0);
 
-    assert_eq!(m.matched_tokens, 396);
-    assert_eq!(m.matched_blocks.len(), 25);
+    assert_eq!(m.matched_tokens, 384);
+    assert_eq!(m.matched_blocks.len(), 24);
     tree.release(&c.view(&tokens, 396));
 }
 
