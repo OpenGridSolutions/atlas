@@ -444,6 +444,7 @@ mod pipeline_helpers;
 mod qwen3_coder;
 mod qwen3_xml;
 mod streaming;
+mod streaming_bounds;
 mod streaming_emit;
 mod streaming_impl;
 mod type_coerce;
@@ -465,6 +466,7 @@ use pipeline_helpers::*;
 pub use qwen3_coder::*;
 pub use qwen3_xml::*;
 pub use streaming::*;
+use streaming_bounds::*;
 pub use type_coerce::coerce_all;
 pub use validation::*;
 

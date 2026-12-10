@@ -58,29 +58,15 @@ impl StreamingToolDetector {
     pub fn process(&mut self, new_text: &str) -> Vec<DetectorOutput> {
         let mut outputs = Vec::new();
         self.buffer.push_str(new_text);
+        // The call just closed was followed by another one in its wrapper.
+        let mut reopen = false;
         loop {
+            self.inside_tag |= std::mem::take(&mut reopen);
             if self.inside_tag {
-                // Check for closing tag. Recognised forms:
-                //   - `</tool_call>` (hermes / qwen3-coder, 12 chars)
-                //   - `<tool_call|>` (gemma-4, 12 chars)
-                //   - `</minimax:tool_call>` (MiniMax canonical, 20 chars)
-                //   - `</minimax:_call>` (MiniMax BPE-broken — F73 / fix42)
-                let close_pos = self
-                    .buffer
-                    .find("</tool_call>")
-                    .map(|p| (p, 12usize))
-                    .or_else(|| self.buffer.find("<tool_call|>").map(|p| (p, 12usize)))
-                    .or_else(|| {
-                        self.buffer
-                            .find("</minimax:tool_call>")
-                            .map(|p| (p, "</minimax:tool_call>".len()))
-                    })
-                    .or_else(|| {
-                        self.buffer
-                            .find("</minimax:_call>")
-                            .map(|p| (p, "</minimax:_call>".len()))
-                    });
-                if let Some((end, close_len)) = close_pos {
+                // End of this call: the wrapper's closer, or the next
+                // `<function=` in the same wrapper (see `call_close`).
+                if let Some((end, close_len, stays_open)) = call_close(&self.buffer) {
+                    reopen = stays_open;
                     let idx = self.call_counter as usize;
 
                     if self.current_tc_name.is_some() {
@@ -255,27 +241,7 @@ impl StreamingToolDetector {
                 let consumed = json_rel + json_end_rel;
                 self.buffer = self.buffer[consumed..].to_string();
                 continue;
-            } else if let Some((start, tag_len)) = self
-                .buffer
-                .find("<tool_call>")
-                .map(|p| (p, 11usize))
-                .or_else(|| self.buffer.find("<|tool_call>").map(|p| (p, 12usize)))
-                .or_else(|| {
-                    self.buffer
-                        .find("<minimax:tool_call>")
-                        .map(|p| (p, "<minimax:tool_call>".len()))
-                })
-                .or_else(|| {
-                    self.buffer
-                        .find("<minimax:_call>")
-                        .map(|p| (p, "<minimax:_call>".len()))
-                })
-            {
-                // Recognised opener forms:
-                //   - `<tool_call>` (hermes / qwen3-coder, 11 chars)
-                //   - `<|tool_call>` (gemma-4, 12 chars)
-                //   - `<minimax:tool_call>` (MiniMax canonical, 19 chars)
-                //   - `<minimax:_call>` (MiniMax BPE-broken — F73 / fix42)
+            } else if let Some((start, tag_len)) = wrapper_open(&self.buffer) {
                 let before = self.buffer[..start].to_string();
                 self.buffer = self.buffer[start + tag_len..].to_string();
                 self.inside_tag = true;

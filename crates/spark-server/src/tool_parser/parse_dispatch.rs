@@ -28,6 +28,26 @@ pub(super) fn contain_unterminated_call_tail(rest: &str) -> &str {
     }
 }
 
+/// Text next to a wrapped call: `<function=…>` blocks in it are calls
+/// (the model left the wrapper out), the remainder is content. Returns the
+/// number of calls taken.
+fn take_bare_calls(text: &str, calls: &mut Vec<ToolCall>, content: &mut Vec<String>) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    if text.contains("<function=") {
+        let (rest, bare) = parse_bare_function_calls(text);
+        if !bare.is_empty() {
+            let n = bare.len() as u32;
+            calls.extend(bare);
+            content.extend(rest.filter(|r| !r.trim().is_empty()));
+            return n;
+        }
+    }
+    content.push(text.to_string());
+    0
+}
+
 /// Parse tool calls from completed model output.
 ///
 /// Scans for `<tool_call></tool_call>` tags and auto-detects inner format
@@ -71,6 +91,9 @@ pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
     } else {
         text
     };
+    // Several `<function=…>` blocks in one wrapper are several calls.
+    let split = one_wrapper_per_call(text);
+    let text: &str = &split;
     let mut calls = Vec::new();
     let mut content_parts = Vec::new();
     let mut rest = text;
@@ -116,10 +139,7 @@ pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
     loop {
         match rest.find("<tool_call>") {
             Some(start) => {
-                let before = rest[..start].trim();
-                if !before.is_empty() {
-                    content_parts.push(before.to_string());
-                }
+                idx += take_bare_calls(rest[..start].trim(), &mut calls, &mut content_parts);
                 rest = &rest[start + 11..];
                 match find_unescaped_tool_call_close(rest) {
                     Some(end) => {
@@ -158,9 +178,15 @@ pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
                 }
             }
             None => {
-                let after = rest.trim();
-                if !after.is_empty() {
-                    content_parts.push(after.to_string());
+                // Only next to wrapped calls: a response without any
+                // wrapper goes through the fallbacks below.
+                if calls.is_empty() {
+                    let after = rest.trim();
+                    if !after.is_empty() {
+                        content_parts.push(after.to_string());
+                    }
+                } else {
+                    take_bare_calls(rest.trim(), &mut calls, &mut content_parts);
                 }
                 break;
             }
