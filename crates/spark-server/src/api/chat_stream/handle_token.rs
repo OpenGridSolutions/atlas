@@ -373,7 +373,14 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
     // `IncrementalDetokenizer.update`). All the state mutation lives in
     // `apply_stop_string_holdback` so the algorithm can be unit-tested
     // without spinning up a full `StreamCtx`.
-    if !ctx.stop_strings.is_empty() && !state.stop_string_triggered {
+    // The response has ended (stop string matched earlier, or a tool-call
+    // guard closed it): what the model still produces until the scheduler
+    // stops is not part of it. Passing it on raw sent a tool call that
+    // followed a tripped guard to the client as plain text.
+    if state.stop_string_triggered {
+        return sse_events;
+    }
+    if !ctx.stop_strings.is_empty() {
         delta = apply_stop_string_holdback(
             &delta,
             &ctx.stop_strings,
@@ -390,13 +397,13 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Sse
         }
     }
 
+    // A stop string matched in this delta: `delta` is the text in front
+    // of it, the last content of the response.
     if state.stop_string_triggered {
-        if !delta.is_empty() {
-            let chunk = ChatCompletionChunk::content_chunk(&ctx.model, &ctx.id, delta)
-                .with_token_ids(state.take_ids_if(ctx.req_return_token_ids));
-            let json = serde_json::to_string(&chunk).unwrap_or_default();
-            sse_events.push(Ok(Event::default().data(json)));
-        }
+        let chunk = ChatCompletionChunk::content_chunk(&ctx.model, &ctx.id, delta)
+            .with_token_ids(state.take_ids_if(ctx.req_return_token_ids));
+        let json = serde_json::to_string(&chunk).unwrap_or_default();
+        sse_events.push(Ok(Event::default().data(json)));
         return sse_events;
     }
 

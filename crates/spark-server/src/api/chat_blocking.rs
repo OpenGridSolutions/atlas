@@ -390,9 +390,7 @@ async fn build_choice_message(
             message.content = content;
             if !validated.valid.is_empty() {
                 for tc in &validated.valid {
-                    let p: String = tc.function.arguments.chars().take(120).collect();
-                    let s = ["", "…"][usize::from(tc.function.arguments.len() > p.len())];
-                    tracing::info!("Tool call: {}({p}{s})", tc.function.name);
+                    super::chat_stream::log_tool_call(&tc.function.name, &tc.function.arguments);
                     crate::metrics::TOOL_CALLS_TOTAL.inc();
                 }
                 message.tool_calls = Some(validated.valid);

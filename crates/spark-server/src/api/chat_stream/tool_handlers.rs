@@ -127,13 +127,7 @@ pub(super) fn handle_complete_tool_call(
             ctx.max_tool_calls_per_response,
             &mut state.stop_string_triggered,
         );
-        let preview: String = tc.function.arguments.chars().take(120).collect();
-        let s = if tc.function.arguments.len() > preview.len() {
-            "…"
-        } else {
-            ""
-        };
-        tracing::info!("Tool call: {}({preview}{s})", tc.function.name);
+        log_tool_call(&tc.function.name, &tc.function.arguments);
         crate::metrics::TOOL_CALLS_TOTAL.inc();
         let start = ChatCompletionChunk::tool_call_start_chunk(&ctx.model, &ctx.id, tc, tc_idx);
         sse_events.push(Ok(
@@ -166,15 +160,14 @@ pub(super) fn handle_complete_tool_call(
         // runaway loops in the complete-tool-call path that
         // tool_arg_dedup misses because of args drift.
         let run_len = advance_name_run(&mut state.name_run, &tc.function.name);
-        if run_len >= MAX_CONSEC_SAME_NAME_CALLS {
+        if name_run_capped(run_len, crate::scheduler::disable_watchdogs()) {
             tracing::warn!(
                 tool = %tc.function.name,
                 run = run_len,
                 "Bug-2 name-run cap tripped (complete-call path): {run_len} successive `{}` tool calls; ending response",
                 tc.function.name
             );
-            state.stop_string_triggered = true;
-            state.tool_loop_capped = true;
+            end_response_capped(state);
         }
         bump_f12_tool_call_count(
             &mut state.tool_calls_emitted_count,
@@ -183,13 +176,7 @@ pub(super) fn handle_complete_tool_call(
         );
         // Successful complete-call path — log + metric to match the
         // blocking and incremental-streaming paths.
-        let preview: String = tc.function.arguments.chars().take(120).collect();
-        let s = if tc.function.arguments.len() > preview.len() {
-            "…"
-        } else {
-            ""
-        };
-        tracing::info!("Tool call: {}({preview}{s})", tc.function.name);
+        log_tool_call(&tc.function.name, &tc.function.arguments);
         crate::metrics::TOOL_CALLS_TOTAL.inc();
         let start = ChatCompletionChunk::tool_call_start_chunk(&ctx.model, &ctx.id, tc, tc_idx);
         sse_events.push(Ok(
@@ -418,6 +405,30 @@ pub(super) fn handle_tool_call_args_fragment(
 /// run length. Pure over the `Option` state so the #192 parallel fan-out
 /// contract (N same-name calls with distinct args below the cap must NOT be
 /// treated as a doom loop) is unit-testable without a `StreamState`.
+/// The name-run cap is a loop watchdog: it cannot tell a runaway loop
+/// from a batch (nine catalog items are nine `upsert_item` calls), so
+/// `ATLAS_DISABLE_WATCHDOGS=1` switches it off with the others.
+fn name_run_capped(run_len: u32, watchdogs_off: bool) -> bool {
+    !watchdogs_off && run_len >= MAX_CONSEC_SAME_NAME_CALLS
+}
+
+/// A tool-call loop guard ends the response: nothing after this point
+/// reaches the client (`handle_token` drops it) and the scheduler stops
+/// generating.
+fn end_response_capped(state: &mut StreamState) {
+    state.stop_string_triggered = true;
+    state.tool_loop_capped = true;
+    state
+        .cancel_flag
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Name and argument size only: the arguments are request data and stay
+/// out of the server log.
+pub(crate) fn log_tool_call(name: &str, arguments: &str) {
+    tracing::info!("Tool call: {name} ({} bytes of arguments)", arguments.len());
+}
+
 fn advance_name_run(name_run: &mut Option<(String, u32)>, name: &str) -> u32 {
     let run_len = match name_run {
         Some((prev, n)) if prev == name => *n + 1,
@@ -473,25 +484,20 @@ pub(super) fn handle_tool_call_end(state: &mut StreamState, _ctx: &StreamCtx, id
             state.tool_loop_capped = true;
         }
         let run_len = advance_name_run(&mut state.name_run, &name);
-        if run_len >= MAX_CONSEC_SAME_NAME_CALLS && !state.stop_string_triggered {
+        if name_run_capped(run_len, crate::scheduler::disable_watchdogs())
+            && !state.stop_string_triggered
+        {
             tracing::warn!(
                 tool = %name,
                 run = run_len,
                 "Bug-2 name-run cap tripped: {run_len} successive `{name}` tool calls; ending response (F11 missed because args drift)"
             );
-            state.stop_string_triggered = true;
-            state.tool_loop_capped = true;
+            end_response_capped(state);
         }
         if !state.stop_string_triggered {
             // Successful streaming tool call — log + metric to match the
             // blocking and complete-call paths.
-            let preview: String = args_json.chars().take(120).collect();
-            let s = if args_json.len() > preview.len() {
-                "…"
-            } else {
-                ""
-            };
-            tracing::info!("Tool call: {name}({preview}{s})");
+            log_tool_call(&name, &args_json);
             crate::metrics::TOOL_CALLS_TOTAL.inc();
         }
     }
@@ -504,7 +510,14 @@ mod name_run_cap_tests {
     //! classified as a doom loop (live 2026-07-02: the old cap of 3 flipped a
     //! clean 3-call hermes turn to finish_reason="length"); a genuine
     //! same-name runaway must still trip the cap before the F12 total cap.
-    use super::{MAX_CONSEC_SAME_NAME_CALLS, advance_name_run};
+    use super::{MAX_CONSEC_SAME_NAME_CALLS, advance_name_run, name_run_capped};
+
+    #[test]
+    fn switched_off_with_the_watchdogs() {
+        assert!(name_run_capped(MAX_CONSEC_SAME_NAME_CALLS, false));
+        assert!(!name_run_capped(MAX_CONSEC_SAME_NAME_CALLS - 1, false));
+        assert!(!name_run_capped(MAX_CONSEC_SAME_NAME_CALLS * 4, true));
+    }
 
     #[test]
     fn three_call_parallel_fanout_stays_under_cap() {

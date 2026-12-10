@@ -43,6 +43,7 @@ use super::inference_types::{GrammarSpec, InferenceRequest, StreamEvent};
 
 use ctx::StreamCtx;
 use state::StreamState;
+pub(crate) use tool_handlers::log_tool_call;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn chat_completions_stream(
@@ -181,7 +182,13 @@ pub(crate) async fn chat_completions_stream(
     let max_tool_calls_per_response: usize = std::env::var("ATLAS_MAX_TOOL_CALLS_PER_RESPONSE")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(12);
+        // A count cap is a loop watchdog like the name-run cap: off with
+        // `ATLAS_DISABLE_WATCHDOGS=1` unless the operator names a cap.
+        .unwrap_or(if crate::scheduler::disable_watchdogs() {
+            usize::MAX
+        } else {
+            12
+        });
 
     // Cache the hold-back window length once. vLLM's
     // `IncrementalDetokenizer.update` uses
