@@ -753,7 +753,15 @@ denen der Einzelsitzung), Schrittzeiten für 2 und 4 Sitzungen, danach
   Wiederholung rechnet die letzten `len % 16` Token neu; Hybrid-Modelle
   setzen am Prompt-Tail-Checkpoint der letzten Blockgrenze auf. Teilen
   angebrochener Blöcke bräuchte Copy-on-Write (KV-9). Lauf mit der
-  Korrektur auf der GB10 steht aus.
+  Korrektur (2026-12-10): VL-30B alle Runden gleiche Token, Abweichung
+  wie die Kontrolle (≤ 0,02). Beim 80B bleibt eine Abweichung, auch in
+  der Kontrolle (C zweimal direkt hintereinander): Logprobs bis 0,35,
+  in einzelnen Runden ein anderes erstes Token. Das ist nicht der
+  Tail-Fehler, sondern der Unterschied zwischen kalter Rechnung und
+  Wiederaufsetzen am Zustandspunkt (derselbe Weg wie jede Folgeanfrage
+  eines Gesprächs) — offen, siehe §7.
+- NVMe nach `f7e05bdb6` (2026-12-10): andere Frage zum selben Dokument
+  nach dem Modellwechsel 1,5 s statt 22 s bis zum ersten Token.
 - NVMe (`logs/nvme_roundtrip.py`, 12 662 Token, Wechsel zum 80B und
   zurück): 791 Blöcke in 51 ms importiert, Zustandspunkt bei 12 656,
   Antwort identisch. Eine andere Frage zum selben Dokument fand danach
@@ -793,8 +801,9 @@ Reihenfolge nach Nutzen für Qwen4: 9 und 10 (Qualität, klein) → 5 und 4
 
 - Zustandspunkt-Nachladen bei Blöcken im Speicher (§5h) auf der GB10 prüfen;
   Export-Dauer am Anfrageende bei großen Sitzungen messen;
-  `logs/tail_probe.py` mit VL-30B und 80B nach dem Neustart wiederholen
-  (Tail-Korrektur im Radix-Baum).
+  80B: kalte Rechnung und Wiederaufsetzen am Zustandspunkt weichen
+  voneinander ab (`logs/tail_probe.py`, Logprobs bis 0,35) — Ursache
+  suchen.
 - Präfix-Cache mit Dokumenten über 12 700 Token, mit Bildern und bei
   Flash-Next nicht gemessen.
 - Prompt-Länge je Anfrage ist nicht gedeckelt: 828 911 Token liefen
