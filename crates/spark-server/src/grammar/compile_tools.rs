@@ -116,7 +116,16 @@ fn short_tool_trigger_enabled() -> bool {
 /// so a drifted close still terminates the value. Routed through the same
 /// trait-supplied `value_close` (no hard-coded per-model tokens). Deferred:
 /// 2a (this) is the structural backstop; 2b is the next kill-switched step.
-fn xml_param_value_body_ebnf(value_close: &str) -> String {
+///
+/// The body ends with the newline in front of `</function>` (the tag's
+/// `end` starts at `</function>`), so a call without parameters is
+/// `<function=NAME>\n</function>` — what the model writes for one.
+fn xml_param_value_body_ebnf(value_close: &str, params: ParamBlocks) -> String {
+    let root = match params {
+        ParamBlocks::AtLeastOne => r#"param ("\n" param)* "\n""#,
+        ParamBlocks::Optional => r#"(param ("\n" param)* "\n")?"#,
+        ParamBlocks::None => return "root ::= \"\"\n".to_string(),
+    };
     let ladder = ebnf_until_close_ladder(value_close);
     let rest_rule = if value_harden_enabled() {
         format!("rest ::= rest_part{{0,{VALUE_REST_MAX_REPEAT}}}")
@@ -144,7 +153,7 @@ fn xml_param_value_body_ebnf(value_close: &str) -> String {
     //    value that genuinely starts with `=`/`>` is disallowed (rare for
     //    code/TOML edit args). Parser is innocent; this is NOT numerics.
     format!(
-        r#"root ::= param ("\n" param)*
+        r#"root ::= {root}
 param ::= "<parameter=" paramname ">" value "{value_close}"
 paramname ::= [a-zA-Z_] [a-zA-Z_0-9]*
 value ::= leading_ws first_content rest
@@ -154,6 +163,37 @@ first_content ::= [^ \t\r\n<=>]
 rest_part ::= {ladder}
 "#
     )
+}
+
+/// How many `<parameter=…>` blocks the body of a call holds, from the
+/// tool's schema. A tool without required parameters may be called
+/// without any; a tool that takes none must be — otherwise the model has
+/// to invent an argument, or parks its answer to the user in one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParamBlocks {
+    AtLeastOne,
+    Optional,
+    None,
+}
+
+impl ParamBlocks {
+    fn of(schema: &serde_json::Value) -> Self {
+        let has = |key: &str| {
+            schema.get(key).is_some_and(|v| match v {
+                serde_json::Value::Array(a) => !a.is_empty(),
+                serde_json::Value::Object(o) => !o.is_empty(),
+                serde_json::Value::Bool(b) => *b,
+                _ => false,
+            })
+        };
+        if has("required") {
+            Self::AtLeastOne
+        } else if has("properties") || has("additionalProperties") || has("patternProperties") {
+            Self::Optional
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl GrammarEngine {
@@ -344,7 +384,7 @@ impl GrammarEngine {
         // Pre-sanitize all schemas so the fallback path can reuse them.
         struct SanitizedTool {
             name: String,
-            schema: serde_json::Value,
+            params: ParamBlocks,
         }
         let mut sanitized_tools = Vec::with_capacity(tools.len());
         for tool in tools {
@@ -355,6 +395,9 @@ impl GrammarEngine {
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}}));
+            // From the schema as the client sent it: sanitising adds
+            // `additionalProperties`.
+            let params = ParamBlocks::of(&raw_schema);
             let raw_schema = match sanitize_schema_for_grammar(&raw_schema) {
                 Some(s) => s,
                 None => {
@@ -368,16 +411,15 @@ impl GrammarEngine {
                 );
                 continue;
             }
-            let schema = enforce_min_length_on_required_strings(&raw_schema);
             sanitized_tools.push(SanitizedTool {
                 name: name.clone(),
-                schema,
+                params,
             });
         }
 
         for st in &sanitized_tools {
             let begin = format!("<tool_call>\n<function={}>\n", st.name);
-            let end = "\n</function>\n</tool_call>";
+            let end = "</function>\n</tool_call>";
             // Tier-0 (Epoch 3, 2026-05-26): switch to RAW EBNF
             // (`grammar` content type) for the qwen3_coder body.
             // Previous attempts (regex `\S` Kleene-sandwich, regex `+`
@@ -442,8 +484,7 @@ impl GrammarEngine {
             // content-glue it can induce is largely tolerated (Rust is
             // whitespace-insensitive; SC1 repairs TOML). The real webserver_ok
             // gap is being re-measured via the harness aggregate, not probes.
-            let body_ebnf = xml_param_value_body_ebnf(value_close);
-            let _ = &st.schema;
+            let body_ebnf = xml_param_value_body_ebnf(value_close, st.params);
             tag_entries.push(serde_json::json!({
                 "type": "tag",
                 "begin": begin,
@@ -545,16 +586,15 @@ impl GrammarEngine {
                      emitted at trace level by xgrammar.",
                     tool_names.join(", "),
                 );
-                let body_ebnf = xml_param_value_body_ebnf(value_close);
                 let tag_entries_fallback: Vec<serde_json::Value> = sanitized_tools
                     .iter()
                     .map(|st| {
-                        let _ = &st.schema;
+                        let body_ebnf = xml_param_value_body_ebnf(value_close, st.params);
                         serde_json::json!({
                             "type": "tag",
                             "begin": format!("<tool_call>\n<function={}>\n", st.name),
                             "content": {"type": "grammar", "grammar": body_ebnf},
-                            "end": "\n</function>\n</tool_call>",
+                            "end": "</function>\n</tool_call>",
                         })
                     })
                     .collect();
