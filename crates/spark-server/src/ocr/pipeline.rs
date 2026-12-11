@@ -270,12 +270,6 @@ pub async fn ocr_page(job: PageJob<'_>) -> Result<PageOutput, PageError> {
             job.cancel,
         )
         .await?;
-        if finish_reason != "stop" {
-            return Err(PageError::Truncated {
-                finish_reason,
-                tokens: output_tokens.len(),
-            });
-        }
         let completion_tokens = output_tokens.len();
         let text = job
             .rt
@@ -285,14 +279,24 @@ pub async fn ocr_page(job: PageJob<'_>) -> Result<PageOutput, PageError> {
             .trim()
             .to_string();
         let degenerate = crate::ocr::has_degenerate_tail(&text);
-        if degenerate && retries < job.max_retries {
-            retries += 1;
-            tracing::info!(
-                "OCR degenerate tail detected — retry {retries}/{} at temperature {:.1}",
-                job.max_retries,
-                (0.2 * retries as f32).min(0.8),
-            );
-            continue;
+        match after_attempt(&finish_reason, degenerate, retries, job.max_retries) {
+            Next::Retry => {
+                retries += 1;
+                tracing::info!(
+                    "OCR degenerate tail detected ({finish_reason}) — retry {retries}/{} at \
+                     temperature {:.1}",
+                    job.max_retries,
+                    (0.2 * retries as f32).min(0.8),
+                );
+                continue;
+            }
+            Next::Fail => {
+                return Err(PageError::Truncated {
+                    finish_reason,
+                    tokens: completion_tokens,
+                });
+            }
+            Next::Accept => {}
         }
         return Ok(PageOutput {
             html: text,
@@ -304,9 +308,58 @@ pub async fn ocr_page(job: PageJob<'_>) -> Result<PageOutput, PageError> {
     }
 }
 
+/// What follows one generation pass.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Accept,
+    Retry,
+    Fail,
+}
+
+/// A pass that looped (degenerate tail) is retried while retries remain,
+/// whether it ended on EOS or ran into the token cap — a loop usually
+/// ends at the cap. Any other pass that did not end on EOS (cap without
+/// a loop, deadline, model swap) fails: shortened text is never returned.
+fn after_attempt(
+    finish_reason: &str,
+    degenerate: bool,
+    retries: usize,
+    max_retries: usize,
+) -> Next {
+    let looped = degenerate && matches!(finish_reason, "stop" | "length");
+    if looped && retries < max_retries {
+        Next::Retry
+    } else if finish_reason == "stop" {
+        Next::Accept
+    } else {
+        Next::Fail
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_that_ran_into_the_token_cap_is_retried() {
+        assert_eq!(after_attempt("length", true, 0, 6), Next::Retry);
+        assert_eq!(after_attempt("stop", true, 5, 6), Next::Retry);
+    }
+
+    #[test]
+    fn shortened_text_is_never_accepted() {
+        assert_eq!(after_attempt("length", true, 6, 6), Next::Fail);
+        assert_eq!(after_attempt("length", false, 0, 6), Next::Fail);
+        assert_eq!(after_attempt("deadline", true, 0, 6), Next::Fail);
+        assert_eq!(after_attempt("model_swap", true, 0, 6), Next::Fail);
+    }
+
+    #[test]
+    fn a_complete_page_is_accepted() {
+        assert_eq!(after_attempt("stop", false, 0, 6), Next::Accept);
+        // Retries used up: the page is returned and flagged degenerate.
+        assert_eq!(after_attempt("stop", true, 6, 6), Next::Accept);
+    }
 
     #[test]
     fn error_codes_are_stable() {
