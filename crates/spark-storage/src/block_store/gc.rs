@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Garbage collector of the NVMe block store (NVM-10): TTL expiry,
+//! Garbage collector of the NVMe block store (NVM-10): deadline expiry
+//! (what the sessions using a record asked for, else the default TTL),
 //! orphan removal (predecessor missing → the chain can never be
 //! restored through this record), and free-space pressure eviction in
 //! ascending `last_access` order until the configured reserve is free.
@@ -34,11 +35,11 @@ impl BlockStore {
         let ttl = self.cfg.session_ttl.as_secs();
         let mut out = GcOutcome::default();
 
-        // Phase 1: TTL expiry.
+        // Phase 1: records past their deadline.
         let expired: Vec<([u8; 16], Kind)> = {
             let idx = self.index.lock().expect("index lock");
             idx.iter()
-                .filter(|(_, e)| now.saturating_sub(e.last_access) > ttl)
+                .filter(|(_, e)| now > e.deadline(ttl))
                 .map(|(k, _)| *k)
                 .collect()
         };
@@ -71,7 +72,9 @@ impl BlockStore {
             }
         }
 
-        // Phase 3: free-space pressure (ascending last_access).
+        // Phase 3: free-space pressure (ascending last_access). The floor
+        // takes precedence over every deadline; what goes here goes early
+        // and is counted for the operator.
         let (free, total) = (self.free_space)(&self.cfg.root);
         if total != u64::MAX && total > 0 {
             let reserve = total / 100 * self.cfg.min_free_pct as u64;
@@ -90,6 +93,8 @@ impl BlockStore {
                     }
                     out.bytes_freed += self.delete_record(&key, kind);
                     out.pressure_evicted += 1;
+                    self.pressure_evicted_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     need = need.saturating_sub(file_len);
                 }
             }
@@ -123,6 +128,7 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::super::{BlockStore, BlockStoreConfig, Kind};
+    use super::GcOutcome;
     use std::path::Path;
     use std::time::Duration;
 
@@ -155,6 +161,7 @@ mod tests {
             let mut idx = store.index.lock().unwrap();
             let mut e = *idx.get(&key(1), Kind::Kv).unwrap();
             e.last_access = 1; // ancient
+            e.keep_until = 1;
             idx.insert(key(1), e);
         }
         let out = store.run_gc();
@@ -177,6 +184,7 @@ mod tests {
             for k in [key(1), key(2)] {
                 let mut e = *idx.get(&k, Kind::Kv).unwrap();
                 e.last_access = 1;
+                e.keep_until = 1;
                 idx.insert(k, e);
             }
         }
@@ -198,6 +206,7 @@ mod tests {
             let mut idx = store.index.lock().unwrap();
             let mut e = *idx.get(&key(1), Kind::Kv).unwrap();
             e.last_access = 1;
+            e.keep_until = 1;
             idx.insert(key(1), e);
         }
         let out = store.run_gc();
@@ -232,12 +241,61 @@ mod tests {
             let mut idx = store.index.lock().unwrap();
             let mut e = *idx.get(&key(10), Kind::Cmp).unwrap();
             e.last_access = 1;
+            e.keep_until = 1;
             idx.insert(key(10), e);
         }
         let out = store.run_gc();
         assert_eq!(out.expired, 1);
         assert_eq!(out.orphaned, 1);
         assert!(!store.contains(&key(11), Kind::Cmp));
+    }
+
+    #[test]
+    fn a_session_deadline_outlives_the_default_and_a_short_one_ends_early() {
+        let dir = tempfile::tempdir().unwrap();
+        // Default lifetime: one hour.
+        let store = BlockStore::open(cfg(dir.path(), 3600)).unwrap();
+        // The session asks before its records left the write queue.
+        store.retain(&[key(1), key(2)], Some(Duration::from_secs(7 * 86_400)));
+        store.put(Kind::Kv, key(1), [0; 16], 16, &[1; 10]).unwrap();
+        store.put(Kind::Kv, key(2), key(1), 16, &[2; 10]).unwrap();
+        store.put(Kind::Kv, key(9), [0; 16], 16, &[9; 10]).unwrap();
+        let now = super::super::now_secs();
+        let keep = |k: u8| store.entry(&key(k), Kind::Kv).unwrap().keep_until;
+        assert!(keep(1) >= now + 7 * 86_400 - 5 && keep(2) == keep(1));
+        assert!(keep(9) <= now + 3600 + 5, "no session asked: the default");
+
+        // A second session shares block 1 and wants one minute: the
+        // longer need of the first session stands.
+        store.retain(&[key(1)], Some(Duration::from_secs(60)));
+        assert!(keep(1) >= now + 7 * 86_400 - 5);
+
+        // A session with a short retention on its own records.
+        store.retain(&[key(20)], Some(Duration::from_secs(60)));
+        store
+            .put(Kind::Kv, key(20), [0; 16], 16, &[20; 10])
+            .unwrap();
+        assert!(keep(20) <= now + 65, "shorter than the default is honoured");
+        // Reading it (a restore) is no request to keep it longer.
+        assert!(store.get(&key(20), Kind::Kv).is_some());
+        assert!(keep(20) <= now + 65);
+        assert_eq!(store.run_gc(), GcOutcome::default());
+    }
+
+    #[test]
+    fn retain_reaches_records_that_already_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::open(cfg(dir.path(), 3600)).unwrap();
+        store.put(Kind::Kv, key(1), [0; 16], 16, &[1; 10]).unwrap();
+        store.put(Kind::Ssm, key(1), [0; 16], 16, &[2; 10]).unwrap();
+        store.retain(&[key(1)], Some(Duration::from_secs(86_400)));
+        let now = super::super::now_secs();
+        for kind in [Kind::Kv, Kind::Ssm] {
+            assert!(store.entry(&key(1), kind).unwrap().keep_until >= now + 86_400 - 5);
+        }
+        // `None` asks for the default and shortens nothing.
+        store.retain(&[key(1)], None);
+        assert!(store.entry(&key(1), Kind::Kv).unwrap().keep_until >= now + 86_400 - 5);
     }
 
     #[test]

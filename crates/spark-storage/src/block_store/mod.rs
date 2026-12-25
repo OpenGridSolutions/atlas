@@ -21,6 +21,7 @@ mod fsio;
 mod gc;
 mod header;
 mod index;
+mod retain;
 mod sweep;
 mod writer;
 
@@ -51,7 +52,8 @@ pub struct BlockStoreConfig {
     pub model_hash: [u8; 32],
     /// KV layout hash (dtypes, geometry, block size, RoPE, format).
     pub layout_hash: [u8; 32],
-    /// Records older than this are garbage-collected (`session_ttl_hours`).
+    /// How long a record is kept past its last use when the session that
+    /// used it asked for nothing else (`session_ttl_hours`).
     pub session_ttl: Duration,
     /// Free-space floor in percent of the filesystem (`nvme_min_free_pct`).
     pub min_free_pct: u8,
@@ -73,6 +75,9 @@ pub struct StoreStats {
     pub written_today: u64,
     pub free_bytes: u64,
     pub fs_total_bytes: u64,
+    /// Records deleted before their deadline because the filesystem ran
+    /// below its free-space floor, since the store was opened.
+    pub pressure_evicted_total: u64,
 }
 
 pub struct BlockStore {
@@ -84,6 +89,10 @@ pub struct BlockStore {
     free_space: fn(&Path) -> (u64, u64),
     /// Set once the daily budget warning fired for the current day.
     budget_warned_day: Mutex<u64>,
+    /// Deadlines asked for records that are still in the write queue,
+    /// applied when the record arrives (see [`BlockStore::retain`]).
+    pending_keep: Mutex<std::collections::HashMap<[u8; 16], u64>>,
+    pressure_evicted_total: std::sync::atomic::AtomicU64,
 }
 
 fn now_secs() -> u64 {
@@ -179,6 +188,8 @@ impl BlockStore {
             cfg,
             free_space: fs_free_space,
             budget_warned_day: Mutex::new(u64::MAX),
+            pending_keep: Mutex::new(std::collections::HashMap::new()),
+            pressure_evicted_total: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -212,6 +223,7 @@ impl BlockStore {
                             file_len: meta.len(),
                             token_count: h.token_count,
                             last_access: mtime,
+                            keep_until: 0,
                         },
                     );
                 }
@@ -251,12 +263,15 @@ impl BlockStore {
             .copied()
     }
 
-    /// Touch a chain head's recency (NVM-9) without reading payload.
+    /// A use of the chain ending at `key` without reading payload
+    /// (NVM-9): recency now, deadline the default lifetime from now.
     pub fn touch(&self, key: &[u8; 16]) {
+        let now = now_secs();
+        let until = now.saturating_add(self.cfg.session_ttl.as_secs());
         self.index
             .lock()
             .expect("index lock")
-            .touch_chain(key, now_secs());
+            .keep_chain(key, now, until);
     }
 
     /// Write a record (atomically, O_DIRECT where possible) and sync it.
@@ -319,7 +334,7 @@ impl BlockStore {
         {
             let mut idx = self.index.lock().expect("index lock");
             if idx.contains(&key, kind) {
-                idx.touch_chain(&key, now);
+                idx.keep_chain(&key, now, self.deadline_for_new(&key, now));
                 return Ok(false);
             }
         }
@@ -357,6 +372,7 @@ impl BlockStore {
                     file_len,
                     token_count,
                     last_access: now,
+                    keep_until: self.deadline_for_new(&key, now),
                 },
             );
             idx.record_written(file_len, now);
@@ -438,6 +454,9 @@ impl BlockStore {
             written_today: idx.written_today,
             free_bytes: free,
             fs_total_bytes: total,
+            pressure_evicted_total: self
+                .pressure_evicted_total
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 

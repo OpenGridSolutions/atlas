@@ -74,14 +74,15 @@ impl BlockStore {
                 let key = key_of(&path);
                 let indexed = key
                     .and_then(|k| index.as_ref().and_then(|i| i.get(&k, kind)))
-                    .map(|e| e.last_access);
-                let access = indexed.unwrap_or_else(|| {
+                    .map(|e| e.deadline(ttl));
+                let deadline = indexed.unwrap_or_else(|| {
                     meta.modified()
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_secs())
+                        .saturating_add(ttl)
                 });
-                if now.saturating_sub(access) <= ttl {
+                if now <= deadline {
                     left += 1;
                     continue;
                 }
@@ -194,6 +195,7 @@ mod tests {
             let mut idx = other.index.lock().unwrap();
             let mut e = *idx.get(&[1; 16], Kind::Kv).unwrap();
             e.last_access = 1; // long ago; the file's mtime is now
+            e.keep_until = 1;
             idx.insert([1; 16], e);
         }
         other.persist_index().unwrap();
