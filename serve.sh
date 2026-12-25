@@ -106,7 +106,10 @@ PACE_ARGS=()
 # read here on every start; a value already in the environment wins.
 HOST_ENV="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.devpod/host.env"
 if [[ -r "${HOST_ENV}" ]]; then
-    for key in ATLAS_NODE_NAME ATLAS_ROLE ATLAS_PEERS; do
+    # ATLAS_PREFILL_CODISPATCH=1 prefills prompts that arrive together in one
+    # stacked forward; off unless set, and set per machine until
+    # tests/prefill_codispatch_check.py has compared it on the GPU.
+    for key in ATLAS_NODE_NAME ATLAS_ROLE ATLAS_PEERS ATLAS_PREFILL_CODISPATCH; do
         if [[ -z "${!key:-}" ]]; then
             value="$(sed -n "s/^${key}=//p" "${HOST_ENV}" | tail -n 1)"
             [[ -n "${value}" ]] && export "${key}=${value}"
