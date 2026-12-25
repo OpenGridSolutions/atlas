@@ -113,6 +113,7 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
         let request = InferenceRequest::Blocking {
             prompt_tokens: prompt_tokens.clone(),
             session_hash,
+            retention: crate::session::current_retention(),
             image_pixels: if choice_idx == 0 {
                 image_pixels.clone()
             } else {
@@ -508,7 +509,7 @@ fn finalize_response(
         response_tokens_per_second: tokens_per_second,
     };
 
-    let completion_id = format!("chatcmpl-{}", crate::openai::uuid_v4());
+    let completion_id = format!("chatcmpl-{}", crate::openai::object_uuid());
     let created_at = crate::openai::unix_timestamp();
     let completion = ChatCompletionResponse {
         id: completion_id.clone(),

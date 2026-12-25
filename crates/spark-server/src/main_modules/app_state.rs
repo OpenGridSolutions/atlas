@@ -98,15 +98,26 @@ pub struct AppState {
     pub compaction_index: std::sync::Arc<crate::compaction::CompactionIndex>,
     /// Readiness flag: true after model is loaded and scheduler is running.
     pub model_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Pressure-based arena dispatcher (requirements §7). `None` when
-    /// lazy multi-model mode is off — the gate then falls back to the
-    /// legacy synchronous swap.
-    pub arena: Option<std::sync::Arc<crate::arena_sched::ArenaDispatcher>>,
-    /// WAIT-2: keep-alive cadence for queued SSE streams.
+    /// Explicit model switch: in-flight count, switch phase, desired
+    /// model (docs/design/cluster-master.md §3).
+    pub switch: std::sync::Arc<crate::switch::SwitchState>,
+    /// Keep-alive cadence of SSE streams that wait for a compaction.
     pub sse_keepalive: std::time::Duration,
-    /// WAIT-3/4: hard queue-wait bound for non-streaming requests.
-    pub nonstream_max_wait: std::time::Duration,
-    /// AUTH-3: honour proxy-injected headers (X-Priority).
+    /// Role, node name and peers (`--role`, `--node-name`, `--peers`).
+    pub cluster: crate::cluster::ClusterConfig,
+    /// Session records of this node (id, last use, retention).
+    pub sessions: std::sync::Arc<crate::session::SessionStore>,
+    /// The master role: node table, peer client, coordination. `None`
+    /// on a worker and on a single node.
+    pub master: Option<std::sync::Arc<crate::cluster::master::Master>>,
+    /// Where the desired model is kept across restarts. `None` on a
+    /// worker — the master tells it what to load.
+    pub desired_store: Option<std::sync::Arc<crate::cluster::desired::DesiredStore>>,
+    /// This node's name (`cluster.node_name`), in every id, log line and
+    /// notification that has to be attributed to a machine.
+    pub node_name: String,
+    /// AUTH-3: honour proxy-injected headers (`X-Forwarded-Proto` in the
+    /// `/convert` check URL).
     pub trust_proxy_headers: bool,
     /// Boot CLI snapshot — the text-sidecar loader reuses the boot
     /// phases (weight loader, KV dtype resolution), which are

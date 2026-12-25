@@ -158,7 +158,6 @@ fn render_prompt(
 
 pub async fn translate(
     State(state): State<Arc<AppState>>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: Result<Json<TranslateRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match req {
@@ -203,13 +202,12 @@ pub async fn translate(
         Ok(a) => a,
         Err(r) => return super::admission::openai_refusal(&est_model, r),
     };
-    let resp = translate_admitted(&state, prio, req, &admission).await;
+    let resp = translate_admitted(&state, req, &admission).await;
     admission.attach_header(&state, resp)
 }
 
 async fn translate_admitted(
     state: &Arc<AppState>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: TranslateRequest,
     admission: &super::admission::Admission,
 ) -> Response {
@@ -274,7 +272,6 @@ async fn translate_admitted(
         state,
         &model_id,
         ModelCategory::Translate,
-        prio.map(|p| p.0.0).unwrap_or(false),
         false,
     )
     .await
@@ -336,6 +333,7 @@ async fn translate_admitted(
     let request = InferenceRequest::Blocking {
         prompt_tokens: Arc::new(prompt_tokens),
         session_hash,
+        retention: None,
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,

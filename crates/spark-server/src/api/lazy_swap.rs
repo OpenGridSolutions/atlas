@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Request-time lazy model swap (Task 6 Phase 3).
+//! Request-time model gate.
 //!
-//! Called by the `/v1/chat/completions` and `/v1/completions` handlers
-//! BEFORE the per-request [`ModelRuntime`] snapshot is taken and before
-//! anything is enqueued to the scheduler:
+//! Called by every inference handler BEFORE the per-request
+//! [`ModelRuntime`] snapshot is taken and before anything is enqueued to
+//! the scheduler:
 //!
-//! - requested model == active and Running → pass through (no cost);
-//! - requested model registered but not active (or nothing loaded, e.g.
-//!   right after a preseed boot) → synchronously unload the current model
-//!   (existing 2 s drain) and load the requested one from its snapshot,
-//!   then proceed — the triggering request pays the ~6 s swap and gets an
-//!   `X-Atlas-Model-Swap: <ms>` response header;
+//! - requested model == loaded model → pass through;
+//! - requested model registered but not loaded → 409 `model_not_loaded`
+//!   naming the loaded model. Models change only on
+//!   `POST /admin/models/switch`, never because a request asked;
+//! - a switch (or admin unload/load) is running → 503 + `Retry-After`;
 //! - requested model not registered → 404 with a JSON body listing the
-//!   available models. Never an implicit safetensors init.
+//!   available models.
 //!
-//! Only active in lazy multi-model mode (`HotswapCtx.lazy_enabled`, i.e. a
+//! Only active in multi-model mode (`HotswapCtx.lazy_enabled`, i.e. a
 //! preseed list was configured). Without it this is a pass-through and
 //! single-model behaviour is unchanged.
+//!
+//! [`swap_to`] is the unload→load sequence the switch endpoint runs.
 
 use std::sync::Arc;
 
@@ -26,64 +27,31 @@ use axum::response::{IntoResponse, Response};
 
 use super::compact::openai_error_response;
 use crate::main_modules::AppState;
-use crate::main_modules::hotswap::{HotswapCtx, LazyPhase, ModelCategory, SwapState};
+use crate::main_modules::hotswap::{HotswapCtx, ModelCategory, SwapState};
 
 /// Response-header name carrying the swap latency a request paid.
 pub const SWAP_HEADER: &str = "x-atlas-model-swap";
 
-/// Gate verdict of [`prepare_model_gate`]: either proceed now, or hold a
-/// queue ticket whose grant the caller must await (streaming handlers
-/// open their SSE response first — WAIT-1).
-pub enum GatePass {
-    Ready(Option<u64>),
-    Wait(crate::arena_sched::Ticket),
-}
-
-/// Ensure `requested` is the active model AND belongs to the endpoint's
-/// category, swapping/queueing as needed. Returns `Ok(None)`
-/// (pass-through), `Ok(Some(ms))` (this request waited `ms` for the
-/// model), or `Err(response)` to short-circuit.
+/// Ensure `requested` is the loaded model AND belongs to the endpoint's
+/// category. `Ok(None)` lets the request through; `Err(response)`
+/// short-circuits. Nothing here waits or swaps.
 pub async fn ensure_model_active(
     state: &Arc<AppState>,
     requested: &str,
     required: ModelCategory,
-    priority: bool,
-    streaming: bool,
+    _streaming: bool,
 ) -> Result<Option<u64>, Response> {
-    match prepare_model_gate(state, requested, required, priority, streaming).await? {
-        GatePass::Ready(ms) => Ok(ms),
-        GatePass::Wait(ticket) => match ticket.wait().await {
-            crate::arena_sched::TicketOutcome::Granted => {
-                crate::metrics::QUEUE_WAIT_SECONDS
-                    .with_label_values(&[requested, if priority { "priority" } else { "normal" }])
-                    .observe(ticket.waited().as_secs_f64());
-                Ok(Some(ticket.waited().as_millis() as u64))
-            }
-            crate::arena_sched::TicketOutcome::Expired => Err(wait_expired(requested)),
-            crate::arena_sched::TicketOutcome::Rejected => Err(swap_error(format!(
-                "model '{requested}' failed to load; the previous model was restored"
-            ))),
-        },
-    }
-}
-
-/// Validation + fast path + (with the dispatcher) ticket registration —
-/// everything that answers INSTANTLY. The potentially long wait is the
-/// returned ticket; without a dispatcher the legacy synchronous swap
-/// runs here and the result is `Ready`.
-pub async fn prepare_model_gate(
-    state: &Arc<AppState>,
-    requested: &str,
-    required: ModelCategory,
-    priority: bool,
-    streaming: bool,
-) -> Result<GatePass, Response> {
     crate::observe::request_model::note(requested);
     let Some(ctx) = state.hotswap.as_ref() else {
-        return Ok(GatePass::Ready(None));
+        return Ok(None);
     };
     if !ctx.lazy_enabled || requested.is_empty() {
-        return Ok(GatePass::Ready(None));
+        // Single-model mode: whatever is loaded serves — unless an admin
+        // unload took it out.
+        return match ctx.state() {
+            SwapState::Running => Ok(None),
+            other => Err(model_unavailable(other)),
+        };
     }
     // Category gate BEFORE the active-model fast path — a mis-categorized
     // request must 400 even when its model happens to be resident.
@@ -119,123 +87,131 @@ pub async fn prepare_model_gate(
     if reg.category != required {
         return Err(category_mismatch(requested, reg.category, required));
     }
-    // ── Pressure-scheduler gate (requirements §7) ──
-    // With the arena dispatcher active, requests never swap synchronously:
-    // the resident model fast-paths (SCH-7), everything else queues a
-    // ticket and waits for the dispatcher's grant. The 503-for-third-model
-    // and "model is unloading" rejections are gone (DRN-4).
-    if let Some(dispatcher) = state.arena.as_ref() {
-        if ctx.state() == SwapState::Running
-            && ctx.active_model().model_id == requested
-            && !dispatcher.swap_in_progress()
-        {
-            dispatcher.queues.note_arrival(requested);
-            return Ok(GatePass::Ready(None));
-        }
-        // WAIT-3: a non-streaming client whose estimated wait already
-        // exceeds its hard bound gets the 503 BEFORE enqueueing.
-        if !streaming {
-            let est = dispatcher.estimate_wait_secs(requested);
-            if est > state.nonstream_max_wait.as_secs_f64() {
-                return Err(wait_estimate_exceeded(requested, est));
-            }
-        }
-        let ticket = match dispatcher.queues.submit(requested, priority, streaming) {
-            Ok(t) => t,
-            Err(crate::arena_sched::SubmitError::QueueFull { retry_after_secs }) => {
-                return Err(queue_full(requested, retry_after_secs));
-            }
-        };
-        dispatcher.poke();
-        return Ok(GatePass::Wait(ticket));
-    }
-
-    // Fast path: right model, ready to serve.
-    if ctx.state() == SwapState::Running && ctx.active_model().model_id == requested {
-        return Ok(GatePass::Ready(None));
-    }
-
-    // ── Legacy synchronous swap (no dispatcher): Idle | Swapping{to} ──
-    // Exactly one request claims the swap; same-target requests wait on it
-    // (and pass through once it settles, paying no header); a request for
-    // a THIRD model while a swap is in flight gets 503 + Retry-After.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(950);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return Err(swap_error(format!(
-                "gave up waiting for '{requested}' to become active"
-            )));
-        }
-        // Re-check the fast path each round — a waited-on swap may have
-        // just installed our target.
-        if ctx.state() == SwapState::Running && ctx.active_model().model_id == requested {
-            return Ok(GatePass::Ready(None));
-        }
-        enum Action {
-            Claim(Arc<tokio::sync::Notify>),
-            Wait(Arc<tokio::sync::Notify>),
-            Reject(String),
-        }
-        let action = {
-            let mut phase = ctx.lazy_phase.lock();
-            match &*phase {
-                LazyPhase::Idle => {
-                    let done = Arc::new(tokio::sync::Notify::new());
-                    *phase = LazyPhase::Swapping {
-                        to: requested.to_string(),
-                        done: done.clone(),
-                    };
-                    Action::Claim(done)
-                }
-                LazyPhase::Swapping { to, done } if to == requested => Action::Wait(done.clone()),
-                LazyPhase::Swapping { to, .. } => Action::Reject(to.clone()),
-            }
-        };
-        match action {
-            Action::Claim(done) => {
-                let t0 = std::time::Instant::now();
-                let from = ctx.active_model().model_id;
-                let result = swap_to(ctx, requested).await;
-                *ctx.lazy_phase.lock() = LazyPhase::Idle;
-                done.notify_waiters();
-                result?;
-                let ms = t0.elapsed().as_millis() as u64;
-                tracing::info!(
-                    "Lazy swap: request for '{requested}' triggered a model swap (from \
-                     '{from}') — {ms} ms paid by this request"
-                );
-                return Ok(GatePass::Ready(Some(ms)));
-            }
-            Action::Wait(done) => {
-                // Notify is only an accelerator: a bounded timeout guards
-                // the register-after-notify race, and the loop re-checks.
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), done.notified()).await;
-                continue;
-            }
-            Action::Reject(to) => {
-                let body = serde_json::json!({
-                    "error": {
-                        "message": format!(
-                            "a model swap to '{to}' is in flight; '{requested}' cannot be \
-                             served right now — retry shortly",
-                        ),
-                        "type": "server_error",
-                        "param": "model",
-                        "code": "model_swap_in_flight",
-                    },
-                    "swapping_to": to,
-                });
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    [(axum::http::header::RETRY_AFTER, "10")],
-                    axum::Json(body),
-                )
-                    .into_response());
-            }
-        }
+    // Models change only on `POST /admin/models/switch`: a request for
+    // anything but the loaded model is refused at once, never queued and
+    // never a reason to swap (docs/design/cluster-master.md §3).
+    match resident_verdict(
+        ctx.state(),
+        &ctx.active_model().model_id,
+        crate::sidecars::resident_model().as_deref(),
+        requested,
+    ) {
+        Resident::Yes => Ok(None),
+        Resident::Changing => Err(model_switching(
+            state.switch.switching_to().as_deref(),
+            requested,
+        )),
+        Resident::Other(loaded) => Err(model_not_loaded(requested, loaded.as_deref())),
     }
 }
+
+/// Whether the requested model is the one in memory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resident {
+    Yes,
+    /// The arena is draining or loading; nothing can be served right now.
+    Changing,
+    /// Another model (named) or none is loaded.
+    Other(Option<String>),
+}
+
+/// Pure residency check: arena state + arena model + resident sidecar
+/// against the requested id.
+pub(crate) fn resident_verdict(
+    arena_state: SwapState,
+    arena_model: &str,
+    sidecar: Option<&str>,
+    requested: &str,
+) -> Resident {
+    match arena_state {
+        SwapState::Running if arena_model == requested => Resident::Yes,
+        SwapState::Running => Resident::Other(Some(arena_model.to_string())),
+        SwapState::NoModel if sidecar == Some(requested) => Resident::Yes,
+        SwapState::NoModel => Resident::Other(sidecar.map(str::to_string)),
+        SwapState::Draining | SwapState::Loading => Resident::Changing,
+    }
+}
+
+/// 503 + Retry-After: single-model server whose model is unloaded or
+/// mid-reload (admin unload/load).
+fn model_unavailable(state: SwapState) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": format!("no model available (state: {}); retry shortly", state.as_str()),
+            "type": "server_error",
+            "param": null,
+            "code": "model_unavailable",
+        },
+        "state": state.as_str(),
+    });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "1")],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
+/// 409: the requested model is not the loaded one. Names the loaded
+/// model so the client can tell a wrong request from a missing switch.
+pub(crate) fn model_not_loaded(requested: &str, loaded: Option<&str>) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": format!(
+                "model '{requested}' is not loaded (loaded: {}); models change only via \
+                 POST /admin/models/switch",
+                loaded.unwrap_or("none"),
+            ),
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": "model_not_loaded",
+        },
+        "loaded_model": loaded,
+    });
+    let mut resp = (StatusCode::CONFLICT, axum::Json(body)).into_response();
+    // For the cluster master: why, and what this node holds instead.
+    let headers = resp.headers_mut();
+    headers.insert(
+        crate::cluster::middleware::ERROR_CODE_HEADER,
+        axum::http::HeaderValue::from_static("model_not_loaded"),
+    );
+    if let Some(v) = loaded.and_then(|l| axum::http::HeaderValue::from_str(l).ok()) {
+        headers.insert(crate::cluster::middleware::LOADED_MODEL_HEADER, v);
+    }
+    resp
+}
+
+/// 503 + Retry-After: a model switch is running.
+pub(crate) fn model_switching(target: Option<&str>, requested: &str) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": format!(
+                "a model switch{} is running; '{requested}' cannot be served right now — \
+                 retry after it finished",
+                target.map(|t| format!(" to '{t}'")).unwrap_or_default(),
+            ),
+            "type": "server_error",
+            "param": "model",
+            "code": "model_switching",
+        },
+        "switching_to": target,
+    });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (axum::http::header::RETRY_AFTER, SWITCH_RETRY_AFTER_SECS),
+            (
+                axum::http::HeaderName::from_static(crate::cluster::middleware::ERROR_CODE_HEADER),
+                "model_switching",
+            ),
+        ],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
+/// `Retry-After` of every "switch is running" refusal.
+pub(crate) const SWITCH_RETRY_AFTER_SECS: &str = "5";
 
 /// Perform (or piggyback on) the unload→load sequence. Serialized against
 /// admin snapshot/unload/load operations by the same `admin_lock`.
@@ -325,85 +301,6 @@ fn category_mismatch(requested: &str, actual: ModelCategory, required: ModelCate
     (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 
-/// Map a non-granted ticket outcome onto its HTTP error response.
-pub(crate) fn wait_outcome_response(
-    outcome: crate::arena_sched::TicketOutcome,
-    requested: &str,
-) -> Response {
-    match outcome {
-        crate::arena_sched::TicketOutcome::Expired => wait_expired(requested),
-        _ => swap_error(format!(
-            "model '{requested}' failed to load; the previous model was restored"
-        )),
-    }
-}
-
-/// The per-model queue is at its cap: 429 + Retry-After.
-pub(super) fn queue_full(requested: &str, retry_after_secs: u64) -> Response {
-    let body = serde_json::json!({
-        "error": {
-            "message": format!("queue for model '{requested}' is full; retry shortly"),
-            "type": "server_error",
-            "param": "model",
-            "code": "model_queue_full",
-        },
-    });
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        [(
-            axum::http::header::RETRY_AFTER,
-            retry_after_secs.to_string(),
-        )],
-        axum::Json(body),
-    )
-        .into_response()
-}
-
-/// WAIT-3: predicted wait already exceeds the non-streaming bound.
-fn wait_estimate_exceeded(requested: &str, est_secs: f64) -> Response {
-    let body = serde_json::json!({
-        "error": {
-            "message": format!(
-                "model '{requested}' is not resident and the estimated wait \
-                 ({est_secs:.0}s) exceeds the non-streaming bound; use streaming \
-                 or retry later"
-            ),
-            "type": "server_error",
-            "param": "model",
-            "code": "model_wait_too_long",
-        },
-    });
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(
-            axum::http::header::RETRY_AFTER,
-            format!("{:.0}", est_secs.clamp(5.0, 600.0)),
-        )],
-        axum::Json(body),
-    )
-        .into_response()
-}
-
-/// PRI-4 / WAIT-4 expiry: the queue wait bound was exceeded.
-fn wait_expired(requested: &str) -> Response {
-    let body = serde_json::json!({
-        "error": {
-            "message": format!(
-                "request for model '{requested}' exceeded its queue wait bound; retry later"
-            ),
-            "type": "server_error",
-            "param": "model",
-            "code": "model_wait_timeout",
-        },
-    });
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(axum::http::header::RETRY_AFTER, "30")],
-        axum::Json(body),
-    )
-        .into_response()
-}
-
 fn swap_error(msg: impl std::fmt::Display) -> Response {
     openai_error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -420,4 +317,73 @@ pub fn attach_swap_header(mut resp: Response, ms: Option<u64>) -> Response {
             .insert(axum::http::HeaderName::from_static(SWAP_HEADER), v);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn json_of(resp: Response) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = resp.status();
+        let retry = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, retry, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn only_the_loaded_model_is_resident() {
+        use Resident::*;
+        assert_eq!(resident_verdict(SwapState::Running, "a", None, "a"), Yes);
+        assert_eq!(
+            resident_verdict(SwapState::Running, "a", None, "b"),
+            Other(Some("a".into()))
+        );
+        // Empty arena: nothing is loaded, the stale arena id does not count.
+        assert_eq!(
+            resident_verdict(SwapState::NoModel, "a", None, "a"),
+            Other(None)
+        );
+        // A resident sidecar is the loaded model while the arena is empty.
+        assert_eq!(
+            resident_verdict(SwapState::NoModel, "a", Some("whisper"), "whisper"),
+            Yes
+        );
+        assert_eq!(
+            resident_verdict(SwapState::NoModel, "a", Some("whisper"), "a"),
+            Other(Some("whisper".into()))
+        );
+        for st in [SwapState::Draining, SwapState::Loading] {
+            assert_eq!(resident_verdict(st, "a", None, "a"), Changing);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_not_loaded_is_a_409_naming_the_loaded_one() {
+        let (status, retry, v) = json_of(model_not_loaded("b", Some("a"))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(retry.is_none(), "retrying does not help without a switch");
+        assert_eq!(v["error"]["code"], "model_not_loaded");
+        assert_eq!(v["loaded_model"], "a");
+        // The master reads the reason and the loaded model from headers.
+        let resp = model_not_loaded("b", Some("a"));
+        assert_eq!(resp.headers()["x-atlas-error-code"], "model_not_loaded");
+        assert_eq!(resp.headers()["x-atlas-loaded-model"], "a");
+        let (_, _, v) = json_of(model_not_loaded("b", None)).await;
+        assert!(v["loaded_model"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_running_switch_is_a_503_with_retry_after() {
+        let (status, retry, v) = json_of(model_switching(Some("b"), "a")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry.as_deref(), Some(SWITCH_RETRY_AFTER_SECS));
+        assert_eq!(v["error"]["code"], "model_switching");
+        assert_eq!(v["switching_to"], "b");
+    }
 }

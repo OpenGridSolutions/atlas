@@ -190,10 +190,11 @@ pub fn spawn(state: Arc<AppState>, cfg: DetectorConfig) {
         let mut tick = tokio::time::interval(cfg.interval);
         let mut window = Window::default();
         let mut swapping_since: Option<Instant> = None;
+        let mut pressure_seen: u64 = 0;
         loop {
             tick.tick().await;
             let now = Instant::now();
-            let swapping = state.arena.as_ref().is_some_and(|d| d.swap_in_progress());
+            let swapping = state.switch.switching_to().is_some();
             swapping_since = match (swapping, swapping_since) {
                 (true, None) => Some(now),
                 (true, Some(t)) => Some(t),
@@ -222,6 +223,13 @@ pub fn spawn(state: Arc<AppState>, cfg: DetectorConfig) {
             for ev in evaluate(&sample, &cfg) {
                 super::emit(ev);
             }
+            if let Some(stats) = crate::kv_tier::with_active(|t| t.stats().0) {
+                if let Some(ev) = nvme_pressure(pressure_seen, &stats) {
+                    super::emit(ev);
+                }
+                // A freshly opened store (model switch) counts from zero.
+                pressure_seen = stats.pressure_evicted_total;
+            }
             if let Some(last_words) = fatal_stall(&sample, &cfg) {
                 tracing::error!("{last_words}");
                 // Pushes the notification and writes logs/crash-<ts>.log
@@ -231,6 +239,36 @@ pub fn spawn(state: Arc<AppState>, cfg: DetectorConfig) {
             }
         }
     });
+}
+
+/// Session data deleted before its deadline since the last look: the
+/// free-space floor of the NVMe store takes precedence over every
+/// retention, and the operator hears about it.
+pub fn nvme_pressure(seen: u64, stats: &spark_storage::block_store::StoreStats) -> Option<Event> {
+    let deleted = stats.pressure_evicted_total.checked_sub(seen)?;
+    if deleted == 0 {
+        return None;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    Some(
+        Event::new(
+            4,
+            "nvme_space_limit",
+            format!(
+                "NVMe store at its free-space floor: {deleted} record(s) of sessions deleted \
+                 before their retention ended ({:.1} of {:.1} GiB free, store holds {:.1} GiB)",
+                gib(stats.free_bytes),
+                gib(stats.fs_total_bytes),
+                gib(stats.total_bytes)
+            ),
+        )
+        .detail(serde_json::json!({
+            "deleted_records": deleted,
+            "free_bytes": stats.free_bytes,
+            "fs_total_bytes": stats.fs_total_bytes,
+            "store_bytes": stats.total_bytes,
+        })),
+    )
 }
 
 fn nvme_rejections() -> u64 {
@@ -251,6 +289,25 @@ mod tests {
             rejections_per_min: 10,
             watchdog_stops_per_min: 20,
         }
+    }
+
+    #[test]
+    fn early_deletion_for_space_is_reported_once_per_batch() {
+        let mut stats = spark_storage::block_store::StoreStats {
+            free_bytes: 5 << 30,
+            fs_total_bytes: 100 << 30,
+            total_bytes: 60 << 30,
+            ..Default::default()
+        };
+        assert!(nvme_pressure(0, &stats).is_none());
+        stats.pressure_evicted_total = 12;
+        let ev = nvme_pressure(0, &stats).unwrap();
+        assert_eq!((ev.kind.as_str(), ev.priority), ("nvme_space_limit", 4));
+        assert!(ev.message.contains("12 record(s)"), "{}", ev.message);
+        assert!(nvme_pressure(12, &stats).is_none(), "nothing new");
+        // A reopened store counts from zero again.
+        stats.pressure_evicted_total = 3;
+        assert!(nvme_pressure(12, &stats).is_none());
     }
 
     fn kinds(evs: &[Event]) -> Vec<&str> {

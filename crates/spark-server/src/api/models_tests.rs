@@ -25,6 +25,7 @@ fn qwen4() -> ModelCard {
         category: ModelCategory::Generative,
         native_context: 1_048_576,
         sessions: Some(4),
+        concurrency: Some(4),
         images: false,
         vision_max_pixels: None,
         reasoning: Some(ReasoningCard {

@@ -29,7 +29,7 @@ pub use stream_chunk::*;
 
 /// Generate a new completion ID for SSE streaming.
 pub fn new_completion_id() -> String {
-    format!("cmpl-{}", uuid_v4())
+    format!("cmpl-{}", object_uuid())
 }
 
 pub fn unix_timestamp() -> u64 {
@@ -41,7 +41,7 @@ pub fn unix_timestamp() -> u64 {
 
 /// Generate a new chunk ID for SSE streaming.
 pub fn new_chunk_id() -> String {
-    format!("chatcmpl-{}", uuid_v4())
+    format!("chatcmpl-{}", object_uuid())
 }
 
 /// Read random bytes from the OS (Linux: getrandom syscall).
@@ -51,6 +51,14 @@ pub(crate) fn getrandom(buf: &mut [u8]) -> Result<(), ()> {
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(buf))
         .map_err(|_| ())
+}
+
+/// Unique part of an id for something this node keeps or streams
+/// (completions, stored responses, conversations): a UUID tagged with the
+/// node's name, so the cluster master can route a follow-up to the node
+/// that issued it (`cluster::ident`).
+pub(crate) fn object_uuid() -> String {
+    crate::cluster::ident::tag(uuid_v4())
 }
 
 /// UUID v4 generation using OS randomness (no external crate needed).

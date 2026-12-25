@@ -15,6 +15,7 @@
 pub mod detectors;
 pub mod layer;
 pub mod notify;
+pub mod pull;
 pub mod request_model;
 pub mod store;
 
@@ -43,6 +44,9 @@ pub struct Event {
     pub ts_ms: u64,
     pub priority: u8,
     pub kind: String,
+    /// Node the event is about, when that is not this process: the
+    /// master reports for its workers (docs/design/cluster-master.md §6).
+    pub node: Option<String>,
     pub model: Option<String>,
     pub request_id: Option<String>,
     pub message: String,
@@ -55,11 +59,16 @@ impl Event {
             ts_ms: now_ms(),
             priority: priority.clamp(1, 5),
             kind: kind.to_string(),
+            node: None,
             model: None,
             request_id: None,
             message: message.into(),
             detail: serde_json::Value::Null,
         }
+    }
+    pub fn node(mut self, n: impl Into<String>) -> Self {
+        self.node = Some(n.into());
+        self
     }
     pub fn model(mut self, m: impl Into<String>) -> Self {
         self.model = Some(m.into());
@@ -73,12 +82,16 @@ impl Event {
         self.detail = d;
         self
     }
-    /// Dedupe key for the notifier: same kind + model within the minimum
-    /// interval collapses to one push.
+    /// Dedupe key for the notifier: same node + kind + model within the
+    /// minimum interval collapses to one push.
     fn key(&self) -> String {
-        match &self.model {
+        let base = match &self.model {
             Some(m) => format!("{}:{m}", self.kind),
             None => self.kind.clone(),
+        };
+        match &self.node {
+            Some(n) => format!("{n}/{base}"),
+            None => base,
         }
     }
 }
@@ -131,16 +144,6 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PENDING: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 const PENDING_CAP: usize = 256;
 const QUEUE_CAP: usize = 4096;
-
-/// Short host name for push titles (`HOSTNAME`, `/etc/hostname`, "atlas").
-pub fn host_label() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "atlas".into())
-}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -318,7 +321,13 @@ fn run(
                 }
                 store.insert_event(&ev, allowed);
                 if allowed {
-                    let title = format!("Atlas {}: {}", cfg.host_label, ev.kind);
+                    // The title names the node the event is about; the
+                    // sender's own name stands in for its own events.
+                    let title = format!(
+                        "Atlas {}: {}",
+                        ev.node.as_deref().unwrap_or(&cfg.host_label),
+                        ev.kind
+                    );
                     let mut body = truncate(&ev.message, 1200);
                     if let Some(m) = &ev.model {
                         body.push_str(&format!("\nmodel: {m}"));
@@ -395,6 +404,8 @@ mod tests {
         assert_eq!(e.priority, 5);
         assert_eq!(e.key(), "x:m1");
         assert_eq!(Event::new(0, "y", "m").key(), "y");
+        // Two nodes with the same trouble are two pushes, not one.
+        assert_eq!(e.clone().node("dgx002").key(), "dgx002/x:m1");
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(truncate("äöü", 3), "ä…");

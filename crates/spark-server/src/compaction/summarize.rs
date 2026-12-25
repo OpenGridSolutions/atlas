@@ -180,6 +180,7 @@ async fn generate(
     let request = InferenceRequest::Blocking {
         prompt_tokens: Arc::new(prompt_tokens),
         session_hash,
+        retention: None,
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,

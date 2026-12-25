@@ -46,7 +46,6 @@ use super::compact::openai_error_response;
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     policy: Option<axum::extract::Extension<crate::compaction::ContextPolicy>>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -97,43 +96,21 @@ pub async fn chat_completions(
         Err(r) => return super::admission::openai_refusal(&req.model, r),
     };
     let est_header = admission.header_secs(&state);
-    let priority = prio.map(|p| p.0.0).unwrap_or(false);
     let policy = policy.map(|p| p.0);
-    let resp = match super::lazy_swap::prepare_model_gate(
+    let resp = match super::lazy_swap::ensure_model_active(
         &state,
         &req.model,
         crate::main_modules::hotswap::ModelCategory::Generative,
-        priority,
         req.stream,
     )
     .await
     {
-        Ok(super::lazy_swap::GatePass::Ready(ms)) => {
+        Ok(ms) => {
+            // The reservation rides along until the handler returns.
+            let _hold = admission;
             let resp = chat_completions_inner(state, req_ctx, req, dump_seq, policy).await;
             super::lazy_swap::attach_swap_header(resp, ms)
         }
-        Ok(super::lazy_swap::GatePass::Wait(ticket)) if req.stream => {
-            // WAIT-1/2/5: answer 200 + SSE immediately; the real handler
-            // runs once the dispatcher grants the ticket. The reservation
-            // rides along until the inner handler returns.
-            let keepalive = state.sse_keepalive;
-            super::queued_sse::respond(
-                ticket,
-                keepalive,
-                Box::pin(async move {
-                    let _hold = admission;
-                    chat_completions_inner(state, req_ctx, req, dump_seq, policy).await
-                }),
-            )
-        }
-        Ok(super::lazy_swap::GatePass::Wait(ticket)) => match ticket.wait().await {
-            crate::arena_sched::TicketOutcome::Granted => {
-                let ms = ticket.waited().as_millis() as u64;
-                let resp = chat_completions_inner(state, req_ctx, req, dump_seq, policy).await;
-                super::lazy_swap::attach_swap_header(resp, Some(ms))
-            }
-            outcome => super::lazy_swap::wait_outcome_response(outcome, &req.model),
-        },
         Err(resp) => resp,
     };
     super::admission::attach_estimate_header(resp, est_header)

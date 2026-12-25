@@ -14,9 +14,22 @@ use crate::anthropic;
 use crate::api;
 use crate::main_modules::AppState;
 use crate::main_modules::middleware::{
-    model_state_middleware, openai_observability_middleware, priority_middleware,
-    rate_limit_middleware, require_auth_middleware,
+    openai_observability_middleware, rate_limit_middleware, require_auth_middleware,
+    switch_gate_middleware,
 };
+
+/// Request body limit. Default 32 MB covers typical multi-image and
+/// long-prompt requests; raise via `ATLAS_MAX_BODY_BYTES` (in bytes) for
+/// unusual deployments. Lowering it protects against DoS attempts that
+/// send oversized payloads to burn CPU on JSON parsing + tokenization
+/// before the model even sees them. The master applies the same limit
+/// when it reads a request to route it.
+pub(crate) fn max_body_bytes() -> usize {
+    std::env::var("ATLAS_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32 * 1024 * 1024)
+}
 
 pub(crate) async fn build_and_serve(
     state: Arc<AppState>,
@@ -144,6 +157,11 @@ pub(crate) async fn build_and_serve(
         .route("/admin/models/snapshot", post(api::admin::admin_snapshot))
         .route("/admin/models/unload", post(api::admin::admin_unload))
         .route("/admin/models/load", post(api::admin::admin_load))
+        // The only way a model changes (docs/design/cluster-master.md §3).
+        .route(
+            "/admin/models/switch",
+            post(api::switch::switch_model).get(api::switch::switch_status),
+        )
         .route("/tokenize", post(api::tokenize))
         .route("/detokenize", post(api::detokenize))
         // Memory + residency diagnostics (Plan.md Phase S) — surfaces the
@@ -162,31 +180,34 @@ pub(crate) async fn build_and_serve(
             "/internal/observe/selftest",
             post(api::internal_state::observe_selftest),
         )
+        // The master's view of the cluster; the events a master collects
+        // from a worker.
+        .route("/cluster/state", get(api::cluster::cluster_state))
+        .route("/internal/events", get(api::cluster::internal_events))
         .route("/health", get(api::health))
         .route("/health/live", get(api::health_live))
         .route("/metrics", get(api::metrics_handler))
-        // Body size limit. Default 32 MB covers typical multi-image and
-        // long-prompt requests; raise via `ATLAS_MAX_BODY_BYTES` (in
-        // bytes) for unusual deployments. Lowering it protects against
-        // DoS attempts that send oversized payloads to burn CPU on JSON
-        // parsing + tokenization before the model even sees them.
-        .layer(axum::extract::DefaultBodyLimit::max(
-            std::env::var("ATLAS_MAX_BODY_BYTES")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(32 * 1024 * 1024),
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            priority_middleware,
-        ))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::compaction::policy::context_policy_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            model_state_middleware,
+            switch_gate_middleware,
+        ))
+        // Chat-type requests run inside their session (id out, retention
+        // in). Inside the routing layer below: a forwarded request gets
+        // its session from the node that serves it.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::session::session_middleware,
+        ))
+        // Master only: answer with the own engine (the request continues
+        // into the layers and handlers above) or pass it on to a peer.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::cluster::middleware::cluster_route_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

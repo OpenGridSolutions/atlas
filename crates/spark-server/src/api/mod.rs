@@ -39,6 +39,7 @@ pub mod chat_blocking;
 pub mod chat_phases;
 pub mod chat_stream;
 pub mod chat_stream_dispatch;
+pub mod cluster;
 pub mod compact;
 pub mod completions;
 pub mod conversations;
@@ -68,6 +69,7 @@ pub mod stored;
 pub mod stream_guards;
 pub mod strip;
 pub mod stubs;
+pub mod switch;
 pub mod translate;
 
 #[cfg(test)]

@@ -597,11 +597,17 @@ pub struct ServeArgs {
     #[arg(long, default_value = "on_release")]
     pub persist_mode: String,
 
-    /// Age (hours since last access) after which the GC deletes store
-    /// records (Ausgelagert → Gelöscht), in the directory of the loaded
-    /// model and in those of every other model. 720 h = 30 days.
-    #[arg(long, default_value_t = 720)]
+    /// Hours a session's stored cache is kept after its last use when
+    /// the client asked for nothing else
+    /// (`X-Atlas-Session-Retention-H`), in the directory of the loaded
+    /// model and in those of every other model.
+    #[arg(long, default_value_t = 24)]
     pub session_ttl_hours: u64,
+
+    /// Longest retention a client may ask for with
+    /// `X-Atlas-Session-Retention-H`, in hours. 720 h = 30 days.
+    #[arg(long, default_value_t = 720)]
+    pub session_retention_max_hours: u64,
 
     /// Garbage-collector interval in seconds.
     #[arg(long, default_value_t = 600)]
@@ -633,55 +639,19 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 512)]
     pub nvme_restore_min_tokens: usize,
 
-    /// EWMA smoothing for swap costs, arrival rates and step times
-    /// (MOD-8, SCH-2).
+    /// EWMA smoothing for measured swap costs (MOD-8).
     #[arg(long, default_value_t = 0.2)]
     pub ewma_alpha: f64,
 
-    // ── Pressure scheduler (requirements §7) ──
-    /// Tuning factor of the swap threshold S_B (κ = 1 ⇒ break-even).
-    #[arg(long, default_value_t = 1.0)]
-    pub kappa: f64,
-
-    /// Minimum arena residency in multiples of T_swap (hysteresis).
-    #[arg(long, default_value_t = 2.0)]
-    pub min_residency_factor: f64,
-
-    /// Starvation bound for normal requests in seconds; past it the
-    /// candidate wins regardless of pressure or hysteresis.
-    #[arg(long, default_value_t = 60)]
-    pub max_wait_hard_s: u64,
-
-    /// Expected loaded-model arrivals during a swap below which the
-    /// arena counts as idle.
-    #[arg(long, default_value_t = 0.1)]
-    pub idle_epsilon: f64,
-
-    /// Periodic evaluation interval of the swap decision (ms).
-    #[arg(long, default_value_t = 200)]
-    pub scheduler_interval_ms: u64,
-
-    /// Per-model queue bound; past it HTTP 429 + Retry-After (SCH-8).
-    #[arg(long, default_value_t = 64)]
-    pub max_queue_length: usize,
-
-    /// Maximum wait of a PRIORITY request on a not-loaded model before
-    /// HTTP 503 + Retry-After (PRI-4).
-    #[arg(long, default_value_t = 300)]
-    pub priority_max_wait_s: u64,
-
-    /// Maximum queue wait of a NON-streaming request before HTTP 503
-    /// (WAIT-3/4) — keep below the reverse proxy's read timeout.
-    #[arg(long, default_value_t = 45)]
-    pub nonstream_max_wait_s: u64,
-
-    /// Drain grace before running requests are force-finished with
-    /// finish_reason="model_swap" (DRN-1; previously a fixed 2 s).
+    /// Grace of an unload before requests that are still running are
+    /// force-finished with finish_reason="model_swap". A model switch
+    /// waits for running requests first (see `drain_max_s` of
+    /// `POST /admin/models/switch`); this grace applies to what is left.
     #[arg(long, default_value_t = 2000)]
     pub drain_grace_ms: u64,
 
-    /// Keep-alive comment cadence for SSE streams waiting in an arena
-    /// queue (WAIT-2).
+    /// Keep-alive comment cadence for SSE streams that wait for a
+    /// compaction (CMP-10).
     #[arg(long, default_value_t = 5)]
     pub sse_keepalive_interval_s: u64,
 
@@ -699,9 +669,9 @@ pub struct ServeArgs {
     pub sidecar_small_max_gib: f64,
 
     /// Trust proxy-injected headers (AUTH-3): only with this flag does
-    /// the server honour `X-Priority: high` (the proxy must strip the
-    /// header from external traffic). Startup fails when combined with
-    /// a non-loopback bind (AUTH-4).
+    /// the server take the scheme of the `/convert` check URL from
+    /// `X-Forwarded-Proto`. Startup fails when combined with a
+    /// non-loopback bind (AUTH-4).
     #[arg(long, default_value_t = false)]
     pub trust_proxy_headers: bool,
 
@@ -767,6 +737,34 @@ pub struct ServeArgs {
     /// capacity forever).
     #[arg(long, default_value_t = 2.0)]
     pub estimate_reservation_grace: f64,
+
+    // ── Cluster role (docs/design/cluster-master.md) ──
+    /// What this process is: `single` (one node on its own), `worker`
+    /// (switches only when told to, sends no notifications) or `master`
+    /// (serves, routes to `--peers`, coordinates switches, notifies).
+    #[arg(long, value_enum, default_value = "single")]
+    pub role: crate::cluster::Role,
+
+    /// Name of this node in ids, logs and notifications. Required: the
+    /// container hostname is a container id and identifies nothing.
+    #[arg(long)]
+    pub node_name: Option<String>,
+
+    /// The other nodes, `name=url[,name=url…]`. Master only; the master
+    /// itself is not listed.
+    #[arg(long)]
+    pub peers: Option<String>,
+
+    /// File that keeps the desired model across restarts (master and
+    /// single; a worker is told by its master). Default:
+    /// `<snapshot-dir>/cluster-state.json`.
+    #[arg(long)]
+    pub cluster_state_file: Option<std::path::PathBuf>,
+
+    /// Seconds between the master's rounds over its workers
+    /// (reachability, loaded model, events).
+    #[arg(long, default_value_t = 5)]
+    pub cluster_poll_s: u64,
 
     // ── Observability: ntfy push + SQLite event store (design doc §6/§7) ──
     /// ntfy topic for anomaly pushes (panics, CUDA errors, stalls, 5xx

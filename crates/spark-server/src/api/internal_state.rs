@@ -131,7 +131,9 @@ pub fn build_state_json(state: &AppState) -> serde_json::Value {
         "batch": {
             "scheduler_load": crate::scheduler::scheduler_load(),
         },
-        "scheduler": state.arena.as_ref().map(|d| d.state_json()),
+        "node": state.node_name,
+        "role": state.cluster.role.as_str(),
+        "switch": state.switch.status_json(super::switch::loaded_model(state).as_deref()),
         "swap_costs": crate::swap_costs::entries_json(),
         "nvme_store": nvme,
         "convert": state.convert.state_json(),

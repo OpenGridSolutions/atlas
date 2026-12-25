@@ -149,7 +149,6 @@ pub async fn responses_endpoint(
         &state.0,
         &chat_req.model,
         crate::main_modules::hotswap::ModelCategory::Generative,
-        false,
         streaming,
     )
     .await

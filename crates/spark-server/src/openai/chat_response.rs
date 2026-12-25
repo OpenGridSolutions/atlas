@@ -126,7 +126,7 @@ pub struct ModelInfo {
 impl ChatCompletionResponse {
     pub fn new(model: &str, content: String, usage: Usage, finish_reason: &str) -> Self {
         Self {
-            id: format!("chatcmpl-{}", uuid_v4()),
+            id: format!("chatcmpl-{}", object_uuid()),
             object: "chat.completion".to_string(),
             created: unix_timestamp(),
             model: model.to_string(),
@@ -157,7 +157,7 @@ impl ChatCompletionResponse {
         usage: Usage,
     ) -> Self {
         Self {
-            id: format!("chatcmpl-{}", uuid_v4()),
+            id: format!("chatcmpl-{}", object_uuid()),
             object: "chat.completion".to_string(),
             created: unix_timestamp(),
             model: model.to_string(),

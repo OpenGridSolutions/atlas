@@ -2,12 +2,11 @@
 
 //! One model in memory at a time, sidecars included.
 //!
-//! A sidecar model (Whisper, the image pipeline) is swapped in like an
-//! arena model: its request queues a ticket with the arena dispatcher,
-//! and the dispatcher's swap ends in [`load_exclusive`] — unload the arena
-//! model, unload any other sidecar, then load the requested one. The way
-//! back needs no code here: the scheduler unloads every sidecar before it
-//! loads an arena model.
+//! A sidecar model (Whisper, the image pipeline) is switched to like an
+//! arena model: `POST /admin/models/switch` ends in [`load_exclusive`] —
+//! unload the arena model, unload any other sidecar, then load the
+//! requested one. The way back needs no code here: the scheduler unloads
+//! every sidecar before it loads an arena model.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -17,7 +16,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::compact::openai_error_response;
-use crate::arena_sched::{SubmitError, TicketOutcome};
 use crate::main_modules::AppState;
 use crate::main_modules::hotswap::{HotswapCtx, SwapState};
 use crate::sidecars::{Lease, Residency, SidecarSlot};
@@ -56,8 +54,7 @@ pub(super) async fn acquire<T: Send + Sync + 'static>(
     if slot.resident_model().as_deref() != Some(model_id)
         && let Err(e) = load_source(kind, model_id).await
     {
-        // Refused before it queues: a swap would unload the resident model
-        // for a load that cannot succeed.
+        // A model this server cannot load is a 404, not a "not loaded".
         return Err(openai_error_response(
             StatusCode::NOT_FOUND,
             format!("model '{model_id}' cannot be loaded on this server: {e:#}"),
@@ -92,51 +89,34 @@ async fn load_source(kind: SidecarKind, model_id: &str) -> anyhow::Result<()> {
     .await?
 }
 
+/// A sidecar serves only while it is the loaded model; it gets there on
+/// `POST /admin/models/switch`, never because a request asked.
 async fn ensure_resident(state: &AppState, model_id: &str) -> Result<(), Response> {
-    let resident = || crate::sidecars::resident_model().as_deref() == Some(model_id);
-    if let Some(dispatcher) = state.arena.as_ref() {
-        if resident() && !dispatcher.swap_in_progress() {
-            dispatcher.queues.note_arrival(model_id);
-            return Ok(());
-        }
-        // Queued on the tier that can wait: transcriptions and images are
-        // long jobs by nature, the non-streaming wait bound is not for them.
-        let ticket = match dispatcher.queues.submit(model_id, false, true) {
-            Ok(t) => t,
-            Err(SubmitError::QueueFull { retry_after_secs }) => {
-                return Err(super::lazy_swap::queue_full(model_id, retry_after_secs));
-            }
-        };
-        dispatcher.poke();
-        return match ticket.wait().await {
-            TicketOutcome::Granted => Ok(()),
-            other => Err(super::lazy_swap::wait_outcome_response(other, model_id)),
-        };
-    }
-    if resident() {
+    if crate::sidecars::resident_model().as_deref() == Some(model_id) {
         return Ok(());
     }
-    // No dispatcher: nothing swaps models on demand, so nothing would
-    // bring the arena model back either. Load only into an empty server.
-    let refuse = |how: &str| {
-        Err(openai_error_response(
-            StatusCode::CONFLICT,
-            format!(
-                "model '{model_id}' cannot be loaded: only one model is in memory at a time \
-                 and this server does not swap models on demand; {how}"
-            ),
-        ))
-    };
-    match state.hotswap.as_ref() {
-        Some(ctx) if ctx.state() == SwapState::NoModel => {
-            super::lazy_swap::swap_to(ctx, model_id).await
-        }
-        Some(_) => refuse(
-            "unload the active model first (POST /admin/models/unload) or configure a \
-             preseed list",
-        ),
-        None => refuse("hot-swap is disabled, so the active model cannot be unloaded"),
+    if let Some(target) = state.switch.switching_to() {
+        return Err(super::lazy_swap::model_switching(Some(&target), model_id));
     }
+    let loaded = match state.hotswap.as_ref() {
+        Some(ctx) if ctx.state() == SwapState::Running => Some(ctx.active_model().model_id),
+        _ => crate::sidecars::resident_model(),
+    };
+    Err(super::lazy_swap::model_not_loaded(
+        model_id,
+        loaded.as_deref(),
+    ))
+}
+
+/// Tell the swap machinery that `model_id` is a sidecar of `kind`. The
+/// switch endpoint calls this for a sidecar target before it swaps.
+pub(crate) fn register_kind(model_id: &str, kind: SidecarKind) {
+    KINDS.lock().insert(model_id.to_string(), kind);
+}
+
+/// Whether sidecar `model_id` has what its load needs.
+pub(crate) async fn loadable(kind: SidecarKind, model_id: &str) -> anyhow::Result<()> {
+    load_source(kind, model_id).await
 }
 
 /// Make sidecar `target` the one model in memory: the arena model and any

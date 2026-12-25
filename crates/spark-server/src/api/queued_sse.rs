@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! WAIT-1/2/5: streaming requests that have to wait for an arena swap
-//! answer IMMEDIATELY with HTTP 200 + SSE headers and a `: queued`
-//! comment, tick `: waiting` keep-alives while queued (comments are
-//! ignored by OpenAI-compatible clients and keep the reverse proxy's
-//! read timeout from firing), and then splice the real handler's SSE
-//! body into the same connection. A failure after the stream has started
-//! (queue timeout, load failure, or a non-SSE error response from the
-//! inner handler) is delivered as an SSE `error` event followed by
-//! `[DONE]` (WAIT-5) — the HTTP status is already committed.
+//! CMP-10: a streaming request whose history must be compacted first
+//! answers IMMEDIATELY with HTTP 200 + SSE headers, ticks `: compacting`
+//! keep-alives while the summary is generated (comments are ignored by
+//! OpenAI-compatible clients and keep the reverse proxy's read timeout
+//! from firing), and then splices the real handler's SSE body into the
+//! same connection. A failure after the stream has started (a non-SSE
+//! error response from the inner handler) is delivered as an SSE `error`
+//! event followed by `[DONE]` — the HTTP status is already committed.
 
 use std::time::Duration;
 
@@ -16,8 +15,6 @@ use axum::body::{Body, Bytes};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use futures::StreamExt;
-
-use crate::arena_sched::{Ticket, TicketOutcome};
 
 type Inner = std::pin::Pin<Box<dyn Future<Output = Response> + Send>>;
 
@@ -27,67 +24,6 @@ fn sse_error_chunk(code: &str, message: &str) -> Bytes {
         "error": { "message": message, "type": "server_error", "code": code }
     });
     Bytes::from(format!("event: error\ndata: {payload}\n\ndata: [DONE]\n\n"))
-}
-
-/// Build the deferred-SSE response: `inner` runs only after the ticket
-/// is granted and receives the queue wait in ms (for the usage headers
-/// it can no longer set — the response head is already gone).
-pub fn respond(ticket: Ticket, keepalive: Duration, inner: Inner) -> Response {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(8);
-    tokio::spawn(async move {
-        // WAIT-1: the client sees bytes immediately.
-        if tx
-            .send(Ok(Bytes::from_static(b": queued\n\n")))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let outcome = loop {
-            tokio::select! {
-                o = ticket.wait() => break o,
-                _ = tokio::time::sleep(keepalive) => {
-                    // WAIT-2 keep-alive; a send failure means the client
-                    // hung up — the ticket drops with us (DRN-5).
-                    if tx.send(Ok(Bytes::from_static(b": waiting\n\n"))).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        };
-        match outcome {
-            TicketOutcome::Granted => {
-                let resp = inner.await;
-                forward_or_wrap(resp, &tx).await;
-            }
-            TicketOutcome::Expired => {
-                let _ = tx
-                    .send(Ok(sse_error_chunk(
-                        "model_wait_timeout",
-                        "queue wait bound exceeded; retry later",
-                    )))
-                    .await;
-            }
-            TicketOutcome::Rejected => {
-                let _ = tx
-                    .send(Ok(sse_error_chunk(
-                        "model_load_failed",
-                        "the requested model failed to load; the previous model was restored",
-                    )))
-                    .await;
-            }
-        }
-    });
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        ))
-        .expect("static SSE response head")
 }
 
 /// CMP-10 / WAIT-2: a streaming request whose history must be compacted

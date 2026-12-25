@@ -97,7 +97,7 @@ pub(super) async fn responses_endpoint_stream(
     // match chat_stream/mod.rs (~30s decode buffer at 50 tok/s).
     let (tx, rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(1024);
     let created_at = crate::openai::unix_timestamp();
-    let resp_id = format!("resp_{}", crate::openai::uuid_v4());
+    let resp_id = format!("resp_{}", crate::openai::object_uuid());
     let metadata_for_done = metadata.clone();
 
     tokio::spawn(async move {

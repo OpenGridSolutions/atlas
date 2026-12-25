@@ -171,7 +171,7 @@ pub fn compact_messages(
     result
 }
 
-pub(super) fn openai_error_response(status: StatusCode, message: String) -> Response {
+pub(crate) fn openai_error_response(status: StatusCode, message: String) -> Response {
     openai_error_response_with_param(status, message, None, None)
 }
 

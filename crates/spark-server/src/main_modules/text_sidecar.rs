@@ -244,6 +244,7 @@ fn load_sidecar(
     }
     config.fp8_kv_calibration_tokens = ptx_set.behavior.fp8_kv_calibration_tokens;
     config.moe_prefill_transpose = ptx_set.moe_prefill_transpose;
+    config.decode_graphs_multiseq = ptx_set.decode_graphs_multiseq.unwrap_or(false);
 
     let key = serve_phases::target_key(&ptx_set.target);
     let backend =

@@ -36,6 +36,10 @@ pub struct JobSpec {
     pub submitted: Instant,
     /// Capacity reservation; lives as long as the job runs.
     pub admission: Option<crate::api::admission::Admission>,
+    /// Counts the job as a request in flight from its submission until
+    /// `run_job` returns, so a model switch waits for jobs that are still
+    /// waiting for their turn (docs/design/cluster-master.md §2).
+    pub in_flight: crate::switch::InflightGuard,
 }
 
 /// Synchronous pre-flight for `submit`: document kind, page count,
@@ -380,7 +384,6 @@ async fn gate(ctx: &PageCtx, idx: usize) -> Result<(), PageFailure> {
         &ctx.state,
         &ctx.model_id,
         ModelCategory::Ocr,
-        false,
         // "streaming" here means "I can wait"; the job has its own
         // deadline instead of the non-streaming WAIT-3 bound.
         true,

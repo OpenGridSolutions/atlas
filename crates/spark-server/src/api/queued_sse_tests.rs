@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! WAIT-1/2/5 tests for the deferred SSE response: immediate `: queued`,
-//! `: waiting` keep-alives, and in-stream `error` events once the HTTP
-//! status is committed. Catalogue: T-WAIT-01, T-WAIT-06 and the
-//! server half of T-WAIT-02.
+//! Tests for the deferred SSE response of a compacting request:
+//! immediate `: compacting`, keep-alives, and in-stream `error` events
+//! once the HTTP status is committed.
 
 use std::time::Duration;
 
@@ -12,8 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 
-use super::{Inner, respond};
-use crate::arena_sched::ArenaQueues;
+use super::{Inner, respond_while_compacting};
 
 fn sse_inner(chunks: &'static [&'static str]) -> Inner {
     Box::pin(async move {
@@ -70,93 +68,51 @@ fn error_payload(text: &str) -> serde_json::Value {
     serde_json::from_str(&line["data: ".len()..]).unwrap()
 }
 
-/// T-WAIT-01: HTTP 200 + SSE head + `: queued` arrive before the grant;
-/// the inner SSE body is spliced in verbatim afterwards.
+/// CMP-10: HTTP 200 + SSE head + `: compacting` arrive before the inner
+/// handler answers; its SSE body is spliced in verbatim afterwards.
 #[tokio::test]
-async fn queued_comment_arrives_before_the_grant() {
-    let q = ArenaQueues::new(8, 0.2);
-    let ticket = q.submit("m", false, true).unwrap();
+async fn compacting_comment_arrives_before_the_inner_stream() {
     let inner = sse_inner(&["data: {\"a\":1}\n\n", "data: [DONE]\n\n"]);
-    let mut body = open(respond(ticket, Duration::from_secs(30), inner));
-    assert_eq!(next_chunk(&mut body).await.as_deref(), Some(": queued\n\n"));
-    q.grant_all("m");
-    assert_eq!(
-        drain(&mut body).await,
-        "data: {\"a\":1}\n\ndata: [DONE]\n\n"
-    );
-}
-
-/// T-WAIT-02 (server side): keep-alive comments tick at the configured
-/// cadence while the ticket waits, and stop once it is granted.
-#[tokio::test]
-async fn keepalive_comments_tick_while_queued() {
-    let q = ArenaQueues::new(8, 0.2);
-    let ticket = q.submit("m", false, true).unwrap();
-    let inner = sse_inner(&["data: [DONE]\n\n"]);
-    let mut body = open(respond(ticket, Duration::from_millis(20), inner));
-    assert_eq!(next_chunk(&mut body).await.as_deref(), Some(": queued\n\n"));
+    let mut body = open(respond_while_compacting(Duration::from_secs(30), inner));
     assert_eq!(
         next_chunk(&mut body).await.as_deref(),
-        Some(": waiting\n\n")
+        Some(": compacting\n\n")
     );
-    assert_eq!(
-        next_chunk(&mut body).await.as_deref(),
-        Some(": waiting\n\n")
+    let rest = drain(&mut body).await;
+    assert_eq!(rest, "data: {\"a\":1}\n\ndata: [DONE]\n\n");
+}
+
+/// Keep-alive comments tick while the inner handler is still working.
+#[tokio::test]
+async fn keepalive_comments_tick_while_compacting() {
+    let inner: Inner = Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            "data: [DONE]\n\n",
+        )
+            .into_response()
+    });
+    let mut body = open(respond_while_compacting(Duration::from_millis(20), inner));
+    let rest = drain(&mut body).await;
+    assert!(
+        rest.matches(": compacting\n\n").count() >= 3,
+        "expected several keep-alives, got {rest:?}"
     );
-    q.grant_all("m");
-    let rest = drain(&mut body).await;
-    assert!(rest.ends_with("data: [DONE]\n\n"), "{rest:?}");
-    assert!(!rest.contains("event: error"), "{rest:?}");
-}
-
-/// T-WAIT-06 (PRI-4 arm): an expired ticket ends the stream with an SSE
-/// `error` event and `[DONE]`; the inner handler never runs.
-#[tokio::test]
-async fn expired_ticket_ends_the_stream_with_an_sse_error() {
-    let q = ArenaQueues::new(8, 0.2);
-    // Priority ticket for a model that is not resident → PRI-4 expiry.
-    let ticket = q.submit("other", true, true).unwrap();
-    let inner = sse_inner(&["data: never\n\n"]);
-    let mut body = open(respond(ticket, Duration::from_secs(30), inner));
-    assert_eq!(next_chunk(&mut body).await.as_deref(), Some(": queued\n\n"));
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let expired = q.expire_sweep(Some("m"), Duration::from_millis(1), Duration::from_secs(60));
-    assert_eq!(expired, 1);
-    let rest = drain(&mut body).await;
-    assert_eq!(error_payload(&rest)["error"]["code"], "model_wait_timeout");
-    assert!(rest.ends_with("data: [DONE]\n\n"), "{rest:?}");
-    assert!(!rest.contains("never"));
-}
-
-/// T-WAIT-06 (MOD-10 arm): a failed model load rejects the ticket; the
-/// client sees `model_load_failed` in-stream.
-#[tokio::test]
-async fn rejected_ticket_reports_the_failed_load() {
-    let q = ArenaQueues::new(8, 0.2);
-    let ticket = q.submit("m", false, true).unwrap();
-    let inner = sse_inner(&["data: never\n\n"]);
-    let mut body = open(respond(ticket, Duration::from_secs(30), inner));
-    assert_eq!(next_chunk(&mut body).await.as_deref(), Some(": queued\n\n"));
-    assert_eq!(q.reject_all("m"), 1);
-    let rest = drain(&mut body).await;
-    assert_eq!(error_payload(&rest)["error"]["code"], "model_load_failed");
     assert!(rest.ends_with("data: [DONE]\n\n"), "{rest:?}");
 }
 
-/// WAIT-5: a non-SSE inner response (validation error after the grant)
+/// A non-SSE inner response (validation error after the head is out)
 /// cannot change the committed status — it becomes an `error` event
 /// carrying the original status and body.
 #[tokio::test]
 async fn non_sse_inner_response_is_wrapped_as_an_error_event() {
-    let q = ArenaQueues::new(8, 0.2);
-    let ticket = q.submit("m", false, true).unwrap();
     let inner = json_error_inner(
         StatusCode::BAD_REQUEST,
         r#"{"error":{"message":"prompt too long"}}"#,
     );
-    let mut body = open(respond(ticket, Duration::from_secs(30), inner));
-    assert_eq!(next_chunk(&mut body).await.as_deref(), Some(": queued\n\n"));
-    q.grant_all("m");
+    let mut body = open(respond_while_compacting(Duration::from_secs(30), inner));
     let rest = drain(&mut body).await;
     let payload = error_payload(&rest);
     assert_eq!(payload["error"]["code"], "http_400");

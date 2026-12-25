@@ -124,100 +124,76 @@ pub(crate) fn request_endpoint(path: &str) -> String {
     parts.join("/")
 }
 
-/// Inference paths bounced with 503 while the arena is not `Running`.
-/// In lazy multi-model mode (Task 6 Phase 3) the lazy-load endpoints
-/// handle that state themselves — they queue a ticket instead — so they
-/// pass through; introspection, health and admin are never gated.
-pub(crate) fn swap_gated(path: &str, lazy_enabled: bool) -> bool {
-    const GATED: [&str; 7] = [
-        "/v1/chat/completions",
-        "/v1/completions",
-        "/v1/responses",
-        "/v1/messages",
-        "/v1/embeddings",
-        "/v1/rerank",
-        "/rerank",
-    ];
-    const LAZY_HANDLED: [&str; 5] = [
-        "/v1/chat/completions",
-        "/v1/completions",
-        "/v1/embeddings",
-        "/v1/rerank",
-        "/rerank",
-    ];
-    GATED.contains(&path) && !(lazy_enabled && LAZY_HANDLED.contains(&path))
-}
-
-/// Inference-endpoint gate for hot-swap (plan Task 4): while a model swap
-/// is in progress or no model is loaded, inference requests get an
-/// immediate 503 + `Retry-After: 1` with a JSON body naming the state,
-/// instead of queueing into a scheduler that will fail them anyway.
-pub(crate) async fn model_state_middleware(
+/// Explicit-switch gate (docs/design/cluster-master.md §3): a work
+/// request is counted as in flight until the last byte of its response
+/// body, so a model switch can wait for it; while a switch runs, new work
+/// gets an immediate 503 + `Retry-After` instead of queueing into a model
+/// that is about to go away. Everything that is not work (health, status,
+/// polling, stored objects) passes untouched.
+pub(crate) async fn switch_gate_middleware(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if let Some(ctx) = state.hotswap.as_ref() {
-        let swap_state = ctx.state();
-        if swap_state != crate::main_modules::hotswap::SwapState::Running
-            && swap_gated(req.uri().path(), ctx.lazy_enabled)
-        {
-            let body = serde_json::json!({
-                "error": {
-                    "message": format!(
-                        "no model available (state: {}); retry shortly",
-                        swap_state.as_str()
-                    ),
-                    "type": "server_error",
-                    "param": null,
-                    "code": "model_unavailable",
-                },
-                "state": swap_state.as_str(),
-            });
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                [(axum::http::header::RETRY_AFTER, "1")],
-                axum::Json(body),
-            )
-                .into_response();
-        }
+    if !crate::switch::is_work_request(req.method(), req.uri().path()) {
+        return next.run(req).await;
     }
-    next.run(req).await
+    match state.switch.try_enter() {
+        Ok(guard) => {
+            let resp = next.run(req).await;
+            let (parts, body) = resp.into_parts();
+            axum::response::Response::from_parts(
+                parts,
+                axum::body::Body::new(GuardedBody::new(body, guard)),
+            )
+        }
+        Err(sw) => crate::api::lazy_swap::model_switching(Some(&sw.target), "the requested model"),
+    }
 }
 
-/// AUTH-3/PRI: proxy-asserted priority, stamped on every request by
-/// [`priority_middleware`]. `true` only when `--trust-proxy-headers` is
-/// set AND the proxy sent `X-Priority: high`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RequestPriority(pub bool);
+/// A response body that keeps its request counted (as in flight on this
+/// node, or against the peer it was forwarded to) until the body is
+/// dropped (fully sent, or the client went away). Frames, size
+/// hint and end-of-stream are the inner body's, so nothing about the
+/// response on the wire changes.
+pub(crate) struct GuardedBody<G> {
+    body: axum::body::Body,
+    _guard: G,
+}
+
+impl<G> GuardedBody<G> {
+    pub(crate) fn new(body: axum::body::Body, guard: G) -> Self {
+        Self {
+            body,
+            _guard: guard,
+        }
+    }
+}
+
+impl<G: Unpin> http_body::Body for GuardedBody<G> {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
 
 /// AUTH-4: `--trust-proxy-headers` is only safe when nothing but the
 /// proxy can reach the listener — a loopback bind.
 pub(crate) fn is_loopback_bind(bind: &str) -> bool {
     matches!(bind, "127.0.0.1" | "localhost" | "::1")
-}
-
-/// AUTH-3/PRI-1: the proxy-asserted priority of one request. `true`
-/// only when the operator trusts proxy headers AND the proxy sent
-/// `X-Priority: high` (case-insensitive value). Any other value, a
-/// missing header, or an untrusting server yields the normal tier.
-pub(crate) fn proxy_priority(trust_proxy_headers: bool, headers: &axum::http::HeaderMap) -> bool {
-    trust_proxy_headers
-        && headers
-            .get("x-priority")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("high"))
-}
-
-pub(crate) async fn priority_middleware(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    mut req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let high = proxy_priority(state.trust_proxy_headers, req.headers());
-    req.extensions_mut().insert(RequestPriority(high));
-    next.run(req).await
 }
 
 /// Paths behind `--require-auth`: every inference and management
@@ -228,6 +204,7 @@ pub(crate) fn needs_auth(path: &str) -> bool {
     path.starts_with("/v1/")
         || path.starts_with("/admin")
         || path.starts_with("/internal")
+        || path.starts_with("/cluster")
         || path.starts_with("/convert")
         || path == "/tokenize"
         || path == "/detokenize"

@@ -293,14 +293,18 @@ impl JobStore {
     }
 }
 
-/// 128 random bits as 32 hex chars. Job ids are capability tokens for
+/// 128 random bits as 32 hex chars (behind the node tag). Job ids are capability tokens for
 /// the result (CWE-330: must not be guessable), so this reads the OS
 /// CSPRNG and fails loudly instead of falling back to a weak source.
 pub fn new_job_id() -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    // Tagged with the node name so the cluster master routes polls and
+    // cancels to the node that runs the job.
+    Ok(crate::cluster::ident::tag(
+        buf.iter().map(|b| format!("{b:02x}")).collect(),
+    ))
 }
 
 #[cfg(test)]

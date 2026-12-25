@@ -101,7 +101,6 @@ fn validate_token_ids(rt: &ModelRuntime, ids: &[u32]) -> Result<(), (StatusCode,
 
 pub async fn completions(
     State(state): State<Arc<AppState>>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match req {
@@ -126,13 +125,12 @@ pub async fn completions(
         Ok(a) => a,
         Err(r) => return super::admission::openai_refusal(&req.model, r),
     };
-    let resp = completions_admitted(&state, prio, req, &admission).await;
+    let resp = completions_admitted(&state, req, &admission).await;
     admission.attach_header(&state, resp)
 }
 
 async fn completions_admitted(
     state: &Arc<AppState>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: CompletionRequest,
     admission: &super::admission::Admission,
 ) -> Response {
@@ -143,7 +141,6 @@ async fn completions_admitted(
         state,
         &req.model,
         crate::main_modules::hotswap::ModelCategory::Generative,
-        prio.map(|p| p.0.0).unwrap_or(false),
         req.stream,
     )
     .await
@@ -234,6 +231,7 @@ async fn completions_admitted(
     let request = InferenceRequest::Blocking {
         prompt_tokens: std::sync::Arc::new(prompt_tokens),
         session_hash,
+        retention: crate::session::current_retention(),
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,
@@ -369,6 +367,7 @@ pub(super) async fn completions_stream(
     let request = InferenceRequest::Streaming {
         prompt_tokens: std::sync::Arc::new(prompt_tokens),
         session_hash,
+        retention: crate::session::current_retention(),
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,

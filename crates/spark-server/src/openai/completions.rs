@@ -122,7 +122,7 @@ pub struct CompletionChoice {
 impl CompletionResponse {
     pub fn new(model: &str, text: String, usage: Usage, finish_reason: &str) -> Self {
         Self {
-            id: format!("cmpl-{}", uuid_v4()),
+            id: format!("cmpl-{}", object_uuid()),
             object: "text_completion".to_string(),
             created: unix_timestamp(),
             model: model.to_string(),

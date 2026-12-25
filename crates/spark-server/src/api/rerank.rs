@@ -66,11 +66,6 @@ pub async fn rerank(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
 ) -> Response {
-    let priority = request
-        .extensions()
-        .get::<crate::main_modules::middleware::RequestPriority>()
-        .map(|p| p.0)
-        .unwrap_or(false);
     let req = if super::multimodal_input::is_multipart(&request) {
         let multipart = match axum::extract::Multipart::from_request(request, &()).await {
             Ok(mp) => mp,
@@ -91,10 +86,10 @@ pub async fn rerank(
             Err(e) => return openai_error_response(e.status(), e.body_text()),
         }
     };
-    rerank_core(state, req, priority).await
+    rerank_core(state, req).await
 }
 
-async fn rerank_core(state: Arc<AppState>, req: RerankRequest, priority: bool) -> Response {
+async fn rerank_core(state: Arc<AppState>, req: RerankRequest) -> Response {
     let admission = match super::admission::admit(
         &state,
         &req.model,
@@ -109,14 +104,13 @@ async fn rerank_core(state: Arc<AppState>, req: RerankRequest, priority: bool) -
         Err(r) => return super::admission::openai_refusal(&req.model, r),
     };
     let st = Arc::clone(&state);
-    let resp = rerank_admitted(state, req, priority, &admission).await;
+    let resp = rerank_admitted(state, req, &admission).await;
     admission.attach_header(&st, resp)
 }
 
 async fn rerank_admitted(
     state: Arc<AppState>,
     req: RerankRequest,
-    priority: bool,
     admission: &super::admission::Admission,
 ) -> Response {
     if req.documents.is_empty() {
@@ -144,7 +138,6 @@ async fn rerank_admitted(
         &state,
         &req.model,
         crate::main_modules::hotswap::ModelCategory::Rerank,
-        priority,
         false,
     )
     .await
@@ -210,6 +203,7 @@ async fn rerank_admitted(
         let request = InferenceRequest::Blocking {
             prompt_tokens: Arc::new(prompt_tokens),
             session_hash,
+            retention: None,
             image_pixels: encoded.image_pixels,
             max_tokens: 1, // immediate finish: prefill + one discarded sample
             min_tokens: 0,

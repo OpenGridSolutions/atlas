@@ -143,32 +143,57 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
+    // Node identity + switch condition ride on every answer: the master
+    // routes by `condition` and `model`, operators see which machine
+    // answered. The HTTP status stays 200 whenever the process can take
+    // a switch — an empty or mismatched node is alive, just not serving.
+    let decorate = |mut v: serde_json::Value| {
+        v["node"] = state.node_name.clone().into();
+        v["role"] = state.cluster.role.as_str().into();
+        v["condition"] = super::switch::node_condition(&state).as_str().into();
+        v["desired_model"] = state.switch.desired().into();
+        v
+    };
     // TEL-2: swap lifecycle states. `draining`/`swapping` answer 200 —
-    // the server is alive and queueing; readiness gating for traffic is
-    // the dispatcher's job, not the health check's.
+    // the server is alive; requests are refused by the gate meanwhile.
     if let Some(ctx) = state.hotswap.as_ref() {
         use crate::main_modules::hotswap::SwapState;
         match ctx.state() {
             SwapState::Draining => {
-                return Json(serde_json::json!({"status": "draining"})).into_response();
+                return Json(decorate(
+                    serde_json::json!({"status": "draining", "model": null}),
+                ))
+                .into_response();
             }
             SwapState::Loading => {
-                return Json(serde_json::json!({"status": "swapping"})).into_response();
+                return Json(decorate(
+                    serde_json::json!({"status": "swapping", "model": null}),
+                ))
+                .into_response();
             }
             SwapState::NoModel if ctx.lazy_enabled => {
-                // Preseeded idle arena: requests lazy-load on demand.
-                return Json(serde_json::json!({"status": "ready", "model": null})).into_response();
+                // Empty arena (or a resident sidecar): a model gets here
+                // only through POST /admin/models/switch.
+                return Json(decorate(serde_json::json!({
+                    "status": "ready",
+                    "model": crate::sidecars::resident_model(),
+                })))
+                .into_response();
             }
             _ => {}
         }
     }
     if state.model_ready.load(std::sync::atomic::Ordering::Relaxed) {
-        Json(serde_json::json!({"status": "ready", "model": &state.runtime().model_name}))
-            .into_response()
+        Json(decorate(
+            serde_json::json!({"status": "ready", "model": &state.runtime().model_name}),
+        ))
+        .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"status": "loading"})),
+            Json(decorate(
+                serde_json::json!({"status": "loading", "model": null}),
+            )),
         )
             .into_response()
     }

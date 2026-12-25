@@ -207,9 +207,15 @@ impl KvTier {
         let keys = view.full_keys();
         let full = keys.len().min(seq.block_table.len()).min(valid_tokens / bs);
 
+        // This use of the chain, with the lifetime its session asked for
+        // (`None` = the default): records already stored get the deadline
+        // now, those queued below when they arrive.
+        let mut chain: Vec<[u8; 16]> = keys.iter().take(full).map(|k| k.0).collect();
+        chain.extend(view.tail_key().map(|k| k.0));
+        self.store.retain(&chain, seq.retention);
+
         for (i, key) in keys.iter().take(full).enumerate() {
             if self.store.contains(&key.0, Kind::Kv) {
-                self.store.touch(&key.0);
                 continue;
             }
             let payload = match model.export_kv_block(seq, i) {

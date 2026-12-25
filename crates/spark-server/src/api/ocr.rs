@@ -121,7 +121,6 @@ pub(crate) fn resolve_ocr_model(state: &AppState) -> Option<String> {
 
 pub async fn ocr(
     State(state): State<Arc<AppState>>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: Result<Json<OcrRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match req {
@@ -176,13 +175,12 @@ pub async fn ocr(
         Ok(a) => a,
         Err(r) => return super::admission::openai_refusal(&est_model, r),
     };
-    let resp = ocr_admitted(&state, prio, req, &admission).await;
+    let resp = ocr_admitted(&state, req, &admission).await;
     admission.attach_header(&state, resp)
 }
 
 async fn ocr_admitted(
     state: &Arc<AppState>,
-    prio: Option<axum::extract::Extension<crate::main_modules::middleware::RequestPriority>>,
     req: OcrRequest,
     admission: &super::admission::Admission,
 ) -> Response {
@@ -215,18 +213,13 @@ async fn ocr_admitted(
     };
 
     // Category gate + lazy swap (Plan.md Phase K).
-    let swap_ms = match super::lazy_swap::ensure_model_active(
-        state,
-        &model_id,
-        ModelCategory::Ocr,
-        prio.map(|p| p.0.0).unwrap_or(false),
-        false,
-    )
-    .await
-    {
-        Ok(ms) => ms,
-        Err(resp) => return resp,
-    };
+    let swap_ms =
+        match super::lazy_swap::ensure_model_active(state, &model_id, ModelCategory::Ocr, false)
+            .await
+        {
+            Ok(ms) => ms,
+            Err(resp) => return resp,
+        };
 
     let rt = state.runtime();
     let Some(vcfg) = rt.vision_config.as_ref() else {

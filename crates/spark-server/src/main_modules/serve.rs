@@ -26,6 +26,21 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     tracing::info!("Atlas Spark starting...");
     tracing::info!("Licensed under AGPL-3.0-only — see /LICENSE in this container");
 
+    // Role, node name, peers: a contradictory cluster configuration fails
+    // the boot before any GPU work starts.
+    let cluster = crate::cluster::ClusterConfig::from_flags(
+        args.role,
+        args.node_name.as_deref(),
+        args.peers.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("cluster configuration: {e}"))?;
+    tracing::info!(
+        "Cluster: role {}, node '{}', {} peer(s)",
+        cluster.role.as_str(),
+        cluster.node_name,
+        cluster.peers.len()
+    );
+
     // Categorized preseed lists (Plan.md Phase K) — parsed FIRST so a
     // malformed env var fails the boot before any GPU work starts. The
     // flat ATLAS_PRESEED_MODELS is GONE (no fallback): every preseeded
@@ -290,6 +305,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         ptx_set.behavior.fp8_kv_calibration_tokens
     };
     config.moe_prefill_transpose = ptx_set.moe_prefill_transpose;
+    config.decode_graphs_multiseq = ptx_set.decode_graphs_multiseq.unwrap_or(false);
 
     // 3. Load model weights
     let oom_reserve_bytes = args.oom_guard_mb * 1024 * 1024;
@@ -468,7 +484,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     // proxy can reach us.
     if args.trust_proxy_headers && !crate::main_modules::middleware::is_loopback_bind(&args.bind) {
         anyhow::bail!(
-            "--trust-proxy-headers requires a loopback bind (got --bind {}):              any direct client could claim X-Priority: high",
+            "--trust-proxy-headers requires a loopback bind (got --bind {}):              any direct client could forge the proxy's headers",
             args.bind
         );
     }
@@ -1235,31 +1251,6 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         serve_phases::run_boot_preseed(&args, ctx, &ptx_set.modules).await?;
     }
 
-    // Arena dispatcher (requirements §7): replaces the synchronous lazy
-    // swap with queue-pressure-driven switching. Only with lazy
-    // multi-model mode — single-model servers keep today's behaviour.
-    let arena_dispatcher = match (&hotswap_ctx, lazy_enabled) {
-        (Some(ctx), true) => Some(crate::arena_sched::ArenaDispatcher::spawn(
-            std::sync::Arc::new(crate::arena_sched::ArenaQueues::new(
-                args.max_queue_length,
-                args.ewma_alpha,
-            )),
-            crate::arena_sched::DispatcherConfig {
-                decision: crate::arena_sched::DecisionConfig {
-                    kappa: args.kappa,
-                    min_residency_factor: args.min_residency_factor,
-                    max_wait_hard_secs: args.max_wait_hard_s as f64,
-                    idle_epsilon: args.idle_epsilon,
-                },
-                interval: std::time::Duration::from_millis(args.scheduler_interval_ms.max(10)),
-                priority_max_wait: std::time::Duration::from_secs(args.priority_max_wait_s),
-                nonstream_max_wait: std::time::Duration::from_secs(args.nonstream_max_wait_s),
-            },
-            ctx.clone(),
-        )),
-        _ => None,
-    };
-
     // 8. Build app state (model_ready created earlier, next to the
     // scheduler handle, so the hot-swap context shares both).
     let response_store = response_store::ResponseStore::from_env();
@@ -1278,6 +1269,18 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         args.estimate_safety_factor,
         args.estimate_reservation_grace,
     );
+    let cluster_parts = crate::cluster::boot::prepare(
+        &cluster,
+        &crate::cluster::boot::state_file(args.cluster_state_file.as_ref(), &args.snapshot_dir),
+    )?;
+    let sessions = Arc::new(crate::session::SessionStore::open(
+        args.nvme_cache_dir
+            .as_ref()
+            .map(|d| d.join("sessions.sqlite"))
+            .as_deref(),
+        &cluster.node_name,
+        std::time::Duration::from_secs(args.session_ttl_hours * 3600),
+    )?);
     let state = Arc::new(AppState {
         // Created next to the reload closure — the hot-swap handover
         // stores a new ModelRuntime into the same cell.
@@ -1292,11 +1295,15 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
             crate::compaction::index::DEFAULT_RAM_ENTRIES,
         )),
         model_ready: model_ready.clone(),
-        arena: arena_dispatcher,
+        switch: std::sync::Arc::new(crate::switch::SwitchState::default()),
+        node_name: cluster.node_name.clone(),
+        sessions,
+        master: cluster_parts.master,
+        desired_store: cluster_parts.desired_store,
         sse_keepalive: std::time::Duration::from_secs(args.sse_keepalive_interval_s.max(1)),
+        cluster: cluster.clone(),
         trust_proxy_headers: args.trust_proxy_headers,
         serve_args: std::sync::Arc::new(args.clone()),
-        nonstream_max_wait: std::time::Duration::from_secs(args.nonstream_max_wait_s.max(1)),
         disable_thinking: args.disable_thinking,
         default_chat_template_kwargs: args
             .default_chat_template_kwargs
@@ -1322,7 +1329,13 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         let snap_state = Arc::clone(&state);
         crate::observe::start(
             crate::observe::ObserverConfig {
-                ntfy: args.ntfy_topic.clone().map(|t| (args.ntfy_url.clone(), t)),
+                // A worker never pushes: the master collects its events
+                // and sends them under the worker's name.
+                ntfy: args
+                    .ntfy_topic
+                    .clone()
+                    .filter(|_| cluster.role != crate::cluster::Role::Worker)
+                    .map(|t| (args.ntfy_url.clone(), t)),
                 min_interval: std::time::Duration::from_secs(args.alert_min_interval_s),
                 max_per_key_per_hour: args.alert_max_per_hour,
                 notify_min_priority: 3,
@@ -1332,7 +1345,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
                     args.event_snapshot_interval_s.max(5),
                 ),
                 snapshot_on_priority: 3,
-                host_label: crate::observe::host_label(),
+                host_label: cluster.node_name.clone(),
             },
             Box::new(move || crate::api::internal_state::build_state_json(&snap_state)),
         )?;
@@ -1358,6 +1371,11 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
             tracing::info!("observability: event store at {}", p.display());
         }
     }
+
+    crate::cluster::boot::start(
+        &state,
+        std::time::Duration::from_secs(args.cluster_poll_s.max(1)),
+    );
 
     // 9-11. Build router + start HTTP server (extracted: serve_router.rs).
     crate::main_modules::serve_router::build_and_serve(state, model_ready, &args.bind, args.port)

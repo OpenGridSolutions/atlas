@@ -47,6 +47,9 @@ pub struct ModelCard {
     pub native_context: usize,
     /// `[serving].sessions` of the kernel target.
     pub sessions: Option<u32>,
+    /// `[serving].concurrency` of the kernel target: simultaneous requests
+    /// per node reported to clients; `None`: none declared.
+    pub concurrency: Option<u32>,
     /// Image input is served (vision tower present and built).
     pub images: bool,
     /// `--vision-max-pixels`, if set.
@@ -145,6 +148,7 @@ pub fn build(
         category,
         native_context: config.max_position_embeddings,
         sessions: ptx_set.sessions,
+        concurrency: ptx_set.concurrency,
         images: super::serve_phases::serves_vision(config, ptx_set),
         vision_max_pixels: super::serve::resolve_vision_max_pixels(args).ok().flatten(),
         reasoning,

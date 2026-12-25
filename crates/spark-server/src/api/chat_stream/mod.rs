@@ -123,6 +123,7 @@ pub(crate) async fn chat_completions_stream(
     let request = InferenceRequest::Streaming {
         prompt_tokens,
         session_hash,
+        retention: crate::session::current_retention(),
         image_pixels,
         max_tokens,
         min_tokens,

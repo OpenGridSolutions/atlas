@@ -130,6 +130,8 @@ async fn generate_once(
     let request = InferenceRequest::Blocking {
         prompt_tokens: Arc::clone(prompt_tokens),
         session_hash,
+        // A page is never continued: keep nothing of it.
+        retention: Some(crate::session::KEEP_NOTHING),
         image_pixels: image_pixels.to_vec(),
         max_tokens,
         min_tokens: 0,

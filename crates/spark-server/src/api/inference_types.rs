@@ -61,6 +61,10 @@ pub enum InferenceRequest {
         prompt_tokens: std::sync::Arc<Vec<u32>>,
         /// Session hash for SSM snapshot isolation (hash of first 64 prompt tokens).
         session_hash: u64,
+        /// How long the client's session wants its persisted cache kept
+        /// after this request (`X-Atlas-Session-Retention-H`). `None` =
+        /// the store's default lifetime.
+        retention: Option<std::time::Duration>,
         /// Preprocessed image data: (pixels `[P,1536]` f32, grid_h, grid_w) per image.
         image_pixels: Vec<(Vec<f32>, usize, usize)>,
         max_tokens: usize,
@@ -160,6 +164,10 @@ pub enum InferenceRequest {
         prompt_tokens: std::sync::Arc<Vec<u32>>,
         /// Session hash for SSM snapshot isolation (hash of first 64 prompt tokens).
         session_hash: u64,
+        /// How long the client's session wants its persisted cache kept
+        /// after this request (`X-Atlas-Session-Retention-H`). `None` =
+        /// the store's default lifetime.
+        retention: Option<std::time::Duration>,
         /// Preprocessed image data: (pixels `[P,1536]` f32, grid_h, grid_w) per image.
         image_pixels: Vec<(Vec<f32>, usize, usize)>,
         max_tokens: usize,

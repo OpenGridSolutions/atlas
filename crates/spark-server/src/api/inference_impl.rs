@@ -54,7 +54,7 @@ impl InferenceRequest {
     /// by `Model::init_block_keys` so the chained block keys diverge at
     /// the first media block (issue #58).
     pub fn media_digests(&self) -> Vec<spark_runtime::block_keys::MediaDigest> {
-        media_digests_of(self.image_pixels_ref())
+        crate::session::chain_digests(self.image_pixels_ref(), self.retention())
     }
 
     /// Shared handle on the prompt tokens (NVMe-restore staging keeps it
@@ -240,6 +240,14 @@ impl InferenceRequest {
         match self {
             InferenceRequest::Blocking { session_hash, .. } => *session_hash,
             InferenceRequest::Streaming { session_hash, .. } => *session_hash,
+        }
+    }
+
+    /// Cache lifetime the request's session asked for.
+    pub fn retention(&self) -> Option<std::time::Duration> {
+        match self {
+            InferenceRequest::Blocking { retention, .. } => *retention,
+            InferenceRequest::Streaming { retention, .. } => *retention,
         }
     }
 

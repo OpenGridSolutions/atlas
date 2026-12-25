@@ -112,6 +112,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         ptx_set.behavior.fp8_kv_calibration_tokens
     };
     config.moe_prefill_transpose = ptx_set.moe_prefill_transpose;
+    config.decode_graphs_multiseq = ptx_set.decode_graphs_multiseq.unwrap_or(false);
 
     // 6. Tokenizer + tokenizer-derived runtime. `resolve_tokenizer_runtime`
     // INSTALLS the numeric/boundary/mid-word masks (ArcSwap since 1.2, so

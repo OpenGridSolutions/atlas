@@ -148,6 +148,7 @@ fn atlas_block(card: &ModelCard, loaded: bool, window: Option<usize>) -> Value {
     let mut block = json!({
         "category": card.category.as_str(),
         "loaded": loaded,
+        "concurrency_per_node": card.concurrency,
         "context": {
             "native": card.native_context,
             "sessions": card.sessions,
@@ -239,13 +240,15 @@ fn listing(state: &AppState) -> Vec<(String, Value)> {
 
 /// A model served outside the arena (transcription, image generation).
 fn minimal(id: &str, category: ModelCategory) -> Value {
+    let mut atlas = crate::main_modules::model_card::sidecar_category(category);
+    atlas["concurrency_per_node"] = atlas_kernels::concurrency_for_hf_id(id).into();
     json!({
         "id": id,
         "object": "model",
         "created": crate::openai::unix_timestamp(),
         "owned_by": "atlas-spark",
         "endpoints": [category.endpoint()],
-        "atlas": crate::main_modules::model_card::sidecar_category(category),
+        "atlas": atlas,
     })
 }
 

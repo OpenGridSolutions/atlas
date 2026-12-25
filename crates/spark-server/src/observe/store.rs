@@ -90,8 +90,22 @@ impl SqliteStore {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
         let store = Self { conn };
+        store.migrate_node_column()?;
         store.migrate_auto_vacuum()?;
         Ok(store)
+    }
+
+    /// Stores created before events carried their node get the column.
+    fn migrate_node_column(&self) -> anyhow::Result<()> {
+        let has = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'node'")?
+            .exists([])?;
+        if !has {
+            self.conn
+                .execute_batch("ALTER TABLE events ADD COLUMN node TEXT;")?;
+        }
+        Ok(())
     }
 
     /// Files written before the pragma order was fixed have `auto_vacuum`
@@ -129,7 +143,9 @@ impl SqliteStore {
     pub fn in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.migrate_node_column()?;
+        Ok(store)
     }
 
     pub fn file_bytes(&self) -> u64 {
@@ -181,8 +197,8 @@ impl EventStore for SqliteStore {
             Some(ev.detail.to_string())
         };
         if let Err(e) = self.conn.execute(
-            "INSERT INTO events (ts_ms, priority, kind, model, request_id, message, detail, notified) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO events (ts_ms, priority, kind, model, request_id, message, detail, notified, node) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 ev.ts_ms as i64,
                 ev.priority as i64,
@@ -191,7 +207,8 @@ impl EventStore for SqliteStore {
                 ev.request_id,
                 ev.message,
                 detail,
-                notified as i64
+                notified as i64,
+                ev.node
             ],
         ) {
             tracing::warn!(target: "observe", "event store insert failed: {e}");

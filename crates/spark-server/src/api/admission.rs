@@ -98,21 +98,16 @@ pub enum Refusal {
 pub fn snapshot_for(state: &AppState, model_id: &str) -> Snapshot {
     let max_batch = state.serve_args.max_batch_size.max(1);
     let n_active = crate::scheduler::scheduler_load();
-    let (target_resident, model_wait_secs, queued_ahead) = match (&state.hotswap, &state.arena) {
-        (Some(ctx), Some(dispatcher)) if ctx.lazy_enabled => {
-            let resident = ctx.state() == SwapState::Running
-                && ctx.active_model().model_id == model_id
-                && !dispatcher.swap_in_progress();
-            let wait = if resident {
-                0.0
-            } else {
-                dispatcher.estimate_wait_secs(model_id)
-            };
-            (resident, wait, dispatcher.queues.queued_for(model_id))
+    // A model that is not loaded is refused by the gate (409), so there
+    // is no swap wait and no queue in front of the scheduler to add.
+    let target_resident = match &state.hotswap {
+        Some(ctx) if ctx.lazy_enabled => {
+            ctx.state() == SwapState::Running && ctx.active_model().model_id == model_id
         }
-        // Single-model / legacy mode: whatever is loaded serves.
-        _ => (true, 0.0, 0),
+        // Single-model mode: whatever is loaded serves.
+        _ => true,
     };
+    let (model_wait_secs, queued_ahead) = (0.0, 0);
     Snapshot {
         target_resident,
         model_wait_secs,

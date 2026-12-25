@@ -120,7 +120,6 @@ pub async fn messages(
         &state,
         &chat_req.model,
         crate::main_modules::hotswap::ModelCategory::Generative,
-        false,
         stream,
     )
     .await;

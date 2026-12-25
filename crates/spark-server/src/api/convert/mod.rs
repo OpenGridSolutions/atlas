@@ -271,6 +271,14 @@ pub async fn submit(
             );
         }
     };
+    // The job outlives this HTTP request; it stays a request in flight
+    // until it finished, so a switch waits for it.
+    let in_flight = match state.switch.try_enter() {
+        Ok(guard) => guard,
+        Err(sw) => {
+            return crate::api::lazy_swap::model_switching(Some(&sw.target), &model_id);
+        }
+    };
     let now = Instant::now();
     let deadline = params
         .accepted_processing_time
@@ -312,6 +320,7 @@ pub async fn submit(
             deadline,
             submitted: now,
             admission: Some(admission),
+            in_flight,
         },
     ));
     Json(json!({
