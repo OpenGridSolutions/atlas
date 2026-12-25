@@ -187,7 +187,7 @@ curl -s "$ATLAS_BASE_URL/admin/models/switch" \
   -H "Authorization: Bearer $ATLAS_TOKEN" -H "Content-Type: application/json" \
   -d '{"model": "datalab-to/chandra-ocr-2"}'
 # → {"model": "datalab-to/chandra-ocr-2", "ok": true, "duration_ms": 21400,
-#    "concurrency_per_node": 16, "concurrency": 32,
+#    "concurrency_per_node": 4, "concurrency": 8,
 #    "nodes": [{"node": "dgx1", "ok": true, …}, {"node": "dgx002", "ok": true, …}]}
 ```
 
@@ -213,9 +213,11 @@ Anfragen der Client gleichzeitig an das jetzt geladene Modell schicken soll:
 `concurrency_per_node` (aus `[serving] concurrency` der `MODEL.toml`) mal
 Anzahl der Nodes, die das Modell bedienen. Derselbe Wert steht in
 `GET /cluster/state` und, je Modell und Node, in `GET /v1/models`
-(`atlas.concurrency_per_node`). Alle Modelle dieses Deployments tragen den
-Startwert 16; er ist nicht gemessen. Der Wert ist eine Empfehlung: Mehr
-Anfragen warten in der Schlange. Eine Priorisierung einzelner Anfragen gibt
+(`atlas.concurrency_per_node`). Eingetragen ist die Stufe, ab der der
+Durchsatz eines Nodes nicht mehr wächst: 4 für Qwen4, 2 für alle anderen
+Modelle (gemessen am 2026-12-25 für Qwen4, Chandra, Whisper und
+Text-Embedding). Der Wert ist eine Empfehlung: Mehr Anfragen warten in der
+Schlange und verlängern nur die Antwortzeit und einen Modellwechsel. Eine Priorisierung einzelner Anfragen gibt
 es nicht (`X-Priority` wird ignoriert).
 
 **Cluster.** Hinter der Basis-URL steht ein Master-Node, der die Anfragen
@@ -240,7 +242,9 @@ wie lange der gespeicherte Cache nach der letzten Nutzung bleibt (Standard
   `model_not_loaded` (409), `model_switching` (503, mit `Retry-After`),
   `capacity_exceeded` (503), `context_length_exceeded` (400).
   409 und 503 aus dem Modellwechsel tragen den Code zusätzlich im Header
-  `X-Atlas-Error-Code`.
+  `X-Atlas-Error-Code` — auch die Ablehnung eines zweiten Wechselaufrufs
+  (`409 switch_in_progress`). `409 model_not_loaded` nennt das geladene
+  Modell im Body (`loaded_model`) und im Header `X-Atlas-Loaded-Model`.
   `/convert` antwortet stattdessen Datalab-Shape `{"success": false, "error", "error_code"}`.
 - **`accepted_processing_time`** (Atlas-Erweiterung, Sekunden als Float):
   Der Server schätzt die Bearbeitungsdauer vorab und lehnt mit
@@ -518,7 +522,7 @@ curl -s "$ATLAS_BASE_URL/v1/images/edits" \
 
 | Endpunkt | Inhalt |
 |---|---|
-| `GET /health` | `{"status": "ready", "model": "<aktives Modell>", "node", "role", "condition", "desired_model"}`; `condition` ist `ready`, `switching`, `no_model` oder `switch_failed` |
+| `GET /health` | `{"status": "ready", "model": "<aktives Modell>", "node", "role", "condition", "desired_model"}`; `condition` ist `ready`, `switching`, `no_model` oder `switch_failed`; während eines Wechsels ist `status` `draining` oder `swapping` und `model` `null` |
 | `GET /health/live` | Liveness |
 | `GET /metrics` | Prometheus |
 | `GET /v1/models`, `GET /v1/models/{id}` | Modellliste (alle Kategorien inkl. Sidecars) |

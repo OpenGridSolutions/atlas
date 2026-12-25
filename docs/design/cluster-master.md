@@ -39,7 +39,9 @@ GET  /admin/models/switch      state: desired/loaded model, running switch, last
 There is no switch on request any more. A request for a model that is not
 loaded is answered `409 model_not_loaded` (body names `loaded_model`); while
 a switch runs, new work is answered `503 model_switching` with
-`Retry-After: 5`. Both carry the reason in the header `X-Atlas-Error-Code`.
+`Retry-After: 5`. Both carry the reason in the header `X-Atlas-Error-Code`,
+as does every refused switch call (`409 switch_in_progress` and the others);
+the 409 also names the loaded model in `X-Atlas-Loaded-Model`.
 
 Sequence on one node:
 
@@ -81,7 +83,7 @@ to the model that is now loaded:
 
 ```json
 { "model": "datalab-to/chandra-ocr-2", "ok": true,
-  "concurrency_per_node": 16, "concurrency": 32, "nodes": [ … ] }
+  "concurrency_per_node": 4, "concurrency": 8, "nodes": [ … ] }
 ```
 
 `concurrency_per_node` is `[serving].concurrency` of the model's
