@@ -113,6 +113,10 @@ pub struct SequenceState {
     /// prefill. The model uses this to tag saved snapshots and verify ownership
     /// before restoring. 0 = no session tracking (legacy behavior).
     pub session_hash: u64,
+    /// How long the session behind this sequence wants its persisted
+    /// cache kept after this use. Set by the scheduler before prefill;
+    /// `None` = the store's default lifetime.
+    pub retention: Option<std::time::Duration>,
     /// Persistent paged metadata for chunked prefill, allocated lazily on the
     /// first chunk that needs paged attention.
     pub chunked_prefill_meta: Option<ChunkedPrefillPageMetadata>,

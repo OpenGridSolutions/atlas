@@ -67,3 +67,7 @@ default_num_drafts = 3
 # measurement (docs/NEUES_MODELL_UND_KERNEL.md, step 6).
 [serving]
 sessions = 4
+# Simultaneous requests per node the server reports to clients (model switch
+# answer, /cluster/state, /v1/models); more are queued, none refused.
+# 16 is the common starting value (2026-12-25), not a measurement.
+concurrency = 16

@@ -78,7 +78,8 @@ pub struct TransformerModel {
     /// alternate between slots in n=1 decode (e.g. via the per-seq fresh-decode
     /// fix in scheduler::step_decode_only), so we keep one graph per slot.
     pub(super) decode_graph: Mutex<std::collections::HashMap<usize, GraphHandle>>,
-    /// Cached CUDA graphs for batched decode, keyed by padded batch size.
+    /// Cached CUDA graphs for batched decode, keyed by the number of real
+    /// sequences in the step (see `trait_impl/decode_batch_graph.rs`).
     pub(super) batch_decode_graphs: Mutex<HashMap<usize, GraphHandle>>,
     /// Pre-allocated SSM state pool for stable GPU addresses across graph replays.
     /// `Arc` so each `SequenceState` can hold a `SlotGuard` that releases its

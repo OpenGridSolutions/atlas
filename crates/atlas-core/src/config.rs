@@ -348,6 +348,12 @@ pub struct ModelConfig {
     #[serde(skip)]
     pub moe_prefill_transpose: Option<bool>,
 
+    // ── Batched decode (set at runtime from MODEL.toml [serving]) ──
+    /// Replay a decode step of two or more sequences as a CUDA graph.
+    /// Off unless the model's MODEL.toml releases it.
+    #[serde(skip)]
+    pub decode_graphs_multiseq: bool,
+
     // ── Gemma-4 specific ──
     /// Final logit softcapping: logits = cap * tanh(logits / cap).
     /// 0.0 = disabled (default for all models except Gemma-4 which uses 30.0).

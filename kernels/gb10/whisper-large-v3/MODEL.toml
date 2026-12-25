@@ -42,6 +42,11 @@ thinking_default = false
 model_type = "whisper"
 hidden_size = 1280
 
-# No [serving] section: this model has no token context window, so there
-# are no sessions to keep warm. It is still the only model in memory while
-# it serves.
+# No `sessions`: this model has no token context window, so there are no
+# sessions to keep warm. It is still the only model in memory while it
+# serves.
+[serving]
+# Simultaneous requests per node the server reports to clients (model switch
+# answer, /cluster/state, /v1/models); more are queued, none refused.
+# 16 is the common starting value (2026-12-25), not a measurement.
+concurrency = 16

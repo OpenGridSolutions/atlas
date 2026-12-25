@@ -212,7 +212,7 @@ impl TransformerModel {
                 seq.slot_idx
             );
         }
-        // batch_decode_graphs is keyed by padded_n, not slot — but the captured
+        // batch_decode_graphs is keyed by sequence count, not slot — but the captured
         // graphs DO contain per-slot SSM pointers from the active set at capture
         // time. Drop them all (they'll be re-captured on next batched decode).
         for (_, graph) in self.batch_decode_graphs.lock().drain() {

@@ -205,6 +205,12 @@ pub struct TargetPtxSet {
     /// `[serving].moe_prefill_transpose`: whether the loader builds the
     /// transposed MoE expert copies for prefill (`None`: by free memory).
     pub moe_prefill_transpose: Option<bool>,
+    /// `[serving].concurrency`: simultaneous requests per node the server
+    /// reports to clients for this model (`None`: no value declared).
+    pub concurrency: Option<u32>,
+    /// `[serving].decode_graphs_multiseq`: replay decode steps of two or
+    /// more sequences as a CUDA graph (`None`: not released, eager path).
+    pub decode_graphs_multiseq: Option<bool>,
 }
 
 /// The `[estimate]` profile of the target whose `[model].hf_id` equals
@@ -215,6 +221,15 @@ pub fn estimate_for_hf_id(hf_id: &str) -> Option<EstimateProfile> {
         .into_iter()
         .find(|t| !t.hf_id.is_empty() && t.hf_id == hf_id)
         .and_then(|t| t.estimate)
+}
+
+/// `[serving].concurrency` of the target whose `[model].hf_id` equals
+/// `hf_id` exactly. `None` when no target matches or it declares none.
+pub fn concurrency_for_hf_id(hf_id: &str) -> Option<u32> {
+    all_ptx_sets()
+        .into_iter()
+        .find(|t| !t.hf_id.is_empty() && t.hf_id == hf_id)
+        .and_then(|t| t.concurrency)
 }
 
 /// All compiled kernel targets and their PTX module sets.

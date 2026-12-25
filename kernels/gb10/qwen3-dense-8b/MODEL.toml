@@ -59,3 +59,7 @@ hidden_size = 4096
 # ("Context window: ..."); set the count from that line.
 [serving]
 sessions = 26
+# Simultaneous requests per node the server reports to clients (model switch
+# answer, /cluster/state, /v1/models); more are queued, none refused.
+# 16 is the common starting value (2026-12-25), not a measurement.
+concurrency = 16

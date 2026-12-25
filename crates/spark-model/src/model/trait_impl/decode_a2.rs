@@ -173,7 +173,7 @@ impl TransformerModel {
         let hidden = self.buffers.hidden_states();
         let residual = self.buffers.residual();
 
-        // Pad to nearest captured graph size [2, 4, 8]
+        // Pad to the kernel batch sizes [2, 4, 8]
         let padded_n = [2, 4, 8].iter().copied().find(|&s| s >= n).unwrap_or(n);
 
         // ── Phase 1: Pre-graph (runs every step, NOT captured) ──
@@ -218,17 +218,16 @@ impl TransformerModel {
         // capture; replay reads whatever sequence currently occupies slot i.
         // Pad positions use the fixed dummy slot. Attention metadata, KV block
         // tables, embed, and all scratch buffers are at fixed device addresses
-        // refreshed every step BEFORE replay. So a graph keyed by padded_n is
-        // valid across replays. This is the dominant lever for n>=2 decode
-        // (eliminates ~1500 kernel launches/step). Opt-in until soaked; flip
-        // the default once validated. Verify correctness with the needle test.
+        // refreshed every step BEFORE replay. So a graph keyed by the number
+        // of sequences is valid across replays. This is the dominant lever for n>=2 decode
+        // (eliminates ~1500 kernel launches/step). Released per model in its
+        // MODEL.toml (`[serving] decode_graphs_multiseq`), after its batched
+        // output was compared against the eager path; the env var turns it
+        // on for every model (experiments). See `decode_batch_graph.rs` for
+        // when a captured graph fits a step.
         let ms_profile = std::env::var("ATLAS_MS_PROFILE").ok().as_deref() == Some("1");
         // ATLAS_MS_PROFILE forces eager (graphs off) so per-phase syncs are legal.
-        let use_graphs = !ms_profile
-            && std::env::var("ATLAS_DECODE_GRAPHS_MULTISEQ")
-                .ok()
-                .as_deref()
-                == Some("1");
+        let use_graphs = !ms_profile && self.batch_graph_allowed(seqs);
 
         let ctx = ForwardContext {
             buffers: &self.buffers,
@@ -250,7 +249,7 @@ impl TransformerModel {
         };
 
         if let Some(ref graphs) = graphs
-            && let Some(&graph) = graphs.get(&padded_n)
+            && let Some(&graph) = graphs.get(&n)
         {
             // Graph exists — replay (kernels use updated metadata + SSM pool addresses)
             if graph.0 != 0 {
@@ -265,7 +264,7 @@ impl TransformerModel {
             return Ok(self.decode_logits_ptr());
         }
         {
-            // First time for this padded_n — capture a new graph (or run eagerly for EP).
+            // First time for this many sequences — capture a new graph (or run eagerly).
             // Build layer states for all padded_n sequences (real + dummy padding).
             let seq_lens: Vec<usize> = (0..padded_n)
                 .map(|i| if i < n { seqs[i].seq_len } else { 0 })
@@ -472,9 +471,9 @@ impl TransformerModel {
             if use_graphs {
                 let graph = self.gpu.end_capture(stream)?;
                 if graph.0 != 0 {
-                    tracing::info!("Captured CUDA graph for batch size {padded_n}");
+                    tracing::info!("Captured CUDA graph for {n} sequences (padded to {padded_n})");
                     if let Some(ref mut g) = graphs {
-                        g.insert(padded_n, graph);
+                        g.insert(n, graph);
                     }
                     self.gpu.launch_graph(graph, stream)?;
                 }

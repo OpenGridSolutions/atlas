@@ -102,6 +102,10 @@ decode_step_ms = [13.5, 25.0, 49.8, 50.3]
 # that line.
 [serving]
 sessions = 11
+# Simultaneous requests per node the server reports to clients (model switch
+# answer, /cluster/state, /v1/models); more are queued, none refused.
+# 16 is the common starting value (2026-12-25), not a measurement.
+concurrency = 16
 # Transposed copies of the MoE expert weights for prefill: 40.5 GiB on top
 # of the 47.3 GiB of weights, which would leave the KV pool about 15 GiB.
 # Off: prefill uses the grouped GEMM on the original layout — the path

@@ -189,6 +189,8 @@ pub(super) fn generate_target_ptx_rs(
              \x20           estimate: {},\n\
              \x20           sessions: {:?},\n\
              \x20           moe_prefill_transpose: {:?},\n\
+             \x20           concurrency: {:?},\n\
+             \x20           decode_graphs_multiseq: {:?},\n\
              \x20       }},\n",
             target.model, target.quant,
             fmt_cat(&target.sampling_thinking_text),
@@ -248,6 +250,8 @@ pub(super) fn generate_target_ptx_rs(
             },
             target.serving.sessions,
             target.serving.moe_prefill_transpose,
+            target.serving.concurrency,
+            target.serving.decode_graphs_multiseq,
         ));
     }
     g.push_str("    ]\n}\n");

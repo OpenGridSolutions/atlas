@@ -20,6 +20,7 @@ mod decode_a;
 mod decode_a2;
 mod decode_b;
 mod decode_b2;
+mod decode_batch_graph;
 mod decode_checkpoint;
 mod ep_misc;
 mod meta;
