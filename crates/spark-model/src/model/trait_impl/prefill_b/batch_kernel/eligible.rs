@@ -19,13 +19,10 @@ use crate::traits::PrefillSlice;
 /// is the single end-to-end flag for cross-request co-dispatch of fresh prompts,
 /// whose every stream starts at chunk_start==0).
 pub(super) fn first_chunk_batched_enabled() -> bool {
-    ["ATLAS_Q12_BATCHED_FIRST_CHUNK", "ATLAS_PREFILL_CODISPATCH"]
-        .iter()
-        .any(|k| {
-            std::env::var(k)
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        })
+    crate::prefill_stack_stats::enabled()
+        || std::env::var("ATLAS_Q12_BATCHED_FIRST_CHUNK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
 }
 
 impl TransformerModel {

@@ -26,6 +26,7 @@ pub mod layers;
 pub mod mistral_loader;
 pub mod model;
 pub mod precision_schedule;
+pub mod prefill_stack_stats;
 pub mod preflight;
 pub mod quant_format;
 pub mod qwen_image;

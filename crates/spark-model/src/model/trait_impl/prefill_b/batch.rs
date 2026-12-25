@@ -89,6 +89,9 @@ impl TransformerModel {
             return Ok(Vec::new());
         }
         if self.token_serial {
+            if n > 1 {
+                crate::prefill_stack_stats::token_serial();
+            }
             return self.prefill_batch_token_serial(streams, stream);
         }
         if n == 1 {
@@ -148,6 +151,7 @@ impl TransformerModel {
             match self.prefill_batch_chunk_kernel_batched(streams, stream) {
                 Ok(v) => {
                     tracing::debug!(target: "atlas::q12", "Q12 kernel-batched succeeded");
+                    crate::prefill_stack_stats::stacked();
                     return Ok(v);
                 }
                 Err(e) => {
@@ -160,6 +164,7 @@ impl TransformerModel {
                         target: "atlas::q12",
                         "Q12 kernel-batched bailed → falling back to per-stream: {e}"
                     );
+                    crate::prefill_stack_stats::bailed(format!("{e}"));
                 }
             }
         } else if !q12_batched_enabled {
@@ -167,6 +172,7 @@ impl TransformerModel {
                 target: "atlas::q12",
                 "Q12 kernel-batched disabled via ATLAS_Q12_BATCHED=0"
             );
+            crate::prefill_stack_stats::ineligible("ATLAS_Q12_BATCHED=0".into());
         } else {
             // Observability: eligibility failed. Surface why so operators
             // can diagnose silent fallback. Logged at debug to avoid log
@@ -185,6 +191,15 @@ impl TransformerModel {
                 model_type = self.config.model_type.as_str(),
                 "Q12 kernel-batched ineligible — falling back to per-stream"
             );
+            crate::prefill_stack_stats::ineligible(format!(
+                "n={n} chunk_lens={chunk_lens:?} chunk_starts={chunk_starts:?} total={total} \
+                 arena_cap={} head_dim={} model_type={} last={:?} cache_active={}",
+                self.buffers.max_batch_tokens(),
+                self.config.head_dim,
+                self.config.model_type,
+                streams.iter().map(|s| s.is_last_chunk).collect::<Vec<_>>(),
+                self.prefix_cache.is_active(),
+            ));
         }
 
         // EP active → NCCL needs the default stream.

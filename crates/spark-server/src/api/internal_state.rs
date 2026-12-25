@@ -130,6 +130,7 @@ pub fn build_state_json(state: &AppState) -> serde_json::Value {
         "kv_pool": pool,
         "batch": {
             "scheduler_load": crate::scheduler::scheduler_load(),
+            "prefill_stacked": prefill_stacked_json(),
         },
         "node": state.node_name,
         "role": state.cluster.role.as_str(),
@@ -168,4 +169,20 @@ mod tests {
         assert_eq!(p["parallel_seqs"]["at_32k"], 0);
         assert_eq!(p["parallel_seqs"]["at_max_context"], 3);
     }
+}
+
+/// Stacked prefill on this node: whether it is switched on, how many groups
+/// of new requests the scheduler formed, and what became of the steps with
+/// two or more streams.
+fn prefill_stacked_json() -> serde_json::Value {
+    let s = spark_model::prefill_stack_stats::snapshot();
+    serde_json::json!({
+        "enabled": s.enabled,
+        "groups": s.groups,
+        "stacked_steps": s.stacked,
+        "ineligible_steps": s.ineligible,
+        "bailed_steps": s.bailed,
+        "token_serial_steps": s.token_serial,
+        "last_reason": s.last_reason,
+    })
 }

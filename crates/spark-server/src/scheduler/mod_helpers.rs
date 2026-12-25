@@ -65,9 +65,7 @@ pub(super) fn install_high_speed_swap(
 /// is not yet compared against the per-stream one on the GPU
 /// (`tests/prefill_codispatch_check.py`).
 pub(super) fn codispatch_enabled() -> bool {
-    std::env::var("ATLAS_PREFILL_CODISPATCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    spark_model::prefill_stack_stats::enabled()
 }
 
 /// Co-dispatch admission window: `Some(duration)` when `ATLAS_PREFILL_CODISPATCH=1`,
