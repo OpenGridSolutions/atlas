@@ -223,13 +223,7 @@ pub trait TransformerLayer: Send + Sync {
     /// resolution.
     ///
     /// Default impl returns Err — only `Qwen3AttentionLayer` overrides.
-    /// SSM/dense layers don't override (they have their own batched paths
-    /// or work without batched metadata).
-    ///
-    /// Caller (model-level `prefill_attn_batched_layer`) is responsible for
-    /// ensuring all streams share the same chunk_len, seq_len_start
-    /// (q_offset), and that the layer is not MLA / not HDIM=512 / not HSS-
-    /// engaged. The override bails Err if any unsupported case is detected.
+    /// The caller asks `stacked_prefill_refusal` first.
     fn prefill_inner_batched_q12(
         &self,
         _hidden_stacked: DevicePtr,
@@ -242,6 +236,11 @@ pub trait TransformerLayer: Send + Sync {
         _stream: u64,
     ) -> Result<()> {
         anyhow::bail!("prefill_inner_batched_q12: not implemented for this layer type")
+    }
+
+    /// Why this layer cannot take a stacked prefill step; `None` when it can.
+    fn stacked_prefill_refusal(&self, _n: usize, _c0: bool, _kv: &PagedKvCache) -> Option<String> {
+        (!self.is_ssm_layer()).then(|| "layer type has no stacked prefill".into())
     }
 
     /// Q12 Path B: batched GDN recurrence across N streams.

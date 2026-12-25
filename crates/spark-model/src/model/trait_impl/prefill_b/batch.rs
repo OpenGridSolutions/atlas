@@ -140,7 +140,12 @@ impl TransformerModel {
         let q12_batched_enabled = std::env::var("ATLAS_Q12_BATCHED")
             .map(|v| v != "0" && v.to_lowercase() != "false")
             .unwrap_or(true);
-        if q12_batched_enabled && self.kernel_batched_eligible(streams) {
+        let layer_refusal = if q12_batched_enabled && self.kernel_batched_eligible(streams) {
+            self.stacked_layer_refusal(streams)
+        } else {
+            Some("streams not eligible".to_string())
+        };
+        if layer_refusal.is_none() {
             tracing::debug!(
                 target: "atlas::q12",
                 n = n,
@@ -162,9 +167,14 @@ impl TransformerModel {
                     // still logged but with reduced verbosity in tight loops.
                     tracing::info!(
                         target: "atlas::q12",
-                        "Q12 kernel-batched bailed → falling back to per-stream: {e}"
+                        "Q12 kernel-batched bailed after setup, failing the step: {e}"
                     );
                     crate::prefill_stack_stats::bailed(format!("{e}"));
+                    // The streams are set up by now (blocks allocated, cache
+                    // looked up). Running them again one by one from this
+                    // state gave wrong results and ended the process
+                    // (2026-12-25): the step fails for all of them instead.
+                    return Err(e.context("stacked prefill gave up after setup"));
                 }
             }
         } else if !q12_batched_enabled {
@@ -192,8 +202,9 @@ impl TransformerModel {
                 "Q12 kernel-batched ineligible — falling back to per-stream"
             );
             crate::prefill_stack_stats::ineligible(format!(
-                "n={n} chunk_lens={chunk_lens:?} chunk_starts={chunk_starts:?} total={total} \
-                 arena_cap={} head_dim={} model_type={} last={:?} cache_active={}",
+                "{} — n={n} chunk_lens={chunk_lens:?} chunk_starts={chunk_starts:?} \
+                 total={total} arena_cap={} head_dim={} model_type={} last={:?} cache_active={}",
+                layer_refusal.as_deref().unwrap_or(""),
                 self.buffers.max_batch_tokens(),
                 self.config.head_dim,
                 self.config.model_type,
@@ -404,7 +415,12 @@ impl TransformerModel {
                 Ok(logits)
             })();
             match stream_res {
-                Ok(l) => logits_out.push(l),
+                Ok(l) => {
+                    if slice.is_last_chunk && slice.capture_hidden {
+                        slice.pooled_hidden = self.pooled_hidden_after(stream).ok();
+                    }
+                    logits_out.push(l)
+                }
                 Err(e) => {
                     tracing::error!(
                         "Batched prefill fallback: stream {stream_idx} failed: {e:#} \

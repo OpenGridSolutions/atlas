@@ -128,6 +128,8 @@ pub(super) fn run_batched_prefill_step(
             chunk_start: p.chunk_offset,
             chunk_len: chunk_lens[i],
             is_last_chunk: is_last_flags[i],
+            capture_hidden: p.capture_hidden,
+            pooled_hidden: None,
         })
         .collect();
 
@@ -144,6 +146,10 @@ pub(super) fn run_batched_prefill_step(
             return;
         }
     };
+    // The model read each stream's pooled vector right after that stream's
+    // own finalize; the shared norm buffer holds only the last one by now.
+    let mut pooled: Vec<Option<Vec<f32>>> =
+        slices.iter_mut().map(|s| s.pooled_hidden.take()).collect();
     drop(slices); // release the &mut p.seq borrows so we can advance chunk_offset
 
     // Sync prefill stream → default stream so subsequent decode sees
@@ -173,6 +179,7 @@ pub(super) fn run_batched_prefill_step(
         }
         // #131: grammar-constrain the FIRST token (and advance the matcher);
         // no-op without a grammar.
+        p.pooled_hidden = pooled[i].take();
         match sample_first_token(
             model,
             logits,

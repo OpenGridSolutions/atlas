@@ -684,6 +684,13 @@ pub trait Model: Send + Sync {
     /// as a single chunk — Atlas has no paged-MLA prefill kernel and
     /// multi-chunk MLA silently corrupts attention output (see Mistral-Small-4
     /// 2026-05-01 sweep: 8K collapses to "The\nThe…").
+    /// Whether prompts that arrive together can share a prefill forward.
+    /// Token-serial families prefill one stream at a time whatever the
+    /// scheduler groups, so grouping only delays them.
+    fn stacks_prefill(&self) -> bool {
+        true
+    }
+
     fn is_mla(&self) -> bool {
         false
     }

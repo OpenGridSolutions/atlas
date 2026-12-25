@@ -37,6 +37,7 @@ pub(super) fn start_new_requests(
     // sees prefilling.len() >= 2 → can_batch_prefill_only). Vision excluded: a
     // shared prepare_vision_embed buffer would cross-contaminate stacked streams.
     let want_codispatch = super::codispatch_enabled()
+        && model.stacks_prefill()
         && chunked
         && new_reqs.len() >= 2
         && active.is_empty()

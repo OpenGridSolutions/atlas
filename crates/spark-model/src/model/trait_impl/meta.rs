@@ -297,6 +297,14 @@ impl TransformerModel {
     /// 1.3, embeddings). BF16 in the norm buffer; the preceding logits
     /// D2H at the sampling site already ordered the norm write, so a
     /// plain synchronous copy is race-free.
+    /// The pooled vector of the stream whose last chunk was just finalized on
+    /// `stream`. In a step with several streams each finalize overwrites the
+    /// norm buffer, so every stream is read back right after its own.
+    pub(super) fn pooled_hidden_after(&self, stream: u64) -> Result<Vec<f32>> {
+        self.gpu.synchronize(stream)?;
+        self.pooled_hidden_f32_dispatch()
+    }
+
     pub(super) fn pooled_hidden_f32_dispatch(&self) -> Result<Vec<f32>> {
         let h = self.config.hidden_size;
         let (vals, _norm) = self.readback_bf16(self.buffers.norm_output(), h)?;

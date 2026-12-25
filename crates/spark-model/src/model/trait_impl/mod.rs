@@ -117,36 +117,18 @@ impl Model for TransformerModel {
         )
     }
 
-    /// Q12 Phase 4b: the model-level batched dispatch first; on its
-    /// not-yet-implemented stub failure, the trait's per-stream loop.
+    /// A step for several streams. An error is final for the step: by the
+    /// time the dispatch gives up the streams may be set up, and no
+    /// single-stream path can take them over from there.
     fn prefill_batch_chunk(
         &self,
         streams: &mut [PrefillSlice<'_>],
         stream: u64,
     ) -> Result<Vec<DevicePtr>> {
-        // The Phase 4b stub returns Err for "not yet implemented" (expected).
-        match self.prefill_batch_chunk_dispatch(streams, stream) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                tracing::debug!(
-                    "prefill_batch_chunk_dispatch unavailable, falling back to \
-                     per-stream loop: {e}"
-                );
-                let mut out = Vec::with_capacity(streams.len());
-                for slice in streams.iter_mut() {
-                    let logits = self.prefill_chunk(
-                        slice.prompt_tokens,
-                        slice.seq,
-                        slice.chunk_start,
-                        slice.chunk_len,
-                        slice.is_last_chunk,
-                        stream,
-                    )?;
-                    out.push(logits);
-                }
-                Ok(out)
-            }
-        }
+        self.prefill_batch_chunk_dispatch(streams, stream)
+    }
+    fn stacks_prefill(&self) -> bool {
+        !self.token_serial
     }
     fn vocab_size(&self) -> usize {
         self.vocab_size_dispatch()

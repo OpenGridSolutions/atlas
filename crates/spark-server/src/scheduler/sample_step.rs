@@ -316,6 +316,8 @@ pub(super) fn probe_first_token_into(
                 tracing::error!("pooled-hidden capture failed: {e:#}");
                 Vec::new()
             }));
+        } else if p.pooled_hidden.is_some() {
+            // Read by the model right after this stream's own finalize.
         } else {
             tracing::error!(
                 "pooled-hidden capture requested on a BATCHED prefill path — norm buffer is \

@@ -148,6 +148,15 @@ impl TransformerLayer for Qwen3AttentionLayer {
         )
     }
 
+    fn stacked_prefill_refusal(
+        &self,
+        len: usize,
+        first: bool,
+        kv: &PagedKvCache,
+    ) -> Option<String> {
+        self.stacked_refusal(len, first, kv)
+    }
+
     /// Q12 Path B: batched-mode attention prefill via `prefill_inner` with
     /// `batched_meta = Some`. The model-level `prefill_attn_batched_layer`
     /// calls this method. Per-stream block_table is unused under batched

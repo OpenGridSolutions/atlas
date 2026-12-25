@@ -31,6 +31,7 @@ mod op_dump;
 pub mod innerq_driver;
 mod prefill;
 mod prefill_weights;
+mod stacked_refusal;
 mod trait_impl;
 mod types;
 

@@ -484,6 +484,9 @@ impl TransformerModel {
                 )?;
                 DevicePtr::NULL
             };
+            if is_last_chunk && slice.capture_hidden {
+                slice.pooled_hidden = Some(self.pooled_hidden_after(stream)?);
+            }
             logits_out.push(logits);
         }
 

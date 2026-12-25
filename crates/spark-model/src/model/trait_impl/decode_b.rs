@@ -73,6 +73,8 @@ impl TransformerModel {
                 chunk_start: prefill_chunk_start,
                 chunk_len: prefill_chunk_len,
                 is_last_chunk: prefill_is_last,
+                capture_hidden: false,
+                pooled_hidden: None,
             }];
             let r =
                 self.mixed_forward_batch_dispatch(decode_tokens, decode_seqs, &mut slices, stream)?;

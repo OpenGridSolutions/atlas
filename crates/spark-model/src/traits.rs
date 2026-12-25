@@ -40,6 +40,10 @@ pub struct PrefillSlice<'a> {
     /// Whether this is the final chunk for this stream (controls whether
     /// the model emits last-token logits for sampling).
     pub is_last_chunk: bool,
+    /// The request wants its pooled last-token vector (embeddings).
+    pub capture_hidden: bool,
+    /// Set by the model on the last chunk when `capture_hidden`.
+    pub pooled_hidden: Option<Vec<f32>>,
 }
 
 /// Result of a fully-batched mixed forward pass: M decode tokens + N prefill

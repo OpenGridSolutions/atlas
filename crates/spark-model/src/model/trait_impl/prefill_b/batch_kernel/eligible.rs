@@ -19,10 +19,7 @@ use crate::traits::PrefillSlice;
 /// is the single end-to-end flag for cross-request co-dispatch of fresh prompts,
 /// whose every stream starts at chunk_start==0).
 pub(super) fn first_chunk_batched_enabled() -> bool {
-    crate::prefill_stack_stats::enabled()
-        || std::env::var("ATLAS_Q12_BATCHED_FIRST_CHUNK")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+    crate::prefill_stack_stats::first_chunk_stacked()
 }
 
 impl TransformerModel {
@@ -81,6 +78,19 @@ impl TransformerModel {
 }
 
 impl TransformerModel {
+    /// The first layer that cannot take this stacked step, asked before any
+    /// stream is touched (see `layers::qwen3_attention::stacked_refusal`).
+    pub(in crate::model) fn stacked_layer_refusal(
+        &self,
+        streams: &[PrefillSlice<'_>],
+    ) -> Option<String> {
+        let first = streams.first()?;
+        let kv_cache = self.kv_cache.lock();
+        self.layers.iter().find_map(|layer| {
+            layer.stacked_prefill_refusal(first.chunk_len, first.chunk_start == 0, &kv_cache)
+        })
+    }
+
     /// Whether the prefix cache holds nothing for this stream: at chunk 0
     /// by the read-only probe (no refs taken, no LRU touched), later by
     /// what the lookup at chunk 0 found.
