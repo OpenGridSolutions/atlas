@@ -46,7 +46,7 @@ ATLAS_PRESEED_GENERATIVE="[\"$MODEL_A\",\"$MODEL_B\"]" \
     --port "$PORT" \
     --enable-prefix-caching \
     --nvme-cache-dir "$CACHE_DIR" \
-    --max-wait-hard-s 60 --scheduler-interval-ms 200 \
+    --role single --node-name smoke \
     >"$LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
@@ -67,9 +67,15 @@ chat() { # chat <model> <prompt> -> response json
 
 PROMPT="Explain in two sentences why the sky is blue. Then count from one to twenty in words."
 
-echo "== 1st request on $MODEL_A (dispatcher lazy-load)"
+switch_to() { # switch_to <model>: the server changes models only on this call
+    curl -sf "$BASE/admin/models/switch" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$1\"}" \
+        | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"], r; print("OK: switched in", r["duration_ms"], "ms")'
+}
+
+echo "== switch to $MODEL_A, 1st request"
+switch_to "$MODEL_A"
 R1=$(chat "$MODEL_A" "$PROMPT")
-grep -i "x-atlas-model-swap" /tmp/smoke_headers.txt || echo "(no swap header — model was already resident)"
 echo "$R1" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["content"], "empty answer"; print("OK: answered,", r["usage"])'
 
 echo "== waiting for on_release persist"
@@ -88,23 +94,29 @@ print("cached_tokens:",cached)
 assert cached>0, "expected a RAM prefix-cache hit"
 print("OK")'
 
-echo "== request for $MODEL_B (pressure/idle swap via dispatcher)"
+echo "== a request for $MODEL_B before the switch is refused (409)"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$MODEL_B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}")
+[ "$CODE" = 409 ] || { echo "FATAL: expected 409 model_not_loaded, got $CODE"; exit 1; }
+
+echo "== switch to $MODEL_B, request"
+switch_to "$MODEL_B"
 R3=$(chat "$MODEL_B" "hello, which model are you?")
 echo "$R3" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["content"]; print("OK: model B answered")'
-grep -i "x-atlas-model-swap" /tmp/smoke_headers.txt && echo "OK: request waited for the swap"
 
 echo "== /internal/state"
 curl -sf "$BASE/internal/state" | python3 -c '
 import json,sys
 s=json.load(sys.stdin)
 print("arena:",s["arena"]["model"],s["arena"]["state"])
-print("last_decision:",s["scheduler"]["last_decision"].get("decision") if s.get("scheduler") else None)
+print("switch:",s["switch"]["last_switch"])
 print("nvme entries:",(s.get("nvme_store") or {}).get("entries"))
 assert s.get("nvme_store"), "nvme tier missing from state"'
 
 echo "== back to $MODEL_A (restore path exercises on long prompts)"
+switch_to "$MODEL_A"
 chat "$MODEL_A" "$PROMPT" >/dev/null
 curl -sf "$BASE/metrics" | grep -E "atlas_nvme_(restored_tokens|read_bytes|write_bytes)_total|atlas_model_swaps_total" || true
 grep -E "swap_complete|nvme-restore" "$LOG" | tail -5 || true
 
-echo "== PASS (inspect $LOG for swap_decision/swap_complete events)"
+echo "== PASS (inspect $LOG for switch_begin/swap_complete events)"

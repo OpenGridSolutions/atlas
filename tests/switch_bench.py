@@ -2,12 +2,13 @@
 """
 switch_bench.py — model-switch and KV-session-reactivation benchmark.
 
-Runs against a live, preseeded `spark serve` (lazy multi-model mode) and
-measures, per model, what a client actually sees:
+Runs against a live, preseeded `spark serve` and measures, per model, what
+a client actually sees:
 
-  1. switch   — the request that forces a model change: wall time and the
-                `X-Atlas-Model-Swap` header (ms the request waited for the
-                unload → snapshot load → rebuild of the target model).
+  1. switch   — `POST /admin/models/switch` to the model (the server changes
+                models only on this call): wall time of the call and the
+                `duration_ms` the server reports, then the wall time of the
+                first request after it.
   2. cold     — TTFT of a fresh ~N-token session (nothing cached).
   3. warm     — TTFT of the same session one turn later (RAM prefix cache).
   4. restore  — TTFT of that session after the server has served other
@@ -17,7 +18,7 @@ measures, per model, what a client actually sees:
                 taken right before the turn (ram / nvme / miss).
 
 Generative models get sessions; embed/rerank/translate/ocr models only get
-the switch request (they share the arena and swap like everything else).
+the switch and one request (they share the arena like everything else).
 Sidecars (transcribe, image) are skipped.
 
 Usage:
@@ -149,24 +150,40 @@ class Bench:
         return models
 
     # ── requests ─────────────────────────────────────────────────────
+    def explicit_switch(self, model):
+        """POST /admin/models/switch: the server changes models only on this
+        call (a request for a model that is not loaded gets 409). Returns
+        (status, switch_ms as the server measured it, wall_s, error)."""
+        st, resp, _, wall = self.http("/admin/models/switch", {"model": model},
+                                      timeout=self.a.swap_timeout, want_headers=True)
+        ms = resp.get("duration_ms") if isinstance(resp, dict) else None
+        return st, ms, wall, (None if st == 200 else str(resp)[:400])
+
     def switch_request(self, model, category):
-        """One minimal request at the model's own endpoint; returns a record."""
+        """Switch to the model (when another one is loaded), then one minimal
+        request at the model's own endpoint; returns a record. `swap_s` is
+        the wall time of the switch call, `wall_s` that of the first request
+        after it."""
         before = self.active_model()
+        sw_ms = sw_wall = None
+        if before != model:
+            st, sw_ms, sw_wall, err = self.explicit_switch(model)
+            if st != 200:
+                rec = {"kind": "switch", "model": model, "category": category, "from": before,
+                       "status": st, "wall_s": sw_wall, "swap_ms": sw_ms, "swap_s": sw_wall,
+                       "swapped": False, "error": err}
+                self.event(**rec)
+                self.say(f"switch {before and before.split('/')[-1]} -> {model.split('/')[-1]}: "
+                         f"FAILED status={st} after {sw_wall}s: {err}")
+                return rec
         if category == "generative":
-            # Streaming, like a real chat client: a non-streaming request is
-            # refused with 503 model_wait_too_long once the estimated swap
-            # exceeds --nonstream-max-wait-s, and the SSE path opens the
-            # stream before the swap, so the cost shows up as TTFT.
             rec = self.chat(model, [{"role": "user", "content": "Reply with OK."}])
-            # A thinking model with a tiny budget may emit no delta at all;
-            # the wall time of the 4-token request is then the best bound.
-            swap_s = rec["ttft_s"] if rec["ttft_s"] is not None else (rec["wall_s"] if rec["status"] == 200 else None)
             ev = {"kind": "switch", "model": model, "category": category, "from": before,
-                  "status": rec["status"], "wall_s": rec["wall_s"], "swap_ms": rec["swap_ms"],
-                  "swap_s": swap_s, "swapped": before != model, "error": rec["error"]}
+                  "status": rec["status"], "wall_s": rec["wall_s"], "swap_ms": sw_ms,
+                  "swap_s": sw_wall, "swapped": before != model, "error": rec["error"]}
             self.event(**ev)
             self.say(f"switch {before and before.split('/')[-1]} -> {model.split('/')[-1]}: "
-                     f"status={rec['status']} wall={rec['wall_s']}s ttft={swap_s}s")
+                     f"switch={sw_wall}s, first request status={rec['status']} wall={rec['wall_s']}s")
             return ev
         if category == "embed":
             path, body = "/v1/embeddings", {"model": model, "input": ["switch bench probe"]}
@@ -180,17 +197,15 @@ class Bench:
             path, body = "/v1/ocr", {"model": model, "image": self.png, "max_tokens": 256, "max_retries": 0}
         else:
             return None
-        st, resp, hdrs, wall = self.http(path, body, timeout=self.a.swap_timeout, want_headers=True)
-        swap_ms = hdrs.get("x-atlas-model-swap") or hdrs.get("X-Atlas-Model-Swap")
+        st, resp, _, wall = self.http(path, body, timeout=self.a.swap_timeout, want_headers=True)
         rec = {"kind": "switch", "model": model, "category": category, "from": before,
-               "status": st, "wall_s": wall, "swap_ms": int(swap_ms) if swap_ms else None,
-               "swap_s": round(int(swap_ms) / 1000, 3) if swap_ms else None,
+               "status": st, "wall_s": wall, "swap_ms": sw_ms, "swap_s": sw_wall,
                "swapped": before != model}
         if st != 200:
             rec["error"] = str(resp)[:400]
         self.event(**rec)
         self.say(f"switch {before and before.split('/')[-1]} -> {model.split('/')[-1]}: "
-                 f"status={st} wall={wall}s header={swap_ms}ms")
+                 f"switch={sw_wall}s, first request status={st} wall={wall}s")
         return rec
 
     def chat(self, model, messages):

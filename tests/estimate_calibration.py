@@ -81,9 +81,8 @@ def long_prompt(words):
 def calibrate_generative(base, model, repeats, extra=None):
     chat = f"{base}/v1/chat/completions"
     extra = extra or {}
-    # Warm the model (swap in) once. A non-streaming request that waits
-    # longer than --nonstream-max-wait-s for the swap gets 503 + Retry-After
-    # (WAIT-4); the swap still happens, so retry until it is resident.
+    # Load the model: the server switches only on this call.
+    post(f"{base}/admin/models/switch", {"model": model})
     for _ in range(10):
         try:
             post(chat, {"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
