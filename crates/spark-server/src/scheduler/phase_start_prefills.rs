@@ -36,9 +36,7 @@ pub(super) fn start_new_requests(
     // prefill so they batch into one forward via run_batched_prefill_step (which
     // sees prefilling.len() >= 2 → can_batch_prefill_only). Vision excluded: a
     // shared prepare_vision_embed buffer would cross-contaminate stacked streams.
-    let want_codispatch = std::env::var("ATLAS_PREFILL_CODISPATCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    let want_codispatch = super::codispatch_enabled()
         && chunked
         && new_reqs.len() >= 2
         && active.is_empty()

@@ -17,6 +17,39 @@ use std::time::Instant;
 use super::super::sample_first_token;
 use super::super::types::PrefillInProgress;
 
+/// One chunk length for every stream of a co-dispatched step, and whether it
+/// is the last chunk of all of them; `None` when no common chunk is worth a
+/// stacked forward. `remaining` is each stream's tokens still to prefill,
+/// `budget` the tokens one step may process over all streams together.
+///
+/// Prompts of different lengths share a chunk as long as every stream keeps
+/// at least one token for later: the last chunk samples the first token and
+/// closes the sequence, which a stream cannot do in a step that is not its
+/// last. The tails then run per stream.
+pub(super) fn shared_chunk(remaining: &[usize], budget: usize) -> Option<(usize, bool)> {
+    let n = remaining.len();
+    let shortest = *remaining.iter().min()?;
+    let longest = *remaining.iter().max()?;
+    if n < 2 || shortest == 0 {
+        return None;
+    }
+    let per_stream = budget / n;
+    if shortest == longest && shortest <= per_stream {
+        return Some((shortest, true));
+    }
+    let open = if shortest == longest {
+        shortest
+    } else {
+        shortest - 1
+    };
+    // Intermediate chunks end on a GDN WY4 boundary (4 tokens).
+    let chunk = (open.min(per_stream) / 4) * 4;
+    (chunk >= MIN_SHARED_CHUNK).then_some((chunk, false))
+}
+
+/// Below this a shared chunk costs more in staging than it saves.
+const MIN_SHARED_CHUNK: usize = 16;
+
 pub(super) fn run_batched_prefill_step(
     model: &dyn Model,
     prefilling: &mut [PrefillInProgress],
@@ -38,28 +71,23 @@ pub(super) fn run_batched_prefill_step(
     let n = prefilling.len();
     let mut chunk_lens: Vec<usize> = Vec::with_capacity(n);
     let mut is_last_flags: Vec<bool> = Vec::with_capacity(n);
-    // Co-dispatch (ATLAS_PREFILL_CODISPATCH=1): when all streams are at chunk 0
-    // and equal-length, give them ONE shared geometry so the kernel-batched path
-    // is eligible (check_kernel_batched_eligible requires identical chunk_len /
-    // chunk_start / is_last across streams). Ragged or non-chunk-0 batches keep
-    // per-stream geometry, which the dispatcher handles via per-stream fallback.
-    let shared_geom: Option<(usize, bool)> = if std::env::var("ATLAS_PREFILL_CODISPATCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    // Co-dispatch (ATLAS_PREFILL_CODISPATCH=1): streams at the same offset
+    // get ONE shared geometry, so the kernel-batched path is eligible
+    // (check_kernel_batched_eligible requires identical chunk_len /
+    // chunk_start / is_last across streams) — also for prompts of different
+    // lengths, see `shared_chunk`. Streams at different offsets keep
+    // per-stream geometry, which the dispatcher runs one after the other.
+    let shared_geom: Option<(usize, bool)> = if super::super::codispatch_enabled()
         && !model.is_mla()
-        && n >= 2
-        && prefilling.iter().all(|p| p.chunk_offset == 0)
         && prefilling
             .iter()
-            .all(|p| p.prompt_tokens.len() == prefilling[0].prompt_tokens.len())
+            .all(|p| p.chunk_offset == prefilling[0].chunk_offset)
     {
-        let total = prefilling[0].prompt_tokens.len();
-        let mut cl = total.min(max_prefill_tokens);
-        let is_last = cl >= total;
-        if !is_last && cl >= 4 {
-            cl = (cl / 4) * 4;
-        }
-        Some((cl, is_last))
+        let remaining: Vec<usize> = prefilling
+            .iter()
+            .map(|p| p.prompt_tokens.len() - p.chunk_offset)
+            .collect();
+        shared_chunk(&remaining, max_prefill_tokens)
     } else {
         None
     };
@@ -176,5 +204,47 @@ pub(super) fn run_batched_prefill_step(
     let elapsed = t0_batch.elapsed().as_micros();
     if elapsed > 1000 {
         tracing::debug!("Batched prefill step: {n} streams, {elapsed}µs total");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_chunk;
+
+    #[test]
+    fn equal_prompts_that_fit_finish_in_one_shared_chunk() {
+        assert_eq!(shared_chunk(&[300, 300, 300], 8192), Some((300, true)));
+    }
+
+    #[test]
+    fn prompts_of_different_lengths_share_all_but_the_tails() {
+        // Two OCR pages: 4145 and 4597 tokens, 8192 per step.
+        let (chunk, last) = shared_chunk(&[4145, 4597], 8192).unwrap();
+        assert_eq!((chunk, last), (4096, false));
+        // Second step: 49 and 501 left — every stream keeps a token.
+        assert_eq!(shared_chunk(&[49, 501], 8192), Some((48, false)));
+        // Then 1 and 453: nothing left to share, the tails run per stream.
+        assert_eq!(shared_chunk(&[1, 453], 8192), None);
+    }
+
+    #[test]
+    fn the_step_budget_is_split_between_the_streams() {
+        let (chunk, last) = shared_chunk(&[5000; 8], 8192).unwrap();
+        assert_eq!((chunk, last), (1024, false));
+        assert!(chunk * 8 <= 8192);
+    }
+
+    #[test]
+    fn a_shared_chunk_ends_on_a_four_token_boundary() {
+        let (chunk, last) = shared_chunk(&[103, 250], 8192).unwrap();
+        assert_eq!((chunk % 4, last), (0, false));
+        assert!(chunk < 103);
+    }
+
+    #[test]
+    fn one_stream_or_a_finished_one_shares_nothing() {
+        assert_eq!(shared_chunk(&[300], 8192), None);
+        assert_eq!(shared_chunk(&[0, 300], 8192), None);
+        assert_eq!(shared_chunk(&[], 8192), None);
     }
 }

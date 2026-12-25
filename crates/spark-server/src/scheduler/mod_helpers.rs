@@ -60,13 +60,20 @@ pub(super) fn install_high_speed_swap(
     }
 }
 
+/// Whether prompts that arrive together are prefilled in one stacked
+/// forward (`ATLAS_PREFILL_CODISPATCH=1`). Off unless set: the stacked path
+/// is not yet compared against the per-stream one on the GPU
+/// (`tests/prefill_codispatch_check.py`).
+pub(super) fn codispatch_enabled() -> bool {
+    std::env::var("ATLAS_PREFILL_CODISPATCH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Co-dispatch admission window: `Some(duration)` when `ATLAS_PREFILL_CODISPATCH=1`,
 /// else `None`. The window length is `ATLAS_PREFILL_CODISPATCH_WINDOW_MS` (default 5).
 fn codispatch_window() -> Option<std::time::Duration> {
-    let on = std::env::var("ATLAS_PREFILL_CODISPATCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !on {
+    if !codispatch_enabled() {
         return None;
     }
     let ms = std::env::var("ATLAS_PREFILL_CODISPATCH_WINDOW_MS")
