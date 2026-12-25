@@ -16,6 +16,9 @@ gives the reference's text; a stream that reads another stream's state
 else. The script reports per group size how many answers are identical and
 how long the candidate took for the round, alone and together.
 
+With --embeddings the same is done through /v1/embeddings (one call with
+all texts against one call per text; vectors compared by cosine).
+
 Usage (candidate = worker, reference = master pinned to itself):
   python3 tests/prefill_codispatch_check.py \
       --candidate http://192.168.4.56:11434 \
@@ -73,6 +76,53 @@ def chat(url: str, model: str, text: str, max_tokens: int, pin: str | None):
     return answer["choices"][0]["message"].get("content") or ""
 
 
+def embed(url: str, model: str, texts: list, pin: str | None) -> list:
+    """Embeddings of `texts` from one call (the server prefills them together)."""
+    headers = {"Content-Type": "application/json"}
+    if pin:
+        headers["X-Atlas-Session"] = f"sess_{pin}-{uuid.uuid4()}"
+    req = urllib.request.Request(
+        url.rstrip("/") + "/v1/embeddings",
+        data=json.dumps({"model": model, "input": texts}).encode(),
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.load(resp)["data"]
+    return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
+
+
+def cosine(a: list, b: list) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / ((sum(x * x for x in a) ** 0.5) * (sum(y * y for y in b) ** 0.5))
+
+
+def embedding_round(args, size: int) -> dict:
+    """Embeddings have no decoding: the whole call is prefill, so a stacked
+    step shows directly in the time. Vectors are compared by cosine."""
+    nonce = uuid.uuid4().hex[:12]
+    texts = [prompt(nonce, i) for i in range(size)]
+    t0 = time.monotonic()
+    together = embed(args.candidate, args.model, texts, None)
+    together_s = time.monotonic() - t0
+    reference = [
+        embed(args.reference, args.model, [t], args.reference_node)[0] for t in texts
+    ]
+    alone_nonce = uuid.uuid4().hex[:12]
+    t0 = time.monotonic()
+    for i in range(size):
+        embed(args.candidate, args.model, [prompt(alone_nonce, i)], None)
+    alone_s = time.monotonic() - t0
+    sims = [cosine(a, b) for a, b in zip(together, reference)]
+    return {
+        "size": size,
+        "identical": sum(s >= args.min_cosine for s in sims),
+        "lowest_similarity": round(min(sims), 6),
+        "together_s": round(together_s, 2),
+        "alone_s": round(alone_s, 2),
+        "pairs": [],
+    }
+
+
 def one_round(args, size: int) -> dict:
     nonce = uuid.uuid4().hex[:12]
     prompts = [prompt(nonce, i) for i in range(size)]
@@ -128,6 +178,10 @@ def main() -> int:
     ap.add_argument("--sizes", default="2,4,5,8", help="prompts sent together")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--embeddings", action="store_true",
+                    help="check /v1/embeddings instead of chat completions")
+    ap.add_argument("--min-cosine", type=float, default=0.999,
+                    help="with --embeddings: a vector below this differs")
     ap.add_argument("--save", help="write every differing pair to this file")
     args = ap.parse_args()
 
@@ -135,7 +189,7 @@ def main() -> int:
     report = []
     for size in (int(s) for s in args.sizes.split(",")):
         for _ in range(args.rounds):
-            r = one_round(args, size)
+            r = embedding_round(args, size) if args.embeddings else one_round(args, size)
             report.append(r)
             differing += r["size"] - r["identical"]
             print(
