@@ -178,7 +178,7 @@ where
     if crate::switch::is_work_request(req.method(), req.uri().path())
         && let Some(target) = master.switching_to()
     {
-        return crate::api::lazy_swap::model_switching(Some(&target), "the requested model");
+        return crate::api::lazy_swap::model_switching(Some(&target), None);
     }
 
     let (parts, body) = req.into_parts();

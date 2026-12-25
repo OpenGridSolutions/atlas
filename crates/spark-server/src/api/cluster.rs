@@ -62,7 +62,12 @@ pub(super) async fn cluster_switch(
                 },
                 "node": node,
             });
-            (status, Json(body)).into_response()
+            (
+                status,
+                super::lazy_swap::error_code_header(code),
+                Json(body),
+            )
+                .into_response()
         }
     }
 }

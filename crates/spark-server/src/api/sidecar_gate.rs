@@ -96,7 +96,10 @@ async fn ensure_resident(state: &AppState, model_id: &str) -> Result<(), Respons
         return Ok(());
     }
     if let Some(target) = state.switch.switching_to() {
-        return Err(super::lazy_swap::model_switching(Some(&target), model_id));
+        return Err(super::lazy_swap::model_switching(
+            Some(&target),
+            Some(model_id),
+        ));
     }
     let loaded = match state.hotswap.as_ref() {
         Some(ctx) if ctx.state() == SwapState::Running => Some(ctx.active_model().model_id),

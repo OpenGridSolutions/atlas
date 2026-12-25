@@ -99,7 +99,7 @@ pub async fn ensure_model_active(
         Resident::Yes => Ok(None),
         Resident::Changing => Err(model_switching(
             state.switch.switching_to().as_deref(),
-            requested,
+            Some(requested),
         )),
         Resident::Other(loaded) => Err(model_not_loaded(requested, loaded.as_deref())),
     }
@@ -181,14 +181,26 @@ pub(crate) fn model_not_loaded(requested: &str, loaded: Option<&str>) -> Respons
     resp
 }
 
-/// 503 + Retry-After: a model switch is running.
-pub(crate) fn model_switching(target: Option<&str>, requested: &str) -> Response {
+/// The refusal's code as a header, for clients that route on it without
+/// reading the body.
+pub(crate) fn error_code_header(code: &'static str) -> [(axum::http::HeaderName, &'static str); 1] {
+    [(
+        axum::http::HeaderName::from_static(crate::cluster::middleware::ERROR_CODE_HEADER),
+        code,
+    )]
+}
+
+/// 503 + Retry-After: a model switch is running. `requested` is the model
+/// the request named, where the refusing layer has read it; the gates in
+/// front of the handlers refuse before the body is parsed and pass `None`.
+pub(crate) fn model_switching(target: Option<&str>, requested: Option<&str>) -> Response {
     let body = serde_json::json!({
         "error": {
             "message": format!(
-                "a model switch{} is running; '{requested}' cannot be served right now — \
+                "a model switch{} is running; {} cannot be served right now — \
                  retry after it finished",
                 target.map(|t| format!(" to '{t}'")).unwrap_or_default(),
+                requested.map_or_else(|| "requests".to_string(), |m| format!("'{m}'")),
             ),
             "type": "server_error",
             "param": "model",
@@ -380,10 +392,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_switch_is_a_503_with_retry_after() {
-        let (status, retry, v) = json_of(model_switching(Some("b"), "a")).await;
+        let (status, retry, v) = json_of(model_switching(Some("b"), Some("a"))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(retry.as_deref(), Some(SWITCH_RETRY_AFTER_SECS));
         assert_eq!(v["error"]["code"], "model_switching");
         assert_eq!(v["switching_to"], "b");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("'a' cannot")
+        );
+    }
+
+    /// The gate in front of the handlers has not read the body: its
+    /// refusal must not put a placeholder where a model name belongs.
+    #[tokio::test]
+    async fn a_refusal_before_the_body_was_read_names_no_model() {
+        let (_, _, v) = json_of(model_switching(Some("b"), None)).await;
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("to 'b' is running; requests cannot"),
+            "{message}"
+        );
     }
 }

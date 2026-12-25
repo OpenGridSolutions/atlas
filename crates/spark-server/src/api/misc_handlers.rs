@@ -150,7 +150,9 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     let decorate = |mut v: serde_json::Value| {
         v["node"] = state.node_name.clone().into();
         v["role"] = state.cluster.role.as_str().into();
-        v["condition"] = super::switch::node_condition(&state).as_str().into();
+        let condition = super::switch::node_condition(&state);
+        v["status"] = status_under(condition, v["status"].as_str()).into();
+        v["condition"] = condition.as_str().into();
         v["desired_model"] = state.switch.desired().into();
         v
     };
@@ -196,6 +198,16 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
             )),
         )
             .into_response()
+    }
+}
+
+/// `status` never says `ready` while a switch runs: between the unload and
+/// the load nothing is in memory, and the engine's own state (empty, with
+/// no switch of its own under way) would read as ready.
+fn status_under(condition: crate::switch::NodeCondition, status: Option<&str>) -> String {
+    match (condition, status) {
+        (crate::switch::NodeCondition::Switching, Some("ready")) => "swapping".into(),
+        (_, status) => status.unwrap_or_default().into(),
     }
 }
 
@@ -287,5 +299,25 @@ pub async fn detokenize(
             Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_under;
+    use crate::switch::NodeCondition;
+
+    #[test]
+    fn health_is_not_ready_while_a_switch_runs() {
+        assert_eq!(
+            status_under(NodeCondition::Switching, Some("ready")),
+            "swapping"
+        );
+        assert_eq!(
+            status_under(NodeCondition::Switching, Some("draining")),
+            "draining"
+        );
+        assert_eq!(status_under(NodeCondition::Ready, Some("ready")), "ready");
+        assert_eq!(status_under(NodeCondition::NoModel, Some("ready")), "ready");
     }
 }

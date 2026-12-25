@@ -276,7 +276,7 @@ pub async fn submit(
     let in_flight = match state.switch.try_enter() {
         Ok(guard) => guard,
         Err(sw) => {
-            return crate::api::lazy_swap::model_switching(Some(&sw.target), &model_id);
+            return crate::api::lazy_swap::model_switching(Some(&sw.target), Some(&model_id));
         }
     };
     let now = Instant::now();

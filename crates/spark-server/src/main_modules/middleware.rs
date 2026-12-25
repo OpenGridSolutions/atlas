@@ -147,7 +147,7 @@ pub(crate) async fn switch_gate_middleware(
                 axum::body::Body::new(GuardedBody::new(body, guard)),
             )
         }
-        Err(sw) => crate::api::lazy_swap::model_switching(Some(&sw.target), "the requested model"),
+        Err(sw) => crate::api::lazy_swap::model_switching(Some(&sw.target), None),
     }
 }
 

@@ -113,7 +113,8 @@ impl SwitchRefusal {
             },
             "node": node,
         });
-        (self.status(), Json(body)).into_response()
+        let code = super::lazy_swap::error_code_header(self.code());
+        (self.status(), code, Json(body)).into_response()
     }
 }
 
@@ -455,5 +456,17 @@ mod tests {
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], "boom");
         assert_eq!(v["aborted_requests"], 1);
+    }
+
+    /// Every refusal of a switch carries its code as a header too — a
+    /// client that retries on `switch_in_progress` need not read the body.
+    #[test]
+    fn a_refused_switch_names_its_code_in_the_header() {
+        let resp = SwitchRefusal::Busy { target: "x".into() }.into_response("dgx1", "y");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            resp.headers()[crate::cluster::middleware::ERROR_CODE_HEADER],
+            "switch_in_progress"
+        );
     }
 }
