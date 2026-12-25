@@ -144,7 +144,7 @@ des Prefix-Caches (persistierte Blöcke zuerst), dann Spill auf Platte.
 | T-BAT-01 | P3 · On-Box – 30k-Prompt neben vier Streams; TBT unter `--tbt-deadline-ms`. | BAT-2 | offen |
 | T-BAT-02 | P2 · On-Box – Langer NVMe-Prefix neben laufenden Streams; Restore asynchron. | BAT-6 | On-Box 2026-10-07, Qwen3-VL-30B (2,8k): Import 35 ms, max. Stall 0,31 s (vorher 2,6 s), kalte TTFT 0,22 s (vorher 2,5 s), 22/22 Treffer. Qwen3-Next-80B (7,7k, hybrid): max. Stall 0,38 s (vorher 8,5 s), kalte TTFT 0,31 s (vorher 8,5 s), 28/28 Treffer mit SSM-Resume |
 | T-BAT-03 | P3 · Integration – Prefix kürzer als `nvme_restore_min_tokens`: Neuberechnung. | BAT-7 | offen |
-| T-BAT-04 | P2 · Integration – Priorisierter und normaler Request, ein Platz frei. | BAT-3, PRI-1 | Unit `queues.rs::grant_wakes_waiters_priority_first`; Admission offen |
+| T-BAT-04 | P2 · Integration – Priorisierter und normaler Request, ein Platz frei. | BAT-3, PRI-1 | entfällt seit 2026-12-25: keine Priorisierung von Anfragen mehr (`X-Priority` entfernt) |
 | T-BAT-06 | P2 · On-Box – Overcommit mit kleinem Pool: Cache-Verdrängung vor Spill, Spill-Resume funktioniert. | BAT-5 | On-Box 2026-10-07 (`tests/concurrency_bench.py`, `--kv-pool-gb 1`): N > Batch wartet, kein Reject/Drop; Fixes a721f36b, dfa141f0 |
 | T-BAT-07 | P2 · Integration – Prefill-Allokation bei Pool voll mit Cache: Verdrängung greift, kein `KV cache exhausted`. | KV-6, KV-7 | Unit `radix_tree/tests/evict_guard.rs` |
 
@@ -181,10 +181,10 @@ des Prefix-Caches (persistierte Blöcke zuerst), dann Spill auf Platte.
 | --- | --- | --- | --- |
 | T-SEC-04 | P1 · On-Box – Port 11434 von einem anderen Host nicht erreichbar. | AUTH-2 | offen; die laufende Instanz mit `--bind 0.0.0.0` fällt durch |
 | T-SEC-05 | P1 · Integration – `--trust-proxy-headers` mit `--bind 0.0.0.0`: Start verweigert. | AUTH-4 | Unit **neu** `middleware_tests.rs::trust_proxy_headers_requires_a_loopback_bind` |
-| T-SEC-06 | P1 · Integration – Ohne `--trust-proxy-headers` wird `X-Priority` ignoriert. | AUTH-3 | Unit **neu** `middleware_tests.rs::x_priority_is_ignored_without_trust` |
+| T-SEC-06 | P1 · Integration – Ohne `--trust-proxy-headers` wird `X-Priority` ignoriert. | AUTH-3 | entfällt seit 2026-12-25: keine Priorisierung von Anfragen mehr (`X-Priority` entfernt) |
 | T-SEC-09 | P1 · On-Box – `/internal/state` und `/admin` ohne Token: 401. | TEL-7 | Unit **neu** `middleware_tests.rs::introspection_and_admin_paths_need_auth`; Integration `tests/test_internal_state.py` |
-| T-PRI-01 | P2 · Integration – Zehn normale, dann ein priorisierter: der wird als nächster aufgenommen. | PRI-1 | Unit `queues.rs::grant_wakes_waiters_priority_first` |
-| T-PRI-02 | P2 · Integration – Priorisiert für nicht geladenes Modell: 503 nach `priority_max_wait`. | PRI-4 | Unit `queues.rs` (Expiry) + **neu** `queued_sse_tests.rs::expired_ticket_ends_the_stream_with_an_sse_error` |
+| T-PRI-01 | P2 · Integration – Zehn normale, dann ein priorisierter: der wird als nächster aufgenommen. | PRI-1 | entfällt seit 2026-12-25: keine Priorisierung von Anfragen mehr (`X-Priority` entfernt) |
+| T-PRI-02 | P2 · Integration – Priorisiert für nicht geladenes Modell: 503 nach `priority_max_wait`. | PRI-4 | entfällt seit 2026-12-25: keine Priorisierung von Anfragen mehr (`X-Priority` entfernt) |
 
 ## 10. Telemetrie und Health
 
@@ -213,15 +213,14 @@ des Prefix-Caches (persistierte Blöcke zuerst), dann Spill auf Platte.
 ## P1-Prüfpfad (bereinigt)
 
 1. **T-SEC-04** – Server nicht am Proxy vorbei erreichbar.
-2. **T-SEC-06** – `X-Priority` ohne `--trust-proxy-headers` wirkungslos.
-3. **T-SEC-09** – `/internal/state` nur mit Token.
-4. **T-TEL-01** – `/internal/state` erreichbar und konsistent.
-5. **T-KV-03** – Gleicher Text, anderes Bild: kein Treffer.
-6. **T-KV-08** – Verworfene Drafts und Rollback versiegeln nichts.
-7. **T-NVM-01** – Restore nach Modellwechsel im Toleranzband.
-8. **T-NVM-03** – Beschädigter Block wird nie verwendet.
-9. **T-SSM-04** – Resume am längsten blockalignierten Snapshot.
-10. **T-DRN-03** – Fortsetzung nach `model_swap` nutzt den Prefix.
+2. **T-SEC-09** – `/internal/state` nur mit Token.
+3. **T-TEL-01** – `/internal/state` erreichbar und konsistent.
+4. **T-KV-03** – Gleicher Text, anderes Bild: kein Treffer.
+5. **T-KV-08** – Verworfene Drafts und Rollback versiegeln nichts.
+6. **T-NVM-01** – Restore nach Modellwechsel im Toleranzband.
+7. **T-NVM-03** – Beschädigter Block wird nie verwendet.
+8. **T-SSM-04** – Resume am längsten blockalignierten Snapshot.
+9. **T-DRN-03** – Fortsetzung nach `model_swap` nutzt den Prefix.
 
 ## 10. Kontext-Kompaktierung (Teil 1, seit 2026-10-12)
 

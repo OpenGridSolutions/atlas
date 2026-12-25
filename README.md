@@ -113,31 +113,35 @@ node. So we built those first, on a single box, and measured them.
 sequenceDiagram
     autonumber
     participant C as Client
-    participant D as Dispatcher<br/>(arena_sched)
+    participant D as Switch API<br/>(POST /admin/models/switch)
     participant S as Scheduler<br/>(model A resident)
     participant T as NVMe KV tier
     participant W as Weights arena<br/>(one anonymous mmap, ATS)
     participant N as NVMe snapshots<br/>(ATLASRAW)
 
-    C->>D: POST /v1/chat/completions {model: B}
-    D->>C: SSE opened immediately (": queued" keep-alives)
-    D->>D: decide(): T_swap(A→B) vs. queue pressure, hysteresis
-    D->>S: drain A (grace 2 s), finish_reason="model_swap" if needed
+    C->>D: POST /admin/models/switch {model: B}
+    D->>D: close for new work (503 model_switching, Retry-After)
+    D->>S: requests in flight run to their end (or drain_max_s)
     S->>T: persist released KV blocks + SSM snapshots (bounded flush)
     S->>W: unload A: drop index, rewind bump pointer (no munmap)
     N-->>W: O_DIRECT stream B's snapshot into the arena (io_uring or preads, ~7.6 GiB/s)
     W->>S: rebuild B: dequant tables, pools, CUDA graphs, tokenizer, masks
-    D->>S: forward queued B requests
-    S->>C: tokens … + header X-Atlas-Model-Swap: #lt;ms#gt;
+    D->>C: 200 {ok, duration_ms, aborted_requests}
+    C->>S: POST /v1/chat/completions {model: B}
 ```
+
+**Switching is explicit.** A model change happens on `POST /admin/models/switch` and
+nowhere else. A request for a model that is not loaded gets `409 model_not_loaded`; it is
+never the trigger of a switch. With several Sparks behind one endpoint that is what makes
+the cluster predictable: the master switches all nodes at once and every node holds the same
+model ([`docs/design/cluster-master.md`](docs/design/cluster-master.md)).
 
 **Registry, not restart.** `serve.sh` (or the `ATLAS_PRESEED_*` environment) declares every
 model the server may serve, grouped by category (`generative`, `embed`, `rerank`,
 `translate`, `ocr`, `transcribe`, `image`). At boot each model gets a hash-verified
 **ATLASRAW snapshot** on NVMe: the already-migrated, already-laid-out weight image, written
-once from the HuggingFace safetensors. Then the server waits idle with nothing resident. The
-first request names a model and pays the load. There is deliberately no warm-up and no
-pre-load.
+once from the HuggingFace safetensors. The server then loads the model it was last switched
+to (remembered across restarts), or waits with nothing resident until the first switch.
 
 **One arena, zero-copy weights.** All weight tensors of the resident model live in a single
 process-lifetime anonymous `mmap`, the **weights arena**. On GB10 the GPU reads that mapping
@@ -151,18 +155,14 @@ being blocked in that container). Pointer stability means `spark-model` never le
 models come and go.
 
 **Measured, not guessed.** Every real swap updates an EWMA of `T_load`, `T_warmup`,
-`T_unload` and `T_persist` per model, persisted to `snapshots/swap_costs.json`. The
-dispatcher's pure decision function (`decide(now, stats, costs, cfg) → Stay | Swap`) uses
-those costs, the per-model arrival rate and a residency hysteresis to avoid thrashing when
-two models are requested alternately. Requests for a non-resident model queue (HTTP 429 past
-`--max-queue-length`); streaming clients get their SSE connection immediately with
-keep-alive comments while they wait; non-streaming clients get an estimate and a hard wait
-bound. The triggering request carries `X-Atlas-Model-Swap: <ms>`.
+`T_unload` and `T_persist` per model, persisted to `snapshots/swap_costs.json`. The switch
+call answers when the new model serves and reports what it took (`duration_ms`) and whether
+requests had to be ended (`aborted_requests`); `GET /admin/models/switch` shows a running
+switch and what it waits for.
 
 **One model in memory at a time.** Whisper and Qwen-Image run on their own pipelines
-(sidecars), but they are swap targets like every arena model: a request for one queues with
-the dispatcher, the arena model is unloaded, and the next arena request unloads the sidecar
-again. Whatever is loaded has the whole memory, so its KV pool is as large as the model
+(sidecars), but they are switch targets like every arena model: switching to one unloads the
+arena model, switching back unloads the sidecar. Whatever is loaded has the whole memory, so its KV pool is as large as the model
 allows. Each model's `MODEL.toml` names how many sessions stay warm (`[serving] sessions`);
 the server splits the KV pool evenly across them, which gives every session the same
 context window (no `--max-seq-len` needed). `--sidecar-small-max-gib` (default 0 = off)
@@ -293,6 +293,10 @@ agreed to within a second everywhere).
 | `Qwen/Qwen3-VL-Reranker-8B` | text + image rerank | 16.3 GiB | **3.9 s** / 3.9 s | 0 (idle) | 3.9 s |
 | `google/translategemma-12b-it` | translation | 22.7 GiB | **6.7 s** / 6.7 s | 0 (idle) | 6.7 s |
 | `datalab-to/chandra-ocr-2` | OCR | 9.9 GiB | **5.9 s** / 5.9 s | 0 (idle) | 5.9 s |
+
+These numbers were taken with the former request-triggered dispatcher, which is gone: a
+switch now starts when it is called, so only the "swap proper" column still applies and the
+"scheduler wait" described below no longer exists.
 
 "Scheduler wait" is read off the dispatcher's own `swap decided` log line
 (`trigger="pressure" pressure_s=45.8 threshold_s=45.6` for the 27B: the lone request was
@@ -454,11 +458,11 @@ curl -sD - http://127.0.0.1:11434/v1/chat/completions -H 'Content-Type: applicat
   "model": "vincentzed-hf/Qwen3-Coder-Next-NVFP4",
   "messages": [{"role": "user", "content": "Write FizzBuzz in Rust."}],
   "max_tokens": 300
-}' | grep -i -e x-atlas-model-swap -e '"content"'
+}' | grep -i -e x-atlas-session -e '"content"'
 ```
 
-Switch by naming a different model in the next request; look for the `X-Atlas-Model-Swap`
-header on the one that paid. Ask the server whether a conversation can be resumed cheaply:
+Switch to another model with `POST /admin/models/switch` (`{"model": "<id>"}`); the call
+answers when the model serves. Ask the server whether a conversation can be resumed cheaply:
 
 ```bash
 curl -s http://127.0.0.1:11434/v1/atlas/session/state -H 'Content-Type: application/json' \
@@ -474,8 +478,7 @@ when you open it with `--bind 0.0.0.0` without authentication.
 
 **Flags that matter for this fork.** `--nvme-cache-dir`, `--kv-pool-gb`,
 `--session-ttl-hours`, `--nvme-write-budget-tb-day`, `--nvme-restore-min-tokens`,
-`--min-residency-factor`, `--max-queue-length`, `--nonstream-max-wait-s`,
-`--default-context-policy`. All of them, with defaults, in [`Settings.md`](Settings.md).
+`--role`, `--node-name`, `--peers`, `--default-context-policy`. All of them, with defaults, in [`Settings.md`](Settings.md).
 
 <a id="roadmap"></a>
 
@@ -485,7 +488,8 @@ Honest status, newest first. "Done" means merged and verified on the box, nothin
 
 | Area | Status | Notes |
 |---|---|---|
-| Model switch with measured costs, queueing, immediate SSE | done | single arena, synchronous swap, `X-Atlas-Model-Swap` |
+| Cluster: master routes, switches all nodes, monitors; sessions bound to their node | written, on-box check open | [`docs/design/cluster-master.md`](docs/design/cluster-master.md) |
+| Model switch with measured costs, explicit switch call | done | single arena, `POST /admin/models/switch` |
 | NVMe KV tier: persist on release, restore before admission, SSM resume, restart survival | done | content-addressed store, chained keys shared with RAM cache |
 | Deadline admission (`accepted_processing_time`) and Datalab-compatible `/convert` | done | per-endpoint estimators calibrated on-box |
 | Context compaction (synchronous path, `.cmp` records in the store) | done | background compaction jobs still open |

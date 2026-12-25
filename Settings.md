@@ -46,6 +46,8 @@ festschreiben — nicht in serve.sh/compose.
 | Key | Default | Wirkung |
 |---|---|---|
 | `sessions` | – (fehlt = `--max-seq-len`, sonst 32768) | Anzahl der Sessions, die für dieses Modell parallel warm im Speicher liegen. Der Server teilt den KV-Pool gleichmäßig auf: Fenster je Session = `min(natives Maximum des Modells, KV-Pool / sessions)`, auf 16-Token-Blöcke abgerundet. Muss ≥ `--max-batch-size` sein (sonst Abbruch beim Laden). |
+| `concurrency` | – (fehlt = kein Wert gemeldet) | Gleichzeitige Anfragen je Node, die der Server Clients für dieses Modell nennt: Antwort des Modellwechsels, `GET /cluster/state` (dort auch mal Anzahl der Nodes), `GET /v1/models`. Empfehlung, keine Grenze: mehr Anfragen warten in der Schlange. Alle bedienten Modelle starten mit 16 (2026-12-25, kein Messwert); Sprach- und Bildmodelle tragen den Abschnitt ohne `sessions`. |
+| `decode_graphs_multiseq` | – (fehlt = aus) | Decode-Schritte für 2 und mehr Sequenzen als ein CUDA-Graph ausführen statt jeden Kernel einzeln zu starten. Pro Modell freigegeben, nachdem dessen Batch-Ausgabe auf der GPU gegen den Einzelstart-Pfad verglichen wurde (`tests/ocr_throughput_bench.py --compare` für OCR). Bisher nur Chandra, dort am 2026-12-25 gesetzt und noch nicht auf der GPU verglichen. `ATLAS_DECODE_GRAPHS_MULTISEQ=1` schaltet es für alle Modelle ein (nur Versuche). |
 | `moe_prefill_transpose` | – (fehlt = der Loader entscheidet nach dem beim Laden freien Speicher) | `false`: keine transponierten Kopien der MoE-Expertengewichte für den Prefill; der Prefill läuft über das Grouped-GEMM auf dem Originallayout, der Speicher bleibt dem KV-Pool. `true`: Kopien immer anlegen. Gilt für die Qwen3-/Qwen3.5-Loader. Beim 80B (`qwen3-next-80b-a3b`) `false`: die Kopien kosten 40,5 GiB zusätzlich zu 47,3 GiB Gewichten. |
 
 Regel für den Wert: das native Maximum des Modells (`max_position_embeddings`)
@@ -173,15 +175,17 @@ schreiben — danach startet der Server ohne modellbezogene CLI-Flags:
 Neue Serve-Flags (Anforderungsdokument Okt 2026). Der NVMe-Tier ist aus,
 solange `--nvme-cache-dir` fehlt — `serve.sh` setzt das Flag immer
 (`ATLAS_NVME_CACHE_DIR`), weil nur ein Modell zur Zeit im Speicher ist und
-Sessions einen Modellwechsel nur über den Store überstehen. Der Druck-Scheduler ersetzt den
-synchronen Lazy-Swap automatisch, sobald eine Preseed-Liste konfiguriert
-ist.
+Sessions einen Modellwechsel nur über den Store überstehen. Das Modell
+wechselt ausschließlich über `POST /admin/models/switch`
+(docs/design/cluster-master.md); eine Anfrage an ein nicht geladenes Modell
+bekommt 409 `model_not_loaded`.
 
 | Flag | Default | Bedeutung |
 |---|---|---|
 | `--nvme-cache-dir` | – (aus) | Wurzel des content-addressierten KV-Block-Stores |
 | `--persist-mode` | `on_release` | `write_through` ist Stufe 2 und wird abgelehnt |
-| `--session-ttl-hours` | 720 | GC-Alter der Store-Dateien (30 Tage seit dem letzten Zugriff); gilt auch für die Verzeichnisse der nicht geladenen Modelle |
+| `--session-ttl-hours` | 24 | Speicherdauer einer Session nach der letzten Nutzung, wenn der Client nichts anderes verlangt (`X-Atlas-Session-Retention-H`); gilt auch für die Verzeichnisse der nicht geladenen Modelle |
+| `--session-retention-max-hours` | 720 | längste Speicherdauer, die ein Client verlangen darf (darüber HTTP 400) |
 | `--gc-interval-s` | 600 | GC-Intervall |
 | `--nvme-min-free-pct` | 10 | Mindestreserve auf der NVMe |
 | `--write-queue-max-mb` | 2048 | Byte-Limit der Schreib-Queue (voll ⇒ Block bleibt im RAM) |
@@ -189,14 +193,11 @@ ist.
 | `--persist-timeout-s` | 30 | Flush-Obergrenze vor dem Unload |
 | `--nvme-restore-min-tokens` | 512 | kürzere Prefixe werden neu gerechnet |
 | `--ewma-alpha` | 0.2 | Glättung für Swap-Kosten, λ, Schrittzeit |
-| `--kappa` | 1.0 | Wechselschwellen-Faktor (κ=1 ⇒ Break-even) |
-| `--min-residency-factor` | 2.0 | Hysterese in Vielfachen von T_swap |
-| `--max-wait-hard-s` | 60 | Starvation-Grenze normaler Requests |
-| `--idle-epsilon` | 0.1 | Idle-Schwelle (λ·T_swap) |
-| `--scheduler-interval-ms` | 200 | Auswertetakt der Wechselentscheidung |
-| `--max-queue-length` | 64 | pro Modell; darüber HTTP 429 |
-| `--priority-max-wait-s` | 300 | Wartegrenze priorisierter Requests auf ein fremdes Modell |
-| `--nonstream-max-wait-s` | 45 | harte Wartegrenze ohne Streaming (unter Proxy-Timeout!) |
+| `--role` | single | Cluster-Rolle: `single`, `worker` oder `master` (docs/design/cluster-master.md) |
+| `--node-name` | – (Pflicht) | Name der Maschine in IDs, Logs und Benachrichtigungen |
+| `--peers` | – | nur Master, dort Pflicht: `name=http://ip:port,…` der Worker |
+| `--cluster-state-file` | `<snapshot-dir>/cluster-state.json` | Master/Single: merkt sich das Soll-Modell über Neustarts |
+| `--cluster-poll-s` | 5 | Master: Abstand der Abfragerunden über die Worker |
 | `--drain-grace-ms` | 2000 | Drain-Frist vor `finish_reason="model_swap"` |
 | `--sse-keepalive-interval-s` | 5 | `: waiting`-Kommentare wartender Streams |
 | `--default-context-policy` | summarize | E7: Verhalten ohne `X-Atlas-Context-Policy` (`summarize` / `truncate` / `reject`; `reject` = Verhalten vor E7, HTTP 400 `context_length_exceeded`) |
@@ -206,7 +207,7 @@ ist.
 | `--compaction-trigger-pct` | 70 | Füllstand für die proaktive Vorbereitung (CMP-8; Hintergrund-Job folgt in Teil 2) |
 | `--compaction-prompt-file` | eingebaut | Prompt der Zusammenfassung |
 | `--compaction-no-keep-first-user` | aus | erste User-Nachricht nicht im Kopf behalten (CMP-4) |
-| `--trust-proxy-headers` | aus | `X-Priority: high` auswerten (nur Loopback-Bind) |
+| `--trust-proxy-headers` | aus | `X-Forwarded-Proto` des Proxys für die `/convert`-Prüf-URL übernehmen (nur Loopback-Bind) |
 | `--sidecar-small-max-gib` | 0 (aus) | 0 = nur ein Modell zur Zeit im Speicher, Embed/Rerank laufen über die Arena-Queue. Jeder andere Wert gibt das auf: Embed/Rerank-Modelle bis zu dieser Größe bleiben als Sidecars neben dem Arena-Modell resident |
 | `--growth-reserve-pct` | 10 | Anteil des KV-Pools, den die Admission für wachsende Sequenzen freilässt |
 
@@ -215,26 +216,13 @@ zur Write-through-Stufe (NVM-13) und kommt erst mit
 `--persist-mode write_through`; der Server lehnt diesen Modus derzeit
 beim Start ab.
 
-### Traefik (AUTH-5 / PRI-7)
+### Traefik (AUTH-5)
 
-Der Server wertet `X-Priority` nur mit `--trust-proxy-headers` und
-Loopback-Bind aus. Traefik muss den Header **setzen** für Anfragen aus
-dem internen Netz und **entfernen** für alle anderen, und den
-`Authorization`-Header durchreichen (`removeHeadersOnSuccess: false` im
-ForwardAuth- bzw. keine Header-Strips im Router):
-
-```yaml
-http:
-  middlewares:
-    strip-priority:
-      headers:
-        customRequestHeaders:
-          X-Priority: ""        # extern: Header entfernen
-    internal-priority:
-      headers:
-        customRequestHeaders:
-          X-Priority: "high"    # nur am internen Router (ClientIP 10.0.0.0/8)
-```
+Traefik terminiert TLS, prüft den Token und reicht den
+`Authorization`-Header durch (`removeHeadersOnSuccess: false` im
+ForwardAuth- bzw. keine Header-Strips im Router). Eine Priorisierung
+einzelner Anfragen gibt es nicht mehr; ein `X-Priority`-Header wird
+ignoriert, die zugehörigen Traefik-Middlewares können entfallen.
 
 Bearer-Auth bleibt unverändert aktiv (`--require-auth`); Traefik und
 Server verwenden denselben Token.

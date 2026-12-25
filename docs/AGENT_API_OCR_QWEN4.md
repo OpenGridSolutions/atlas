@@ -22,17 +22,23 @@ steht in §7.
 
 ## 2. Ein Modell zur Zeit
 
-Der Server hält immer nur **ein** Modell im Speicher. Eine Anfrage an ein
-anderes Modell löst einen Wechsel aus (Qwen4: etwa 8 s bis zum ersten Token).
+Der Server hält immer nur **ein** Modell im Speicher und wechselt nicht von
+selbst (seit 2026-12-25). Der Agent wechselt mit
+`POST /admin/models/switch` und `{"model": "<id>"}`; der Aufruf antwortet,
+wenn alle Nodes das Modell geladen haben, und nennt in `concurrency`, wie
+viele Anfragen gleichzeitig sinnvoll sind
+([`MODELS_AND_ENDPOINTS.md`](MODELS_AND_ENDPOINTS.md) §2.4).
 Für den Agenten folgt daraus:
 
 - **OCR und Chat nicht mischen.** Erst alle Dokumente durch die OCR, dann die
   Chat-Phasen. Jeder Wechsel leert außerdem den Präfix-Cache von Qwen4 (§4.5).
-- **Chat-Anfragen streamen.** Eine nicht gestreamte Anfrage an ein nicht
-  geladenes Modell wird sofort abgelehnt, wenn die geschätzte Wartezeit über
-  45 s liegt: `503`, Header `Retry-After`, `code: model_wait_too_long`. Das
-  Modell wird dann **nicht** geladen. Eine gestreamte Anfrage wartet und löst
-  den Wechsel aus.
+- **Vor jeder Phase wechseln.** Eine Anfrage an ein nicht geladenes Modell
+  wird mit `409 model_not_loaded` abgelehnt, während eines Wechsels mit
+  `503 model_switching` und `Retry-After`. Der Wechsel wartet, bis alle
+  laufenden und wartenden Anfragen fertig sind.
+- **`X-Atlas-Session` zurückschicken.** Den Header aus der Antwort bei der
+  nächsten Anfrage desselben Gesprächs mitsenden, damit sie auf dem Node mit
+  dem passenden Cache landet.
 - `GET /v1/models` zeigt je Modell unter `atlas.loaded`, ob es gerade geladen
   ist, dazu Kontextfenster, Sitzungen, Eingabearten und Sampling-Vorgaben.
   `GET /health` nennt das geladene Modell.
@@ -213,8 +219,8 @@ Regeln für den Client:
 5. Nach einem Modellwechsel (also auch nach einem OCR-Lauf) und nach einem
    Server-Neustart holt der Server die Sitzung von der NVMe zurück, wenn
    die Anfrage fertig gelaufen war. Gemessen mit 12 662 Token: 791 Blöcke in
-   51 ms geladen, Antwort identisch. Sitzungen liegen dort 30 Tage seit dem
-   letzten Zugriff. Die Wartezeit auf den Modellwechsel selbst bleibt.
+   51 ms geladen, Antwort identisch. Sitzungen liegen dort 24 Stunden seit dem
+   letzten Zugriff (länger mit `X-Atlas-Session-Retention-H`, bis 720). Die Wartezeit auf den Modellwechsel selbst bleibt.
 
 ### 4.6 Streaming
 
@@ -283,7 +289,8 @@ also vorsichtig).
 
 | Status | `code` | Bedeutung | Reaktion |
 |---|---|---|---|
-| 503 | `model_wait_too_long` | nicht gestreamte Anfrage, Modell nicht geladen | streamen, oder nach `Retry-After` erneut |
+| 409 | `model_not_loaded` | angefragtes Modell ist nicht das geladene | `POST /admin/models/switch`, dann erneut |
+| 503 | `model_switching` | ein Modellwechsel läuft | nach `Retry-After` erneut |
 | 503 | `capacity_exceeded` | Frist nicht haltbar oder Server ausgelastet | später erneut, Frist prüfen |
 | 429 | `model_queue_full` | Warteschlange des Modells voll | nach `Retry-After` erneut |
 | 400 | `context_length_exceeded` | Prompt größer als das Fenster | kürzen |

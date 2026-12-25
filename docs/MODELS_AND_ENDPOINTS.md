@@ -3,6 +3,10 @@
 Stand: 2026-12-05, Deployment auf der GB10-Box (`serve.sh`, Commit `3df22a2a4`;
 Kontext, Modalitäten und `max_tokens` in §2.3 an diesem Tag aus `GET /v1/models`
 und den Ladezeilen des Servers übernommen).
+Modellwechsel, Sessions, Cluster und Concurrency (§2.1, §2.4, §3, §4.11, §5)
+am 2026-12-25 auf den Stand des Codes gebracht: Modelle wechseln nur noch
+über die Wechsel-API. Dieser Teil ist durch Tests belegt, auf dem Cluster
+noch nicht nachgemessen.
 Quelle für die Modellliste ist der laufende Server (`GET /v1/models`),
 Quelle für das Verhalten der Endpunkte ist `crates/spark-server/src/`.
 Die vollständige Kompatibilitätsmatrix aller unterstützten Checkpoints steht
@@ -19,10 +23,10 @@ beschreibt, was auf **diesem** Deployment konfiguriert ist und wie man es anspri
 Hinweise:
 
 - Der Reverse-Proxy hat ein Read-Timeout von ca. 60 s. Lange Anfragen
-  (Bildgenerierung, große OCR-Dokumente, Modellwechsel + langer Prompt)
+  (Bildgenerierung, große OCR-Dokumente, der Modellwechsel selbst)
   gehören auf die lokale URL oder in den asynchronen `/convert`-Pfad.
 - `/health`, `/health/live` und `/metrics` sind nie auth-geschützt.
-  Alles unter `/v1/`, `/admin`, `/internal`, `/convert`, `/tokenize`,
+  Alles unter `/v1/`, `/admin`, `/internal`, `/cluster`, `/convert`, `/tokenize`,
   `/detokenize` ist es, sobald der Server mit `--require-auth` läuft bzw.
   der Proxy davor steht.
 - Für den OpenAI-SDK-Client reicht `base_url=<BASE>/v1` und ein beliebiger
@@ -41,25 +45,25 @@ Die Modelle sind per Kategorie konfiguriert (`ATLAS_PRESEED_<KATEGORIE>` in
 `serve.sh` / `.devpod/atlas-gb10.env`). Jedes Modell ist auf **eine** Kategorie
 und damit auf **einen** Satz Endpunkte festgelegt. Ein Modell am falschen
 Endpunkt ergibt `400 model_wrong_category`; ein unbekanntes Modell ergibt
-`404 model_not_found` mit der Liste der verfügbaren Modelle im Body.
+`404 model_not_found` mit der Liste der verfügbaren Modelle im Body; ein
+bekanntes, aber gerade nicht geladenes Modell ergibt `409 model_not_loaded`
+(§2.4).
 
 ### 2.1 Generative Modelle (Chat, Completions, Responses, Anthropic Messages)
 
 | Modell-ID (`model`) | Was es ist | Besonderheiten |
 |---|---|---|
-| `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell, Boot-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode, mit MTP mehr. |
+| `nvidia/Qwen3-Next-80B-A3B-Thinking-NVFP4` | 80B MoE (3B aktiv), Reasoning-Modell | Denkt immer (Template-forciert), `reasoning_content` wird separat ausgegeben. Schnellstes Modell im Set, ~75 tok/s Decode, mit MTP mehr. |
 | `vincentzed-hf/Qwen3-Coder-Next-NVFP4` | 80B MoE (3B aktiv), Coding-Spezialist | Tool-Calling mit `qwen3_coder`-Parser. Agentische Qualität sinkt nach ca. 5–8 Tool-Runden (Modell-Eigenschaft). |
 | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` | 30B MoE (3B aktiv), **Vision** | Bild-Eingabe über `image_url` in den Messages. Kein Thinking. |
 | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | 95 GiB MoE, Reasoning, Architektur wie Qwen4 | Denkt per Default (Stufe `low`). Langsam: ~14 tok/s, mit MTP 14–23. Präfix-Cache wie Qwen4 (dort gemessen, hier nicht). |
 | `RadixArk/Qwen4-35B-A3B-NVFP4` | 35B MoE (3B aktiv), Reasoning, 1M Kontext | Denkt per Default (Stufe `high`, `reasoning.effort` wählt die Stufe), NVFP4-KV, Text und Bild, Präfix-Cache. Client-Leitfaden: [`AGENT_API_OCR_QWEN4.md`](AGENT_API_OCR_QWEN4.md). |
 
-**Lazy Swap:** Es ist immer nur **ein** Modell im Speicher — über alle
-Kategorien hinweg, Whisper und Qwen-Image eingeschlossen.
-Wird ein anderes angefragt, entlädt der Server das aktive Modell und lädt
-das gewünschte aus dem Snapshot. Die auslösende Anfrage zahlt den Wechsel
-(einige Sekunden bis ~30 s) und bekommt den Header `X-Atlas-Model-Swap: <ms>`.
-Ein Warmup oder Preload ist nicht vorgesehen; das Verhalten ist gewollt.
-Aktuellen Zustand zeigt `GET /admin/models` oder `GET /health`.
+**Ein Modell zur Zeit:** Es ist immer nur **ein** Modell im Speicher — über
+alle Kategorien hinweg, Whisper und Qwen-Image eingeschlossen. Der Server
+wechselt nicht von selbst: Welches Modell geladen ist, bestimmt allein
+`POST /admin/models/switch` (§2.4). Nach einem Neustart lädt der Server das
+zuletzt gewählte Modell wieder.
 
 **MTP (Speculative Decoding)** ist je Modell in seiner `MODEL.toml`
 freigegeben (`[behavior] speculative`), nicht über eine Server-Option:
@@ -81,18 +85,18 @@ wirkt nur, solange genau eine Sitzung aktiv ist. Eine Anfrage kann mit
 | `Qwen/Qwen-Image-2.1` | image | `POST /v1/images/generations`, `POST /v1/images/edits` |
 
 Embed-, Rerank-, Translate- und OCR-Modelle laufen in derselben Arena wie die
-generativen Modelle und lösen ebenfalls einen Swap aus. Whisper und Qwen-Image
-sind **Sidecars** mit eigener Pipeline, für den Speicher aber Wechselziele wie
-jedes andere Modell: Ihr Request reiht sich in die Warteschlange ein, das
-aktive Modell wird entladen, und der nächste Request an ein Arena-Modell
-entlädt den Sidecar wieder.
+generativen Modelle. Whisper und Qwen-Image sind **Sidecars** mit eigener
+Pipeline, für den Speicher aber Wechselziele wie jedes andere Modell: Auch
+sie werden über `POST /admin/models/switch` geladen und verdrängen dabei das
+bisherige Modell.
 
 ### 2.3 Kontext, `max_tokens` und Modalitäten je Modell
 
 Maßgeblich ist immer `GET /v1/models`: je Modell `context_length` (natives
 Fenster), `architecture.input_modalities` / `output_modalities` und der
-Block `atlas` (`context.sessions`, `context.per_session`, `inputs`,
-`sampling`, `reasoning`, `tools`, `speculative`, `loaded`). Ein Agent sollte
+Block `atlas` (`concurrency_per_node`, `context.sessions`,
+`context.per_session`, `inputs`, `sampling`, `reasoning`, `tools`,
+`speculative`, `loaded`). Ein Agent sollte
 diese Werte beim Start abfragen statt sie fest einzubauen.
 `atlas.context.per_session` ist nur beim **geladenen** Modell gefüllt, weil
 der Server das Fenster erst beim Laden aus dem freien Speicher bestimmt.
@@ -136,8 +140,10 @@ verworfen.
   entfällt das beim nächsten Mal (Präfix-Cache; Treffer in
   `usage.prompt_tokens_details.cached_tokens`). Den Anfang deshalb stabil
   halten und Wechselndes ans Ende stellen.
-- Mehr gleichzeitige Anfragen als Sitzungen werden eingereiht
-  (`--max-batch-size 4`, gilt für alle Modelle). Qwen4 rechnet bis zu 4
+- Ein Node rechnet bis zu 4 Anfragen gleichzeitig (`--max-batch-size 4`,
+  gilt für alle Modelle); weitere warten in der Schlange und werden nicht
+  abgelehnt. Wie viele Anfragen ein Client auf einmal schicken soll, nennt
+  der Server je Modell (§2.4). Qwen4 rechnet bis zu 4
   Sitzungen in einem gemeinsamen Schritt (gemessen ohne MTP: 21,5 / 17,5 /
   15,0 / 12,6 Token/s je Sitzung bei 1 / 2 / 3 / 4 Sitzungen, gesamt bis
   50); MTP greift nur bei einer einzelnen Sitzung. Flash-Next nutzt
@@ -169,11 +175,72 @@ verworfen.
 - `/v1/ocr`: `max_tokens` gilt je Seite, Standard 12 384.
   `/v1/translate`: Standard 1024, gedeckelt auf etwa das Doppelte der Eingabe.
 
+### 2.4 Modellwechsel, Concurrency und Cluster
+
+Vollständige Beschreibung: [`design/cluster-master.md`](design/cluster-master.md).
+
+**Wechseln.** `POST /admin/models/switch` mit `{"model": "<id>"}` lädt das
+Modell und antwortet erst, wenn der Wechsel abgeschlossen ist.
+
+```bash
+curl -s "$ATLAS_BASE_URL/admin/models/switch" \
+  -H "Authorization: Bearer $ATLAS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"model": "datalab-to/chandra-ocr-2"}'
+# → {"model": "datalab-to/chandra-ocr-2", "ok": true, "duration_ms": 21400,
+#    "concurrency_per_node": 16, "concurrency": 32,
+#    "nodes": [{"node": "dgx1", "ok": true, …}, {"node": "dgx002", "ok": true, …}]}
+```
+
+- Laufende und in der Schlange wartende Anfragen werden vorher vollständig
+  abgearbeitet, auch eingereichte `/convert`-Jobs. Der Aufruf wartet so lange.
+  Optional begrenzt `"drain_max_s": <Sekunden>` die Wartezeit; was dann noch
+  läuft, endet mit `finish_reason: "model_swap"` und wird in
+  `aborted_requests` gezählt.
+- Während des Wechsels: neue Anfragen `503 model_switching` mit
+  `Retry-After: 5`, ein zweiter Wechsel-Aufruf `409 switch_in_progress`.
+- Anfrage an ein nicht geladenes Modell: `409 model_not_loaded`; der Body
+  nennt `loaded_model`. Der Client muss erst wechseln.
+- Antwort `200`, wenn alle Nodes gewechselt haben, sonst `502` mit der Liste
+  je Node (`node`, `ok`, `duration_ms`, `aborted_requests`, `error`). Ein
+  einzelner Node antwortet `200` oder `500`. Unbekanntes oder nicht ladbares
+  Modell: `404 model_not_loadable`, nichts ändert sich.
+- Der Wechsel dauert länger als das Proxy-Timeout aus §1, wenn noch lange
+  Anfragen laufen. Der Wechsel läuft weiter, auch wenn der Aufrufer die
+  Verbindung verliert; den Stand zeigt `GET /admin/models/switch`.
+
+**Concurrency.** `concurrency` in der Wechsel-Antwort sagt, wie viele
+Anfragen der Client gleichzeitig an das jetzt geladene Modell schicken soll:
+`concurrency_per_node` (aus `[serving] concurrency` der `MODEL.toml`) mal
+Anzahl der Nodes, die das Modell bedienen. Derselbe Wert steht in
+`GET /cluster/state` und, je Modell und Node, in `GET /v1/models`
+(`atlas.concurrency_per_node`). Alle Modelle dieses Deployments tragen den
+Startwert 16; er ist nicht gemessen. Der Wert ist eine Empfehlung: Mehr
+Anfragen warten in der Schlange. Eine Priorisierung einzelner Anfragen gibt
+es nicht (`X-Priority` wird ignoriert).
+
+**Cluster.** Hinter der Basis-URL steht ein Master-Node, der die Anfragen
+auf alle DGX Sparks verteilt und den Wechsel auf allen Nodes gleichzeitig
+ausführt. Für den Client ist es ein Endpunkt. `GET /cluster/state` zeigt
+Soll-Modell, laufenden Wechsel und je Node Erreichbarkeit, geladenes Modell
+und laufende Anfragen.
+
+**Sessions.** Jede Antwort auf `/v1/chat/completions`, `/v1/completions`,
+`/v1/responses` und `/v1/messages` trägt `X-Atlas-Session: sess_<node>-<uuid>`.
+Schickt der Client den Header bei der nächsten Anfrage desselben Gesprächs
+mit, landet sie auf dem Node, der den Cache dieses Gesprächs hält. Ohne
+Header ordnet der Master nach dem Gesprächsanfang zu (erste System- und
+erste User-Nachricht). `X-Atlas-Session-Retention-H: <Stunden>` legt fest,
+wie lange der gespeicherte Cache nach der letzten Nutzung bleibt (Standard
+24, höchstens 720; andere Werte `400`).
+
 ## 3. Gemeinsame Konventionen
 
 - **Fehlerformat:** OpenAI-Shape `{"error": {"message", "type", "code"}}`.
   Wichtige Codes: `model_not_found` (404), `model_wrong_category` (400),
+  `model_not_loaded` (409), `model_switching` (503, mit `Retry-After`),
   `capacity_exceeded` (503), `context_length_exceeded` (400).
+  409 und 503 aus dem Modellwechsel tragen den Code zusätzlich im Header
+  `X-Atlas-Error-Code`.
   `/convert` antwortet stattdessen Datalab-Shape `{"success": false, "error", "error_code"}`.
 - **`accepted_processing_time`** (Atlas-Erweiterung, Sekunden als Float):
   Der Server schätzt die Bearbeitungsdauer vorab und lehnt mit
@@ -190,8 +257,10 @@ verworfen.
   Sessions, die ein Modellwechsel aus dem Speicher wirft, liegen im
   NVMe-Store und werden beim nächsten Request zurückgeholt (seit
   2026-12-07 auch bei Qwen4-35B-A3B und Qwen3.8-Flash-Next; bei
-  Flash-Next nicht gemessen). Der Store hält sie 30 Tage seit dem letzten
-  Zugriff. Überlaufende Chat-Historien werden komprimiert statt abgelehnt
+  Flash-Next nicht gemessen). Der Store hält sie 24 Stunden seit dem
+  letzten Zugriff, oder so lange, wie der Client mit
+  `X-Atlas-Session-Retention-H` verlangt (§2.4); wird der Platz knapp,
+  gehen die am längsten unbenutzten zuerst. Überlaufende Chat-Historien werden komprimiert statt abgelehnt
   (siehe [`design/context-compaction.md`](design/context-compaction.md)).
 - **Body-Limit:** 32 MB (`ATLAS_MAX_BODY_BYTES`).
 - **Request-ID:** jede Antwort trägt `X-Request-Id`.
@@ -407,8 +476,8 @@ ignoriert. `/v1/audio/translations` und `/v1/audio/speech` antworten 501.
 
 ### 4.9 Bildgenerierung — `POST /v1/images/generations`
 
-Qwen-Image-2.1 als Sidecar (ca. 27 GiB; der erste Request nach einem anderen
-Modell zahlt den Wechsel). Eine Generierung läuft zur
+Qwen-Image-2.1 als Sidecar (ca. 27 GiB; muss wie jedes Modell vorher über
+`POST /admin/models/switch` geladen sein). Eine Generierung läuft zur
 Zeit; weitere Requests warten. 1024² mit 40 Schritten dauert ca. 60 s, 2048²
 ca. 450 s. Über den Proxy (60 s Timeout) nur kleine Bilder; sonst lokal.
 
@@ -449,12 +518,15 @@ curl -s "$ATLAS_BASE_URL/v1/images/edits" \
 
 | Endpunkt | Inhalt |
 |---|---|
-| `GET /health` | `{"status": "ready", "model": "<aktives Modell>"}` |
+| `GET /health` | `{"status": "ready", "model": "<aktives Modell>", "node", "role", "condition", "desired_model"}`; `condition` ist `ready`, `switching`, `no_model` oder `switch_failed` |
 | `GET /health/live` | Liveness |
 | `GET /metrics` | Prometheus |
 | `GET /v1/models`, `GET /v1/models/{id}` | Modellliste (alle Kategorien inkl. Sidecars) |
-| `GET /admin/models` | Lazy-Swap-Zustand: welches Modell resident ist, Snapshots, Arena-Belegung |
-| `POST /admin/models/load` · `/unload` · `/snapshot` | Manuelles Laden/Entladen/Snapshotten |
+| `POST /admin/models/switch` | Modell wechseln (§2.4); im Cluster auf allen Nodes |
+| `GET /admin/models/switch` | Soll- und geladenes Modell, laufender Wechsel mit Phase, letztes Ergebnis, `concurrency`, laufende Anfragen |
+| `GET /cluster/state` | Nur auf dem Master: Soll-Modell, `serving_nodes`, `concurrency`, Zustand je Node |
+| `GET /admin/models` | Welches Modell resident ist, Snapshots, Arena-Belegung |
+| `POST /admin/models/load` · `/unload` · `/snapshot` | Manuelles Laden/Entladen/Snapshotten auf diesem einen Node (Diagnose; im Betrieb `switch` verwenden) |
 | `GET /v1/stats` | Speicher (CUDA vs. `/proc/meminfo`), KV-Budget, Residenz pro Modell |
 | `GET /internal/state` | Arena, Sidecars, KV-Pool, Scheduler-Queues, Kompaktierungszähler, Kapazitätsprofil |
 | `POST /v1/atlas/session/state` | Prüft, ob der Prompt-Präfix einer Session noch im RAM-/NVMe-Cache liegt |
@@ -464,8 +536,11 @@ zurückfallen): `/v1/batches*`, `/v1/files*`, `/v1/moderations`.
 
 ## 5. Typische Stolpersteine
 
-- **Erster Request nach Modellwechsel ist langsam.** Das ist der Lazy Swap,
-  kein Hänger. `X-Atlas-Model-Swap` im Response-Header zeigt die Dauer.
+- **`409 model_not_loaded`.** Das angefragte Modell ist nicht das geladene.
+  Der Server wechselt nicht von selbst: erst `POST /admin/models/switch`
+  (§2.4), dann die Anfrage wiederholen.
+- **`503 model_switching`.** Ein Wechsel läuft. Nach `Retry-After`
+  wiederholen.
 - **`model_wrong_category`.** Embedding-, Rerank-, Translate- oder OCR-Modell
   an `/v1/chat/completions` geschickt (oder umgekehrt). Tabelle in §2 prüfen.
 - **TranslateGemma per Chat.** Geht nicht, nur `/v1/translate`.
@@ -477,8 +552,5 @@ zurückfallen): `/v1/batches*`, `/v1/files*`, `/v1/moderations`.
   `thinking_token_budget` setzen; nur ein vom Client genanntes Budget wird
   durchgesetzt (`</think>` wird dann erzwungen), sonst beendet das Modell
   sein Denken selbst.
-- **`503 model_wait_too_long`.** Nicht gestreamte Anfrage an ein nicht
-  geladenes Modell, dessen geschätzte Ladezeit über 45 s liegt. Der Server
-  lädt das Modell dann nicht. Streamen oder nach `Retry-After` wiederholen.
 - **`jq` ohne `// empty`.** Bei einem 503 landet sonst der Fehler-JSON in
   der Bilddatei.
