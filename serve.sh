@@ -98,6 +98,25 @@ NTFY_ARGS=()
 PACE_ARGS=()
 [[ -n "${ATLAS_PREFILL_MAX_PAUSE_MS:-}" ]] && PACE_ARGS=(--prefill-max-pause-ms "${ATLAS_PREFILL_MAX_PAUSE_MS}")
 [[ -n "${ATLAS_PREFILL_DECODE_SHARE:-}" ]] && PACE_ARGS+=(--prefill-decode-share "${ATLAS_PREFILL_DECODE_SHARE}")
+# Cluster role (docs/design/cluster-master.md). ATLAS_NODE_NAME names this
+# machine in ids, logs and notifications - the container hostname is a
+# container id. ATLAS_ROLE is single, worker or master; a master also
+# needs ATLAS_PEERS="name=http://ip:11434,...", the other nodes.
+# These differ per machine and come from .devpod/host.env (not in git),
+# read here on every start; a value already in the environment wins.
+HOST_ENV="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.devpod/host.env"
+if [[ -r "${HOST_ENV}" ]]; then
+    for key in ATLAS_NODE_NAME ATLAS_ROLE ATLAS_PEERS; do
+        if [[ -z "${!key:-}" ]]; then
+            value="$(sed -n "s/^${key}=//p" "${HOST_ENV}" | tail -n 1)"
+            [[ -n "${value}" ]] && export "${key}=${value}"
+        fi
+    done
+fi
+NODE_NAME="${ATLAS_NODE_NAME:?set ATLAS_NODE_NAME (.devpod/host.env) to the name of this machine, e.g. dgx1}"
+ROLE="${ATLAS_ROLE:?set ATLAS_ROLE (.devpod/host.env) to single, worker or master}"
+CLUSTER_ARGS=(--role "${ROLE}" --node-name "${NODE_NAME}")
+[[ -n "${ATLAS_PEERS:-}" ]] && CLUSTER_ARGS+=(--peers "${ATLAS_PEERS}")
 set +e
 "${BIN}" serve "${MODEL_ARG[@]}" \
     --bind 0.0.0.0 \
@@ -110,13 +129,14 @@ set +e
     --kv-high-precision-layers 3 \
     --scheduling-policy slai \
     --enable-prefix-caching \
+    "${CLUSTER_ARGS[@]}" \
     "${NTFY_ARGS[@]}" \
     "${PACE_ARGS[@]}" \
     "${EXTRA_ARGS[@]}" \
     2>&1 | tee "${LOG}"
 STATUS=${PIPESTATUS[0]}
 if [[ "${STATUS}" -ne 0 && -n "${ATLAS_NTFY_TOPIC:-}" ]]; then
-    curl -s -m 10 -H "Title: Atlas $(hostname): server exited" -H "Priority: 5" \
+    curl -s -m 10 -H "Title: Atlas ${NODE_NAME}: server exited" -H "Priority: 5" \
         -H "Tags: rotating_light" \
         -d "spark serve exited with status ${STATUS}; last log: ${LOG}" \
         "${ATLAS_NTFY_URL:-https://ntfy.sh}/${ATLAS_NTFY_TOPIC}" >/dev/null || true

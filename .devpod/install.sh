@@ -6,11 +6,14 @@
 #
 # No flags: every setting comes from .devpod/atlas-gb10.env (the same file
 # the container reads), so the checkout is the single source of truth. The
-# one per-host setting, the address the API port is published on, lives in
-# .devpod/host.env (not in git):
+# per-host settings live in .devpod/host.env (not in git); serve.sh reads
+# the cluster settings from it on every start:
 #
 #   ATLAS_PUBLISH_ADDR=127.0.0.1   # behind a reverse proxy on this host
 #   ATLAS_PUBLISH_ADDR=0.0.0.0     # reachable from the network (cluster node)
+#   ATLAS_NODE_NAME=dgx1           # this machine in ids, logs, notifications
+#   ATLAS_ROLE=master              # single | worker | master
+#   ATLAS_PEERS=dgx002=http://192.168.4.56:11434   # master only: its workers
 #
 # Idempotent: every step writes only what differs, so re-running it is safe.
 # It never stops or starts the Atlas unit itself. Settings that only apply
@@ -60,6 +63,18 @@ fi
 PUBLISH_ADDR="$(sed -n 's/^ATLAS_PUBLISH_ADDR=//p' "${HOST_ENV}")"
 if [[ ! "${PUBLISH_ADDR}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
     echo "ATLAS_PUBLISH_ADDR must be an IPv4 address in ${HOST_ENV}, got '${PUBLISH_ADDR}'" >&2
+    exit 1
+fi
+
+# Cluster identity: per host, required (serve.sh refuses to start without).
+HOST_NODE_NAME="$(sed -n 's/^ATLAS_NODE_NAME=//p' "${HOST_ENV}")"
+HOST_ROLE="$(sed -n 's/^ATLAS_ROLE=//p' "${HOST_ENV}")"
+if [[ ! "${HOST_NODE_NAME}" =~ ^[A-Za-z0-9-]{1,32}$ ]]; then
+    echo "ATLAS_NODE_NAME must name this machine in ${HOST_ENV} (1-32 characters of A-Z a-z 0-9 -, e.g. dgx1), got '${HOST_NODE_NAME}'" >&2
+    exit 1
+fi
+if [[ ! "${HOST_ROLE}" =~ ^(single|worker|master)$ ]]; then
+    echo "ATLAS_ROLE must be single, worker or master in ${HOST_ENV}, got '${HOST_ROLE}'" >&2
     exit 1
 fi
 

@@ -2,7 +2,7 @@
 # Set up a new DGX Spark as an Atlas node, the same way as this one. Run ON
 # THE MAIN SPARK'S HOST as the Podman user (like install.sh):
 #
-#   ./.devpod/cluster/provision.sh <ssh-target> --allow-from <cidr> [--allow-unpushed]
+#   ./.devpod/cluster/provision.sh <ssh-target> --name <node> --allow-from <cidr> [--allow-unpushed]
 #
 #   <ssh-target>  user@host of the node, e.g. jgroth@192.168.4.95; that user
 #                 becomes the node's Podman user (not root; needs sudo).
@@ -11,6 +11,9 @@
 #                 the sudo password in RAM on the node until the run ends),
 #                 the rest runs unattended.
 #                 Optional: ssh-copy-id <ssh-target> saves the SSH password.
+#   --name        the node's name in the cluster, e.g. dgx002: it appears in
+#                 session and job ids, logs and notifications, and is the
+#                 name the master lists the node under (ATLAS_PEERS)
 #   --allow-from  network allowed to reach the API port through the node's
 #                 firewall, e.g. 192.168.4.0/24 (the server runs without
 #                 --require-auth).
@@ -24,7 +27,8 @@
 #      range); compares driver and Podman with this host
 #   2. rsync the HF hub (~/.cache/huggingface/hub) to the node
 #   3. git clone this checkout's origin + branch to the same path below $HOME
-#   4. .devpod/host.env with ATLAS_PUBLISH_ADDR=0.0.0.0 (the API port is
+#   4. .devpod/host.env: node name, role worker and
+#      ATLAS_PUBLISH_ADDR=0.0.0.0 (the API port is
 #      published on the network, not on 127.0.0.1 as behind a local proxy)
 #   5. firewall: allow <cidr> to the API port (ufw or firewalld, if active)
 #   6. .devpod/install.sh on the node (sudo; a fresh host reboots right
@@ -53,18 +57,24 @@ usage() {
 ORIG_ARGS=("$@")
 TARGET=""
 ALLOW_FROM=""
+NODE_NAME=""
 ALLOW_UNPUSHED=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --allow-from) ALLOW_FROM="${2:-}"; shift 2 ;;
+        --name) NODE_NAME="${2:-}"; shift 2 ;;
         --allow-unpushed) ALLOW_UNPUSHED=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 2 ;;
         *) [[ -z "${TARGET}" ]] || { usage >&2; exit 2; }; TARGET="$1"; shift ;;
     esac
 done
-if [[ -z "${TARGET}" || -z "${ALLOW_FROM}" ]]; then
+if [[ -z "${TARGET}" || -z "${ALLOW_FROM}" || -z "${NODE_NAME}" ]]; then
     usage >&2
+    exit 2
+fi
+if [[ ! "${NODE_NAME}" =~ ^[A-Za-z0-9-]{1,32}$ ]]; then
+    echo "--name must be 1-32 characters of A-Z a-z 0-9 - (it is part of ids), got '${NODE_NAME}'" >&2
     exit 2
 fi
 if [[ ! "${ALLOW_FROM}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
@@ -194,8 +204,8 @@ else
 fi
 ' "${REPO_REL}" "${ORIGIN_URL}" "${BRANCH}"
 
-step "[4/7] ${TARGET}:~/${REPO_REL}/.devpod/host.env (API port on 0.0.0.0)"
-remote "${TARGET}" 'echo "ATLAS_PUBLISH_ADDR=0.0.0.0" > "$HOME/$1/.devpod/host.env"' "${REPO_REL}"
+step "[4/7] ${TARGET}:~/${REPO_REL}/.devpod/host.env (worker ${NODE_NAME}, API port on 0.0.0.0)"
+remote "${TARGET}" 'printf "ATLAS_PUBLISH_ADDR=0.0.0.0\nATLAS_NODE_NAME=%s\nATLAS_ROLE=worker\n" "$2" > "$HOME/$1/.devpod/host.env"' "${REPO_REL}" "${NODE_NAME}"
 
 step "[5/7] firewall: ${ALLOW_FROM} -> port ${API_PORT}/tcp"
 remote "${TARGET}" '
@@ -250,4 +260,9 @@ and one snapshot per model - follow it with:
 Then:
     curl -s http://${NODE_HOST}:${API_PORT}/v1/models
 Later updates of all nodes: ./.devpod/cluster/update.sh
+
+The node is a worker and gets no requests until the master knows it: add
+    ${NODE_NAME}=http://${NODE_HOST}:${API_PORT}
+to ATLAS_PEERS in .devpod/host.env on the master (comma-separated) and
+restart the master (systemctl --user restart ${UNIT}).
 EOF
