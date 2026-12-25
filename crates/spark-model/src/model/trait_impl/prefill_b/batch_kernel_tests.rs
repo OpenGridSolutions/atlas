@@ -4,7 +4,7 @@
 //! `batch_kernel.rs`. Kept in a sibling file to keep `batch_kernel.rs`
 //! itself under the 500-LoC file-size-cap.
 
-use super::batch_kernel::check_kernel_batched_eligible;
+use super::batch_kernel::{check_kernel_batched_eligible, is_cold};
 
 /// (chunk_len, chunk_start, is_last_chunk)
 fn s(chunk_len: usize, chunk_start: usize, is_last: bool) -> (usize, usize, bool) {
@@ -252,4 +252,14 @@ fn rejects_scratch_footprint_overflow() {
         ),
         "footprint must fit once scratch is sized to it"
     );
+}
+
+/// With the prefix cache on, only streams the cache has nothing for may be
+/// stacked: a hit changes a stream's range after the others were set up.
+#[test]
+fn a_stream_is_cold_only_without_a_cached_prefix() {
+    assert!(is_cold(0, 0, 0));
+    assert!(!is_cold(0, 512, 0), "the probe sees a prefix at chunk 0");
+    assert!(is_cold(1024, 0, 0));
+    assert!(!is_cold(1024, 0, 512), "chunk 0 restored a prefix");
 }

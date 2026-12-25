@@ -55,7 +55,13 @@ impl TransformerModel {
         // refs. Trade: cold requests under active caching lose kernel-batched
         // co-dispatch, but with caching on most requests hit and a hit's
         // processed suffix is tiny, so the co-dispatch scaling is moot.
-        if self.prefix_cache.is_active() {
+        //
+        // Narrowed 2026-12-25: the hazard is a stream that HITS. A batch of
+        // cold streams takes the same path with or without a cache, so it
+        // stays eligible — checked here with the read-only probe, before any
+        // stream is touched. (Production always runs with the cache; without
+        // this the stacked path could never be taken there.)
+        if self.prefix_cache.is_active() && !streams.iter().all(|s| self.stream_is_cold(s)) {
             return false;
         }
         let varlen = varlen_prefill_enabled();
@@ -74,6 +80,34 @@ impl TransformerModel {
             first_chunk_batched_enabled() || varlen,
             varlen,
         )
+    }
+}
+
+impl TransformerModel {
+    /// Whether the prefix cache holds nothing for this stream: at chunk 0
+    /// by the read-only probe (no refs taken, no LRU touched), later by
+    /// what the lookup at chunk 0 found.
+    fn stream_is_cold(&self, s: &PrefillSlice<'_>) -> bool {
+        let peeked = if s.chunk_start == 0 {
+            let keys = s
+                .seq
+                .block_keys
+                .view(s.prompt_tokens, s.prompt_tokens.len());
+            self.prefix_cache.peek_matched_tokens(&keys)
+        } else {
+            0
+        };
+        is_cold(s.chunk_start, peeked, s.seq.cached_prefix_tokens)
+    }
+}
+
+/// A stream is cold when the cache would give it nothing (chunk 0) or gave
+/// it nothing (later chunks).
+pub(in crate::model) fn is_cold(chunk_start: usize, peeked: usize, cached_prefix: usize) -> bool {
+    if chunk_start == 0 {
+        peeked == 0
+    } else {
+        cached_prefix == 0
     }
 }
 
