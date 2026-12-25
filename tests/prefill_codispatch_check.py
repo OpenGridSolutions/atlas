@@ -5,7 +5,8 @@ A prompt can only be compared once per node: its second prefill is answered
 from the prefix cache and takes another path. So the check needs two nodes
 with the same build and the same model loaded:
 
-  candidate  runs with ATLAS_PREFILL_CODISPATCH=1; gets every prompt of a
+  candidate  runs with stacked prefill on (ATLAS_PREFILL_CODISPATCH=1, or
+             --switch: on for this run only); gets every prompt of a
              round at the same moment, so they are prefilled together
   reference  runs without it; gets the same prompts one after the other
 
@@ -102,7 +103,7 @@ def embedding_round(args, size: int) -> dict:
     nonce = uuid.uuid4().hex[:12]
     texts = [prompt(nonce, i) for i in range(size)]
     t0 = time.monotonic()
-    together = embed(args.candidate, args.model, texts, None)
+    together = embed(args.candidate, args.model, texts, args.candidate_node)
     together_s = time.monotonic() - t0
     reference = [
         embed(args.reference, args.model, [t], args.reference_node)[0] for t in texts
@@ -110,7 +111,7 @@ def embedding_round(args, size: int) -> dict:
     alone_nonce = uuid.uuid4().hex[:12]
     t0 = time.monotonic()
     for i in range(size):
-        embed(args.candidate, args.model, [prompt(alone_nonce, i)], None)
+        embed(args.candidate, args.model, [prompt(alone_nonce, i)], args.candidate_node)
     alone_s = time.monotonic() - t0
     sims = [cosine(a, b) for a, b in zip(together, reference)]
     return {
@@ -123,6 +124,17 @@ def embedding_round(args, size: int) -> dict:
     }
 
 
+def stacking(url: str, on: bool) -> dict:
+    """Switch stacked prefill on the node at runtime; returns its counters."""
+    req = urllib.request.Request(
+        url.rstrip("/") + "/admin/prefill-stacking",
+        data=json.dumps({"enabled": on}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)
+
+
 def one_round(args, size: int) -> dict:
     nonce = uuid.uuid4().hex[:12]
     prompts = [prompt(nonce, i) for i in range(size)]
@@ -131,7 +143,7 @@ def one_round(args, size: int) -> dict:
     with concurrent.futures.ThreadPoolExecutor(max_workers=size) as pool:
         together = list(
             pool.map(
-                lambda p: chat(args.candidate, args.model, p, args.max_tokens, None),
+                lambda p: chat(args.candidate, args.model, p, args.max_tokens, args.candidate_node),
                 prompts,
             )
         )
@@ -147,7 +159,10 @@ def one_round(args, size: int) -> dict:
     alone_nonce = uuid.uuid4().hex[:12]
     t0 = time.monotonic()
     for i in range(size):
-        chat(args.candidate, args.model, prompt(alone_nonce, i), args.max_tokens, None)
+        chat(
+            args.candidate, args.model, prompt(alone_nonce, i), args.max_tokens,
+            args.candidate_node,
+        )
     alone_s = time.monotonic() - t0
 
     identical = sum(a == b for a, b in zip(together, reference))
@@ -174,6 +189,7 @@ def main() -> int:
     ap.add_argument("--candidate", required=True, help="node with co-dispatch on")
     ap.add_argument("--reference", required=True, help="node without it")
     ap.add_argument("--reference-node", help="node name to pin the reference to (master)")
+    ap.add_argument("--candidate-node", help="node name to pin the candidate to (master)")
     ap.add_argument("--model", required=True)
     ap.add_argument("--sizes", default="2,4,5,8", help="prompts sent together")
     ap.add_argument("--rounds", type=int, default=3)
@@ -182,11 +198,30 @@ def main() -> int:
                     help="check /v1/embeddings instead of chat completions")
     ap.add_argument("--min-cosine", type=float, default=0.999,
                     help="with --embeddings: a vector below this differs")
+    ap.add_argument("--switch", action="store_true",
+                    help="turn stacked prefill on at the candidate for the run "
+                         "and off again afterwards (POST /admin/prefill-stacking)")
     ap.add_argument("--save", help="write every differing pair to this file")
     args = ap.parse_args()
 
     differing = 0
     report = []
+    if args.switch:
+        print("counters before:", stacking(args.candidate, True), flush=True)
+    try:
+        differing = run(args, report)
+    finally:
+        if args.switch:
+            print("counters after:", stacking(args.candidate, False), flush=True)
+    if args.save:
+        with open(args.save, "w") as f:
+            json.dump(report, f, indent=1)
+    print(f"{differing} answer(s) differ from the reference", flush=True)
+    return 1 if differing else 0
+
+
+def run(args, report: list) -> int:
+    differing = 0
     for size in (int(s) for s in args.sizes.split(",")):
         for _ in range(args.rounds):
             r = embedding_round(args, size) if args.embeddings else one_round(args, size)
@@ -198,11 +233,7 @@ def main() -> int:
                 f"together {r['together_s']} s, alone {r['alone_s']} s",
                 flush=True,
             )
-    if args.save:
-        with open(args.save, "w") as f:
-            json.dump(report, f, indent=1)
-    print(f"{differing} answer(s) differ from the reference", flush=True)
-    return 1 if differing else 0
+    return differing
 
 
 if __name__ == "__main__":
