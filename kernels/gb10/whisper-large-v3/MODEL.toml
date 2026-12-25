@@ -48,5 +48,6 @@ hidden_size = 1280
 [serving]
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 16 is the common starting value (2026-12-25), not a measurement.
-concurrency = 16
+# 2 is where one node's throughput stopped growing (client measurement
+# 2026-12-25). Measure again when the transcription path changes.
+concurrency = 2

@@ -94,5 +94,7 @@ decode_step_ms = [46.2, 56.5, 74.4, 75.6]
 sessions = 4
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 16 is the common starting value (2026-12-25), not a measurement.
-concurrency = 16
+# 4 is where one node's throughput stopped growing (client measurement
+# 2026-12-25: 300-token answers, 31 / 33 / 49 tok/s at 1 / 2 / 4 at once, with
+# --max-batch-size 4). Measure again when batch size or prefill change.
+concurrency = 4

@@ -147,8 +147,10 @@ ocr_page_tokens_p90 = 746
 sessions = 11
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 16 is the common starting value (2026-12-25), not a measurement.
-concurrency = 16
+# 2 is where one node's throughput stopped growing (client measurement
+# 2026-12-25, one page per call). Measure again when batch size or prefill
+# change.
+concurrency = 2
 # Decode steps of 2-4 pages run as one CUDA graph instead of ~1500 single
 # kernel launches (measured without it: 4 pages decode at 86 tok/s in total,
 # one page alone at 69). Set on 2026-12-25 from the code path alone — NOT yet
