@@ -157,6 +157,10 @@ pub(crate) async fn build_and_serve(
         .route("/admin/models/snapshot", post(api::admin::admin_snapshot))
         .route("/admin/models/unload", post(api::admin::admin_unload))
         .route("/admin/models/load", post(api::admin::admin_load))
+        .route(
+            "/admin/prefill-stacking",
+            post(api::internal_state::set_prefill_stacking),
+        )
         // The only way a model changes (docs/design/cluster-master.md §3).
         .route(
             "/admin/models/switch",

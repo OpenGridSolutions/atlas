@@ -147,6 +147,49 @@ pub fn build_state_json(state: &AppState) -> serde_json::Value {
     })
 }
 
+/// Stacked prefill on this node: whether it is switched on, how many groups
+/// of new requests the scheduler formed, and what became of the steps with
+/// two or more streams.
+fn prefill_stacked_json() -> serde_json::Value {
+    let s = spark_model::prefill_stack_stats::snapshot();
+    serde_json::json!({
+        "enabled": s.enabled,
+        "groups": s.groups,
+        "stacked_steps": s.stacked,
+        "ineligible_steps": s.ineligible,
+        "bailed_steps": s.bailed,
+        "token_serial_steps": s.token_serial,
+        "last_reason": s.last_reason,
+        "last_bail": s.last_bail,
+    })
+}
+
+/// POST /admin/prefill-stacking `{"enabled": bool}` — switch stacked
+/// prefill on this node at runtime (over `ATLAS_PREFILL_CODISPATCH`), so a
+/// measurement can turn it on for its own requests only. Answers with the
+/// counters.
+pub async fn set_prefill_stacking(body: axum::body::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match parse_stacking_switch(&body) {
+        Ok(on) => {
+            spark_model::prefill_stack_stats::set_enabled(on);
+            tracing::warn!(
+                "stacked prefill switched {} at runtime",
+                if on { "ON" } else { "off" }
+            );
+            axum::Json(prefill_stacked_json()).into_response()
+        }
+        Err(why) => super::compact::openai_error_response(axum::http::StatusCode::BAD_REQUEST, why),
+    }
+}
+
+fn parse_stacking_switch(body: &[u8]) -> Result<bool, String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("enabled")?.as_bool())
+        .ok_or_else(|| r#"body must be {"enabled": true} or {"enabled": false}"#.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::capacity_profile;
@@ -171,18 +214,15 @@ mod tests {
     }
 }
 
-/// Stacked prefill on this node: whether it is switched on, how many groups
-/// of new requests the scheduler formed, and what became of the steps with
-/// two or more streams.
-fn prefill_stacked_json() -> serde_json::Value {
-    let s = spark_model::prefill_stack_stats::snapshot();
-    serde_json::json!({
-        "enabled": s.enabled,
-        "groups": s.groups,
-        "stacked_steps": s.stacked,
-        "ineligible_steps": s.ineligible,
-        "bailed_steps": s.bailed,
-        "token_serial_steps": s.token_serial,
-        "last_reason": s.last_reason,
-    })
+#[cfg(test)]
+mod stacking_switch_tests {
+    use super::parse_stacking_switch;
+
+    #[test]
+    fn the_switch_takes_a_boolean_and_nothing_else() {
+        assert_eq!(parse_stacking_switch(br#"{"enabled": true}"#), Ok(true));
+        assert_eq!(parse_stacking_switch(br#"{"enabled": false}"#), Ok(false));
+        assert!(parse_stacking_switch(br#"{"enabled": "yes"}"#).is_err());
+        assert!(parse_stacking_switch(b"").is_err());
+    }
 }
