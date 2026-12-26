@@ -105,6 +105,22 @@ impl Qwen3AttentionLayer {
             comm.all_reduce_async(o_out.0, bytes, c.stream)?;
         }
 
+        // Sandwich norms (Gemma): the attention output is normed before it
+        // joins the residual, as in `decode_inner.rs`.
+        if let Some(ref post_norm) = self.post_attn_out_norm {
+            ops::rms_norm(
+                ctx.gpu,
+                self.rms_norm_k,
+                o_out,
+                post_norm,
+                o_out,
+                c.n as u32,
+                c.h as u32,
+                c.eps,
+                c.stream,
+            )?;
+        }
+
         // ── Phase 7: residual + post-norm + MoE ──
         self.ms_phase_ffn(&c, o_out)?;
 

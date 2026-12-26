@@ -47,7 +47,49 @@ impl Qwen3AttentionLayer {
         // without depending on the buggy batched-MoE kernels. Fixing the
         // batched-MoE kernel is tracked separately (out of #84 scope).
         let force_seq_ffn = self.mla.is_some();
-        if n == 3 && !force_seq_ffn {
+        if let Some(post_ffn) =
+            sandwich_ffn_norm(self.post_ffn_out_norm.as_ref(), self.moe_ffn.is_some())
+        {
+            // Sandwich norms (Gemma dense): the FFN output is normed before
+            // it joins the residual. The fused K=2/K=3 kernels below read the
+            // NVFP4 weights and know no such norm; the N-token GEMM path
+            // reads the weights the single-sequence decode reads.
+            let normed2 = fwd.buffers.norm_output();
+            ops::residual_add_rms_norm(
+                fwd.gpu,
+                self.residual_add_rms_norm_k,
+                hidden,
+                o_out,
+                &self.post_attn_norm,
+                normed2,
+                residual,
+                n as u32,
+                h as u32,
+                eps,
+                stream,
+            )?;
+            self.ffn.forward_prefill(normed2, n, fwd, stream)?;
+            let ffn_out = fwd.buffers.moe_output();
+            ops::rms_norm(
+                fwd.gpu,
+                self.rms_norm_k,
+                ffn_out,
+                post_ffn,
+                ffn_out,
+                n as u32,
+                h as u32,
+                eps,
+                stream,
+            )?;
+            ops::residual_add(
+                fwd.gpu,
+                self.residual_add_k,
+                hidden,
+                ffn_out,
+                (n * h) as u32,
+                stream,
+            )?;
+        } else if n == 3 && !force_seq_ffn {
             let normed2 = fwd.buffers.norm_output();
             ops::residual_add_rms_norm(
                 fwd.gpu,
@@ -151,5 +193,31 @@ impl Qwen3AttentionLayer {
             }
         }
         Ok(())
+    }
+}
+
+/// The norm of the FFN output when this layer is a plain sandwich-norm layer
+/// (Gemma-3): one dense FFN whose output is normed before the residual add.
+/// A layer with a second MoE FFN (Gemma-4 26B) combines two outputs under
+/// that norm and is not served by this route.
+fn sandwich_ffn_norm<T>(post_ffn_out_norm: Option<T>, has_second_ffn: bool) -> Option<T> {
+    post_ffn_out_norm.filter(|_| !has_second_ffn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sandwich_ffn_norm;
+
+    /// TranslateGemma, 2026-12-26: two requests decoding together took the
+    /// fused K=2 route, which skips the norm, and produced garbage.
+    #[test]
+    fn a_layer_with_a_normed_ffn_output_takes_the_sandwich_route() {
+        assert_eq!(sandwich_ffn_norm(Some(7), false), Some(7));
+    }
+
+    #[test]
+    fn layers_without_that_norm_or_with_two_ffns_keep_their_route() {
+        assert_eq!(sandwich_ffn_norm(None::<u8>, false), None);
+        assert_eq!(sandwich_ffn_norm(Some(7), true), None);
     }
 }

@@ -31,6 +31,30 @@ impl Qwen3AttentionLayer {
             let q_out_i = qkv_buf.offset(i * per_seq_qkv);
             let k_out_i = q_out_i.offset(q_proj_bytes);
             let pos_i = meta.positions.offset(i * 4); // u32 per position
+            if let (Some(scale), true) = (self.rope_pos_scale, self.rope_linear_k.0 != 0) {
+                // Gemma-3 full-attention layers: linear-scaled positions, as
+                // in `decode/attention_forward.rs`. Without this branch a
+                // batched step rotated these layers with unscaled positions
+                // against a cache written with scaled ones.
+                ops::rope_linear(
+                    fwd.gpu,
+                    self.rope_linear_k,
+                    q_out_i,
+                    k_out_i,
+                    pos_i,
+                    1,
+                    nq,
+                    nkv,
+                    hd,
+                    self.rotary_dim_override
+                        .unwrap_or(fwd.config.rotary_dim() as u32),
+                    self.rope_theta_override
+                        .unwrap_or(fwd.config.rope_theta as f32),
+                    scale,
+                    stream,
+                )?;
+                continue;
+            }
             ops::rope(
                 fwd.gpu,
                 self.rope_k,
