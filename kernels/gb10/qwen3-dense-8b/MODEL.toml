@@ -61,7 +61,10 @@ hidden_size = 4096
 sessions = 26
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 2 is where one node's throughput stopped growing (client measurement
-# 2026-12-25, embedding with 8 passages per call). Measure again when batch
-# size or prefill change.
-concurrency = 2
+# 8 is the smallest level that reaches 90 % of the node's best throughput
+# (tests/saturation_bench.py on one node, 2026-12-25, stacked prefill on):
+# embedding 0.79 / 0.85 / 0.98 / 1.27 calls/s (8 passages per call), reranker
+# 0.60 / 0.60 / 0.64 / 0.75 calls/s at 1 / 2 / 4 / 8 at once; still growing at 8,
+# the highest level measured.
+# Measure again when batch size or prefill change.
+concurrency = 8

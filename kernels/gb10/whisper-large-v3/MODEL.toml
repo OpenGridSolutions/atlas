@@ -48,6 +48,9 @@ hidden_size = 1280
 [serving]
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 2 is where one node's throughput stopped growing (client measurement
-# 2026-12-25). Measure again when the transcription path changes.
-concurrency = 2
+# 1 is the smallest level that reaches 90 % of the node's best throughput
+# (tests/saturation_bench.py on one node, 2026-12-25, stacked prefill on):
+# 0.26 calls/s at every level from 1 to 8 (11 s of speech per call): one
+# transcription runs at a time.
+# Measure again when batch size or prefill change.
+concurrency = 1

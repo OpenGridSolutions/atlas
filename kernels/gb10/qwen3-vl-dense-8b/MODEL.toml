@@ -59,6 +59,10 @@ hidden_size = 4096
 sessions = 4
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 2 is the value set for every model without a measurement of its own
-# (2026-12-25); the measured models stopped growing at 2, Qwen4 at 4.
-concurrency = 2
+# 8 is the smallest level that reaches 90 % of the node's best throughput
+# (tests/saturation_bench.py on one node, 2026-12-25, stacked prefill on):
+# embedding 0.74 / 0.78 / 0.94 / 1.44 calls/s (8 passages per call), reranker
+# 0.58 / 0.63 / 0.65 / 0.81 calls/s at 1 / 2 / 4 / 8 at once, text only; still
+# growing at 8, the highest level measured.
+# Measure again when batch size or prefill change.
+concurrency = 8

@@ -44,6 +44,6 @@ thinking_default = false
 [serving]
 # Simultaneous requests per node the server reports to clients (model switch
 # answer, /cluster/state, /v1/models); more are queued, none refused.
-# 2 is the value set for every model without a measurement of its own
-# (2026-12-25); the measured models stopped growing at 2, Qwen4 at 4.
-concurrency = 2
+# Not measured (tests/saturation_bench.py has no image workload): one image
+# is generated at a time.
+concurrency = 1
