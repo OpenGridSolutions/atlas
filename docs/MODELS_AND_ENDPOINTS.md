@@ -213,10 +213,10 @@ Anfragen der Client gleichzeitig an das jetzt geladene Modell schicken soll:
 `concurrency_per_node` (aus `[serving] concurrency` der `MODEL.toml`) mal
 Anzahl der Nodes, die das Modell bedienen. Derselbe Wert steht in
 `GET /cluster/state` und, je Modell und Node, in `GET /v1/models`
-(`atlas.concurrency_per_node`). Eingetragen ist die Stufe, ab der der
-Durchsatz eines Nodes nicht mehr wächst: 4 für Qwen4, 2 für alle anderen
-Modelle (gemessen am 2026-12-25 für Qwen4, Chandra, Whisper und
-Text-Embedding). Der Wert ist eine Empfehlung: Mehr Anfragen warten in der
+(`atlas.concurrency_per_node`). Eingetragen ist die kleinste Stufe, die
+90 % des besten Durchsatzes eines Nodes erreicht (`tests/saturation_bench.py`,
+2026-12-25): Embedding und Reranker 8, Qwen4, VL-30B und Flash-Next 4,
+Chandra 2, das 80B, Whisper und TranslateGemma 1. Der Wert ist eine Empfehlung: Mehr Anfragen warten in der
 Schlange und verlängern nur die Antwortzeit und einen Modellwechsel. Eine Priorisierung einzelner Anfragen gibt
 es nicht (`X-Priority` wird ignoriert).
 
