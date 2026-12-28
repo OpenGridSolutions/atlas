@@ -158,7 +158,7 @@ impl SwapCtl {
         // drain the write queue bounded by persist_timeout before the
         // teardown invalidates nothing — the store outlives the model, but
         // the payload exports must reach disk before we stop pumping.
-        crate::kv_tier::with_active(|t| {
+        crate::kv_tier::with_scheduler(|t| {
             let queued_gib = t.stats().1 as f64 / (1u64 << 30) as f64;
             let t0 = Instant::now();
             t.flush();

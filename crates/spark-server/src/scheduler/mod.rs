@@ -255,9 +255,35 @@ fn new_mtp_gate(use_mtp: bool, num_drafts: usize) -> Option<mtp_gate::MtpGate> {
     None
 }
 
+/// Which model of the process a scheduler serves. What exists once per
+/// process — the NVMe tier the handlers see, the spill directory (wiped at
+/// start) — belongs to the main model's scheduler; a sidecar's scheduler
+/// gets its own or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerRole {
+    Main,
+    Sidecar,
+}
+
+impl SchedulerRole {
+    pub fn is_main(self) -> bool {
+        self == Self::Main
+    }
+
+    /// Directory of this scheduler's spill files. `KvSpillManager::new`
+    /// deletes what it finds there, so two schedulers never share one.
+    pub fn spill_dir(self) -> &'static str {
+        match self {
+            Self::Main => "/tmp/atlas-swap",
+            Self::Sidecar => "/tmp/atlas-swap-sidecar",
+        }
+    }
+}
+
 /// Run the scheduler loop on the current thread.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    role: SchedulerRole,
     model: Box<dyn Model>,
     request_rx: tokio::sync::mpsc::Receiver<InferenceRequest>,
     handle: SchedulerHandle,
@@ -287,7 +313,7 @@ pub fn run(
         .map(|p| p.total_blocks * (growth_reserve_pct.min(90) as usize) / 100)
         .unwrap_or(0);
     // NVMe tier for the boot model; re-installed per hot-swap load.
-    crate::kv_tier::set_active(kv_tier);
+    crate::kv_tier::bind_scheduler(kv_tier, role.is_main());
     // Per-model scheduler state — every binding here is REBOUND when a
     // hot-swap load installs a different model (see the swap arm below).
     let SchedulerModelParams {
@@ -371,9 +397,9 @@ pub fn run(
     let mut swapped: Vec<SwappedSeq> = Vec::new();
     let mut spill_manager: Option<KvSpillManager> = if swap_space_gb > 0 {
         let max_bytes = swap_space_gb as u64 * 1024 * 1024 * 1024;
-        match KvSpillManager::new(PathBuf::from("/tmp/atlas-swap"), max_bytes) {
+        match KvSpillManager::new(PathBuf::from(role.spill_dir()), max_bytes) {
             Ok(mgr) => {
-                tracing::info!("Swap space: {swap_space_gb} GB at /tmp/atlas-swap/");
+                tracing::info!("Swap space: {swap_space_gb} GB at {}/", role.spill_dir());
                 Some(mgr)
             }
             Err(e) => {
@@ -440,7 +466,7 @@ pub fn run(
             ) {
                 Some(outcome) => {
                     model = outcome.model;
-                    crate::kv_tier::set_active(outcome.kv_tier);
+                    crate::kv_tier::bind_scheduler(outcome.kv_tier, role.is_main());
                     // Install the (possibly different) model's scheduler
                     // params — tokenizer-derived token ids, EOS set,
                     // grammar engine, thinking budget (Task 6 Phase 1.3).
@@ -484,7 +510,7 @@ pub fn run(
 
         // NVMe tier: re-offer writes the bounded queue rejected (cheap
         // no-op when the retry buffer is empty).
-        crate::kv_tier::with_active(|t| t.pump_retries());
+        crate::kv_tier::with_scheduler(|t| t.pump_retries());
 
         // ── NVMe-restore completions: import + release into admission ──
         while let Ok(mut st) = staged_rx.try_recv() {
@@ -556,7 +582,7 @@ pub fn run(
         let staging_open = staging_in_flight < MAX_STAGING
             && staging_backoff_until.is_none_or(|t| Instant::now() >= t);
         if staging_open {
-            crate::kv_tier::with_active(|tier| {
+            crate::kv_tier::with_scheduler(|tier| {
                 let min_tokens = tier.restore_min_tokens.max(1);
                 let mut i = 0;
                 while i < new_reqs.len() && staging_in_flight < MAX_STAGING {
@@ -1098,7 +1124,16 @@ pub fn run(
 
 #[cfg(test)]
 mod vitals_tests {
-    use super::SchedulerHandle;
+    use super::{SchedulerHandle, SchedulerRole};
+
+    #[test]
+    fn two_schedulers_never_share_a_spill_directory() {
+        assert_ne!(
+            SchedulerRole::Main.spill_dir(),
+            SchedulerRole::Sidecar.spill_dir()
+        );
+        assert!(SchedulerRole::Main.is_main() && !SchedulerRole::Sidecar.is_main());
+    }
 
     #[test]
     fn every_scheduler_has_its_own_load_and_liveness() {

@@ -434,20 +434,40 @@ impl KvTier {
     }
 }
 
-// ── Scheduler-thread active tier (installed at start + every hot-swap) ──
+// ── The tier of the main model, and the tier of a scheduler thread ──
+//
+// Two views of "the tier". Handlers (session state, compaction index,
+// telemetry) ask for the MAIN model's tier: one per process. A scheduler
+// asks for the tier of the model IT serves: one per scheduler thread. For
+// the main scheduler both are the same tier; a sidecar's scheduler has none
+// and must neither see nor replace the main model's.
 
 static ACTIVE: Mutex<Option<Arc<KvTier>>> = Mutex::new(None);
 
-/// Install the tier for the currently loaded model (None = tier off or
-/// model without a store).
-pub fn set_active(tier: Option<Arc<KvTier>>) {
-    *ACTIVE.lock().expect("kv-tier active lock") = tier;
+thread_local! {
+    static OF_THIS_SCHEDULER: std::cell::RefCell<Option<Arc<KvTier>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` with the active tier, if any.
+/// Called by a scheduler for the model it serves, at start and after every
+/// swap (`None` = tier off or model without a store). The main scheduler
+/// (`main_model`) also makes it the tier the handlers see.
+pub fn bind_scheduler(tier: Option<Arc<KvTier>>, main_model: bool) {
+    if main_model {
+        *ACTIVE.lock().expect("kv-tier active lock") = tier.clone();
+    }
+    OF_THIS_SCHEDULER.with(|t| *t.borrow_mut() = tier);
+}
+
+/// Run `f` with the main model's tier, if any (handlers).
 pub fn with_active<R>(f: impl FnOnce(&KvTier) -> R) -> Option<R> {
     let guard = ACTIVE.lock().expect("kv-tier active lock");
     guard.as_ref().map(|t| f(t))
+}
+
+/// Run `f` with the tier of the calling scheduler thread, if any.
+pub fn with_scheduler<R>(f: impl FnOnce(&KvTier) -> R) -> Option<R> {
+    OF_THIS_SCHEDULER.with(|t| t.borrow().as_ref().map(|t| f(t)))
 }
 
 #[cfg(test)]

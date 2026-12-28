@@ -1216,6 +1216,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     let scheduler_model_ready = model_ready.clone();
     std::thread::spawn(move || {
         scheduler::run(
+            scheduler::SchedulerRole::Main,
             scheduler_model,
             request_rx,
             scheduler_run_handle,

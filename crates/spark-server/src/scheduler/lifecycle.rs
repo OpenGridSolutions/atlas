@@ -109,7 +109,7 @@ pub fn finish_sequence_with_reason(
     // NVMe tier (NVM-1, DRN-6): persist this sequence's blocks while they
     // are still HBM-resident. Runs for normal finishes AND the hot-swap
     // "model_swap" abort — DRN-2's generated-token chain included.
-    crate::kv_tier::with_active(|t| t.persist_sequence(model, &mut a.seq));
+    crate::kv_tier::with_scheduler(|t| t.persist_sequence(model, &mut a.seq));
     if let Err(e) = model.free_sequence(&mut a.seq) {
         tracing::error!("free_sequence: {e:#}");
     }

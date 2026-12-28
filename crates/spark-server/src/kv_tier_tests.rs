@@ -220,3 +220,28 @@ fn flush_persists_the_index_for_a_restart() {
     assert_eq!(reopened.probe_restore(&[key(1), key(2), key(3), key(4)]), 3);
     assert_eq!(reopened.stats().0.entries, 3);
 }
+
+/// A sidecar's scheduler binds no tier and must leave the main model's in
+/// place: handlers keep seeing it, the sidecar's thread sees none.
+#[test]
+fn a_sidecar_scheduler_neither_sees_nor_replaces_the_main_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = open(dir.path(), 1 << 20);
+    let main_thread = std::thread::spawn(move || {
+        super::bind_scheduler(Some(main), true);
+        super::with_scheduler(|_| ()).is_some()
+    });
+    assert!(main_thread.join().unwrap());
+    let sidecar_thread = std::thread::spawn(|| {
+        super::bind_scheduler(None, false);
+        (
+            super::with_scheduler(|_| ()).is_some(),
+            super::with_active(|_| ()).is_some(),
+        )
+    });
+    assert_eq!(sidecar_thread.join().unwrap(), (false, true));
+    // Leave no tier behind for other tests of this process.
+    std::thread::spawn(|| super::bind_scheduler(None, true))
+        .join()
+        .unwrap();
+}
