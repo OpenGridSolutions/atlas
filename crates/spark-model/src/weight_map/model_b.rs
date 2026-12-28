@@ -42,6 +42,7 @@ impl ModelWeights {
                 absmax_k: spark_runtime::gpu::KernelHandle(0),
                 quantize_k: spark_runtime::gpu::KernelHandle(0),
                 stream: 0,
+                bf16_source: crate::weight_map::Bf16Source::Free,
             };
             let moe = load_moe(
                 store,

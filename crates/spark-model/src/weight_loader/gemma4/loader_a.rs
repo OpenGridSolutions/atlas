@@ -36,6 +36,7 @@ pub(super) fn load_layers_impl(
         absmax_k,
         quantize_k,
         stream,
+        bf16_source: crate::weight_map::Bf16Source::Free,
     };
     let h = config.hidden_size;
 

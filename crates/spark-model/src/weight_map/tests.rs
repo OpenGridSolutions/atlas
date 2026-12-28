@@ -73,3 +73,14 @@ fn test_weight_name_patterns() {
         "model.layers.3.mlp.experts.42.gate_proj.weight"
     );
 }
+
+/// The loader decides what happens to a raw BF16 weight once it is
+/// quantized. A loader that installs the same tensor for its GEMM path must
+/// keep it: outside the weights arena the free is real (2026-12-28, the
+/// embedding sidecar computed on freed memory).
+#[test]
+fn a_bf16_source_is_freed_only_when_the_loader_says_so() {
+    use super::Bf16Source;
+    assert!(Bf16Source::Free.free_after_quantizing());
+    assert!(!Bf16Source::Keep.free_after_quantizing());
+}

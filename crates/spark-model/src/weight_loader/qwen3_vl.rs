@@ -52,6 +52,7 @@ impl ModelWeightLoader for Qwen3VLWeightLoader {
             absmax_k,
             quantize_k,
             stream,
+            bf16_source: crate::weight_map::Bf16Source::Free,
         };
         let h = config.hidden_size;
 

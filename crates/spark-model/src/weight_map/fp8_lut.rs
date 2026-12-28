@@ -335,6 +335,7 @@ pub(crate) fn load_dense_ffn(
                 absmax_k,
                 quantize_k,
                 stream,
+                bf16_source: crate::weight_map::Bf16Source::Free,
             };
             let gate = quantized_any(
                 store,

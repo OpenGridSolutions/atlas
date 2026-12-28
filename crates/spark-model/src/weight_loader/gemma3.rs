@@ -83,6 +83,7 @@ impl super::ModelWeightLoader for Gemma3WeightLoader {
             absmax_k,
             quantize_k,
             stream,
+            bf16_source: crate::weight_map::Bf16Source::Keep,
         };
         let h = config.hidden_size;
         let q_out = config.num_attention_heads * config.head_dim;

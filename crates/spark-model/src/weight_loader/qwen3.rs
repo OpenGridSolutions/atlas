@@ -56,6 +56,7 @@ impl ModelWeightLoader for Qwen3WeightLoader {
             absmax_k,
             quantize_k,
             stream,
+            bf16_source: crate::weight_map::Bf16Source::Free,
         };
 
         // Detect weight format variant (Standard NVFP4, CompressedTensors, or FP8 block-scaled).

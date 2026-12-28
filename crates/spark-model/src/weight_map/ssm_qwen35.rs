@@ -112,6 +112,7 @@ pub(crate) fn load_moe_qwen35(
         absmax_k,
         quantize_k,
         stream,
+        bf16_source: crate::weight_map::Bf16Source::Free,
     };
 
     // Qwen3.6-35B-A3B BF16 release ships a FUSED MoE layout: one

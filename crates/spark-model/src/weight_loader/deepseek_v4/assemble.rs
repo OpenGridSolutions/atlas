@@ -140,6 +140,7 @@ pub fn assemble_layer(
         absmax_k: gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?,
         quantize_k: gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4")?,
         stream: gpu.default_stream(),
+        bf16_source: crate::weight_map::Bf16Source::Free,
     };
 
     // ── MoE FFN ──

@@ -211,6 +211,29 @@ pub(crate) struct QuantizeCtx {
     pub absmax_k: spark_runtime::gpu::KernelHandle,
     pub quantize_k: spark_runtime::gpu::KernelHandle,
     pub stream: u64,
+    /// What happens to a raw BF16 weight after it was quantized.
+    pub bf16_source: Bf16Source,
+}
+
+/// A loader that quantizes a raw BF16 weight says whether it still needs
+/// the BF16 tensor afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bf16Source {
+    /// The NVFP4 copy is all that is used: free the BF16 tensor (a 35B BF16
+    /// MoE would otherwise hold both, ~109 GB before the KV pool).
+    Free,
+    /// The loader installs the same BF16 tensor for its GEMM path
+    /// (`DenseFfnLayer::set_bf16_weights`): it must stay. Freeing it was
+    /// only harmless inside the weights arena, where a free is a no-op; a
+    /// model loaded outside it (a sidecar) computed on freed memory
+    /// (CUDA error 700, 2026-12-28).
+    Keep,
+}
+
+impl Bf16Source {
+    pub(crate) fn free_after_quantizing(self) -> bool {
+        self == Self::Free
+    }
 }
 
 /// Load a quantized weight, dispatching by variant. Handles all three on-disk formats
@@ -273,7 +296,10 @@ pub(crate) fn quantized_any(
             // `quantized_any`) holds BOTH the ~60GB BF16 experts AND the ~22GB
             // NVFP4 copies → ~109GB pre-KV, no room for KV. Safe + mirrors
             // `quantized_from_fp8` which frees its BF16 intermediate the same way.
-            gpu.free(w.ptr)?;
+            // Not when the loader keeps using the BF16 tensor (`Bf16Source`).
+            if qctx.bf16_source.free_after_quantizing() {
+                gpu.free(w.ptr)?;
+            }
             Ok(q)
         }
     }

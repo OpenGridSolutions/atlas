@@ -86,6 +86,7 @@ impl super::ModelWeightLoader for Qwen3DenseWeightLoader {
             absmax_k,
             quantize_k,
             stream,
+            bf16_source: crate::weight_map::Bf16Source::Keep,
         };
         let h = config.hidden_size;
         // Homogeneous geometry: attention dims come straight from config
