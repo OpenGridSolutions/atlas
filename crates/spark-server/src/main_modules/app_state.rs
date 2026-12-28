@@ -81,6 +81,8 @@ pub struct AppState {
     /// runtime during a swap.
     pub runtime: Arc<arc_swap::ArcSwap<ModelRuntime>>,
     pub request_tx: mpsc::Sender<InferenceRequest>,
+    /// Handle of the scheduler behind `request_tx` (its load and liveness).
+    pub scheduler: crate::scheduler::SchedulerHandle,
     /// Optional vLLM-style image area cap applied before vision patching.
     pub vision_max_pixels: Option<usize>,
     /// Max output tokens for tool-calling requests (CLI --tool-max-tokens);

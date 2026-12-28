@@ -129,7 +129,7 @@ pub fn build_state_json(state: &AppState) -> serde_json::Value {
         "capacity_profile": capacity_profile(state.max_seq_len()),
         "kv_pool": pool,
         "batch": {
-            "scheduler_load": crate::scheduler::scheduler_load(),
+            "scheduler_load": state.scheduler.vitals().load(),
             "prefill_stacked": prefill_stacked_json(),
         },
         "node": state.node_name,
@@ -142,7 +142,7 @@ pub fn build_state_json(state: &AppState) -> serde_json::Value {
         "host_memory": meminfo,
         "observe": {
             "dropped_events": crate::observe::dropped(),
-            "secs_since_scheduler_step": crate::scheduler::secs_since_last_step(),
+            "secs_since_scheduler_step": state.scheduler.vitals().secs_since_last_step(),
         },
     })
 }

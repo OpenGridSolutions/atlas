@@ -208,8 +208,8 @@ pub fn spawn(state: Arc<AppState>, cfg: DetectorConfig) {
                 nvme_rejections(),
             ]);
             let sample = Sample {
-                secs_since_last_step: crate::scheduler::secs_since_last_step(),
-                scheduler_load: crate::scheduler::scheduler_load(),
+                secs_since_last_step: state.scheduler.vitals().secs_since_last_step(),
+                scheduler_load: state.scheduler.vitals().load(),
                 swapping_for_secs: swapping_since
                     .map(|t| now.duration_since(t).as_secs_f64())
                     .unwrap_or(0.0),

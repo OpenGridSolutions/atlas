@@ -1288,6 +1288,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         // stores a new ModelRuntime into the same cell.
         runtime: runtime_cell,
         request_tx,
+        scheduler: scheduler_handle.clone(),
         vision_max_pixels,
         tool_max_tokens: args.tool_max_tokens,
         boot_card,

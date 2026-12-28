@@ -104,33 +104,44 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
-/// Live scheduler occupancy (active + in-progress prefills), published
-/// once per loop iteration for the arena dispatcher's N_active term
-/// (BAT-11). Process-global like the kv_stats counters.
-static SCHED_LOAD: AtomicUsize = AtomicUsize::new(0);
-
-pub fn scheduler_load() -> usize {
-    SCHED_LOAD.load(AtomicOrdering::Relaxed)
+/// What one scheduler loop reports about itself: its load (active and
+/// prefilling sequences, for the admission estimate) and when it last
+/// iterated (for the stall detector). One per scheduler — as process
+/// globals a busy second scheduler hid a stalled first one.
+#[derive(Default)]
+pub struct SchedulerVitals {
+    load: AtomicUsize,
+    /// Milliseconds since process start of the last iteration; 0: none yet.
+    last_step_ms: std::sync::atomic::AtomicU64,
 }
 
-/// Liveness of the scheduler thread for the stall detector (PR C):
-/// milliseconds since process start of the last loop iteration.
-static SCHED_LAST_STEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-fn note_step() {
-    let start = *PROCESS_START.get_or_init(Instant::now);
-    SCHED_LAST_STEP_MS.store(start.elapsed().as_millis() as u64, AtomicOrdering::Relaxed);
+fn ms_since_process_start() -> u64 {
+    PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
-/// Seconds since the scheduler loop last iterated (0 before the first).
-pub fn secs_since_last_step() -> f64 {
-    let start = *PROCESS_START.get_or_init(Instant::now);
-    let last = SCHED_LAST_STEP_MS.load(AtomicOrdering::Relaxed);
-    if last == 0 {
-        return 0.0;
+impl SchedulerVitals {
+    fn note_step(&self, load: usize) {
+        self.load.store(load, AtomicOrdering::Relaxed);
+        self.last_step_ms
+            .store(ms_since_process_start().max(1), AtomicOrdering::Relaxed);
     }
-    (start.elapsed().as_millis() as u64).saturating_sub(last) as f64 / 1000.0
+
+    pub fn load(&self) -> usize {
+        self.load.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Seconds since the loop last iterated (0 before the first).
+    pub fn secs_since_last_step(&self) -> f64 {
+        match self.last_step_ms.load(AtomicOrdering::Relaxed) {
+            0 => 0.0,
+            last => ms_since_process_start().saturating_sub(last) as f64 / 1000.0,
+        }
+    }
 }
 
 use crate::api::{GrammarSpec, InferenceRequest, InferenceResponse, StreamEvent};
@@ -181,6 +192,7 @@ pub type ModelReloader = Box<dyn Fn(Option<&str>) -> Result<SwapOutcome> + Send 
 #[derive(Clone)]
 pub struct SchedulerHandle {
     shared: Arc<(Mutex<PendingQueue>, Condvar)>,
+    vitals: Arc<SchedulerVitals>,
 }
 
 impl Default for SchedulerHandle {
@@ -200,7 +212,13 @@ impl SchedulerHandle {
                 }),
                 Condvar::new(),
             )),
+            vitals: Arc::new(SchedulerVitals::default()),
         }
+    }
+
+    /// Load and liveness of the loop this handle belongs to.
+    pub fn vitals(&self) -> &SchedulerVitals {
+        &self.vitals
     }
 
     pub fn push_control(&self, msg: ControlMsg) {
@@ -322,6 +340,7 @@ pub fn run(
         tracing::info!("ATLAS_HOLO_ALWAYS_MIXED=on: fused mixed step always-on (slice-budget)");
     }
 
+    let vitals = Arc::clone(&handle.vitals);
     // Shared queue lives in the handle so admin endpoints can push
     // hot-swap control commands and wake this loop.
     let pending = Arc::clone(&handle.shared);
@@ -835,13 +854,11 @@ pub fn run(
                     think_start_token,
                 );
                 if !active.is_empty() {
-                    note_step();
-                    SCHED_LOAD.store(active.len() + prefilling.len(), AtomicOrdering::Relaxed);
+                    vitals.note_step(active.len() + prefilling.len());
                     continue;
                 }
             }
-            note_step();
-            SCHED_LOAD.store(prefilling.len(), AtomicOrdering::Relaxed);
+            vitals.note_step(prefilling.len());
             // ATLAS_MEM_DEBUG: a prefill error can end the last live request
             // here (before the end-of-loop check is reached via `continue`).
             if prefilling.is_empty() && swapped.is_empty() {
@@ -1034,8 +1051,7 @@ pub fn run(
             );
         }
 
-        note_step();
-        SCHED_LOAD.store(active.len() + prefilling.len(), AtomicOrdering::Relaxed);
+        vitals.note_step(active.len() + prefilling.len());
 
         // ATLAS_MEM_DEBUG: idle invariant — zero live sequences after this
         // step's retirement. Logs once per busy→idle transition; the next
@@ -1078,4 +1094,23 @@ pub fn run(
     // Shutdown applies to every slot the worker has; seq_id is ignored.
     let _ = model.ep_broadcast_cmd_for_seq(0, 0xFFFFFFFF);
     tracing::info!("Scheduler stopped");
+}
+
+#[cfg(test)]
+mod vitals_tests {
+    use super::SchedulerHandle;
+
+    #[test]
+    fn every_scheduler_has_its_own_load_and_liveness() {
+        let (main, sidecar) = (SchedulerHandle::new(), SchedulerHandle::new());
+        assert_eq!(main.vitals().secs_since_last_step(), 0.0, "no step yet");
+        sidecar.vitals().note_step(3);
+        assert_eq!(sidecar.vitals().load(), 3);
+        assert_eq!(main.vitals().load(), 0);
+        // A stepping sidecar must not make a main scheduler that never
+        // stepped look alive.
+        assert_eq!(main.vitals().secs_since_last_step(), 0.0);
+        // A clone is the same scheduler.
+        assert_eq!(sidecar.clone().vitals().load(), 3);
+    }
 }

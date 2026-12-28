@@ -97,7 +97,7 @@ pub enum Refusal {
 /// the ledger fills under its lock).
 pub fn snapshot_for(state: &AppState, model_id: &str) -> Snapshot {
     let max_batch = state.serve_args.max_batch_size.max(1);
-    let n_active = crate::scheduler::scheduler_load();
+    let n_active = state.scheduler.vitals().load();
     // A model that is not loaded is refused by the gate (409), so there
     // is no swap wait and no queue in front of the scheduler to add.
     let target_resident = match &state.hotswap {
