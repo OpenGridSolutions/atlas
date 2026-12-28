@@ -82,7 +82,7 @@ pub fn fp8_gemm_act_weight_t_rowwise(
         )?;
         let mut pref: cublasLtMatmulPreference_t = std::ptr::null_mut();
         chk(cublasLtMatmulPreferenceCreate(&mut pref), "PrefCreate")?;
-        let ws_size = ctx.ws_size;
+        let ws_size = super::WORKSPACE_BYTES;
         chk(
             cublasLtMatmulPreferenceSetAttribute(
                 pref,
@@ -128,8 +128,8 @@ pub fn fp8_gemm_act_weight_t_rowwise(
             out as *mut c_void,
             ld_,
             result.as_ptr() as *const c_void,
-            ctx.workspace as *mut c_void,
-            ctx.ws_size,
+            super::workspace_for(stream)? as *mut c_void,
+            super::WORKSPACE_BYTES,
             stream as *mut c_void,
         );
         cublasLtMatmulPreferenceDestroy(pref);
@@ -219,7 +219,7 @@ pub fn fp8_gemm_act_weight_t_blkscaled(
         )?;
         let mut pref: cublasLtMatmulPreference_t = std::ptr::null_mut();
         chk(cublasLtMatmulPreferenceCreate(&mut pref), "PrefCreate")?;
-        let ws_size = ctx.ws_size;
+        let ws_size = super::WORKSPACE_BYTES;
         chk(
             cublasLtMatmulPreferenceSetAttribute(
                 pref,
@@ -265,8 +265,8 @@ pub fn fp8_gemm_act_weight_t_blkscaled(
             out as *mut c_void,
             ld_,
             result.as_ptr() as *const c_void,
-            ctx.workspace as *mut c_void,
-            ctx.ws_size,
+            super::workspace_for(stream)? as *mut c_void,
+            super::WORKSPACE_BYTES,
             stream as *mut c_void,
         );
         cublasLtMatmulPreferenceDestroy(pref);

@@ -38,6 +38,7 @@ pub mod kv_stats;
 pub mod meminfo;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
+pub mod per_stream;
 pub mod prefix_cache;
 pub mod radix_tree;
 pub mod row_table;

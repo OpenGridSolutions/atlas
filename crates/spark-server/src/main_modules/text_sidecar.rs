@@ -34,6 +34,8 @@ use crate::main_modules::{AppState, serve_phases};
 pub const SIDECAR_MAX_TOKENS: usize = 8192;
 /// Fixed KV pool per sidecar.
 const SIDECAR_KV_POOL_BYTES: usize = 1 << 30;
+/// Owner of the sidecars' device allocations in the sidecar ledger.
+const ALLOC_OWNER: &str = "text-sidecar";
 /// Working margin per sidecar for activations/workspaces (reserve math).
 const SIDECAR_WORKING_BYTES: usize = 1 << 30;
 
@@ -214,9 +216,11 @@ fn load_sidecar(
     checkpoint_bytes: u64,
 ) -> Result<Arc<TextSidecar>> {
     let t0 = std::time::Instant::now();
-    // Keep the sidecar's allocations out of a concurrent hot-swap build's
-    // watermark set (they would be freed at its unload).
-    let _untracked = spark_runtime::cuda_backend::UntrackedAllocs::enter();
+    // The sidecar's allocations belong to the sidecar: out of a hot-swap
+    // build's watermark set (they would be freed at the main model's
+    // unload). The worker thread below is in the same scope for its life —
+    // a model allocates while it serves, too.
+    let _owned = spark_runtime::cuda_backend::SidecarAllocs::enter(ALLOC_OWNER);
 
     // Memory preflight (no swap — pinned pages): weights + pool + margin.
     let need = checkpoint_bytes as usize + SIDECAR_KV_POOL_BYTES + SIDECAR_WORKING_BYTES;
@@ -247,8 +251,11 @@ fn load_sidecar(
     config.decode_graphs_multiseq = ptx_set.decode_graphs_multiseq.unwrap_or(false);
 
     let key = serve_phases::target_key(&ptx_set.target);
-    let backend =
+    let mut backend =
         spark_runtime::cuda_backend::AtlasCudaBackend::new_for_target(&key, &ptx_set.modules)?;
+    // Its own stream: on the shared one its kernels would be recorded into
+    // the decode graphs the main model captures there.
+    backend.use_private_stream()?;
     let gpu: &dyn spark_runtime::gpu::GpuBackend = &backend;
     gpu.bind_to_thread()?;
 
@@ -303,6 +310,7 @@ fn load_sidecar(
     std::thread::Builder::new()
         .name(format!("atlas-sidecar-{}", worker_id.replace('/', "_")))
         .spawn(move || {
+            let _owned = spark_runtime::cuda_backend::SidecarAllocs::enter(ALLOC_OWNER);
             if let Err(e) = model.bind_gpu_to_thread() {
                 tracing::error!("text-sidecar '{worker_id}': bind failed: {e:#}");
                 return;

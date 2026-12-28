@@ -109,11 +109,12 @@ unsafe extern "C" {
 
 struct Ctx {
     handle: cublasLtHandle_t,
-    workspace: u64,
-    ws_size: usize,
 }
-// cuBLASLt handle + device workspace are process-global; matmul is invoked
-// serially from the single-threaded scheduler forward.
+// The cuBLASLt handle is process-global (the library allows calls from
+// several threads on one handle). The device workspace is not: a matmul
+// uses it asynchronously on the caller's stream, so every stream has its
+// own (`workspace_for`) — a sidecar computing on its stream next to the
+// scheduler would otherwise overwrite the scheduler's scratch.
 unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
@@ -128,19 +129,27 @@ fn ctx() -> Result<&'static Ctx> {
     if st != 0 {
         bail!("cublasLtCreate failed: {st}");
     }
-    let ws_size = 64 * 1024 * 1024;
-    let mut ws: u64 = 0;
-    let st = unsafe { cuMemAlloc_v2(&mut ws, ws_size) };
-    if st != 0 {
-        bail!("cuMemAlloc cuBLASLt workspace failed: {st}");
-    }
-    crate::cuda_backend::record_process_alloc(ws, ws_size);
-    let _ = CTX.set(Ctx {
-        handle,
-        workspace: ws,
-        ws_size,
-    });
+    let _ = CTX.set(Ctx { handle });
     Ok(CTX.get().unwrap())
+}
+
+/// Bytes of one stream's workspace.
+const WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
+
+static WORKSPACES: crate::per_stream::PerStream<u64> = crate::per_stream::PerStream::new();
+
+/// The workspace of `stream`, allocated the first time the stream runs a
+/// matmul and kept for the life of the process.
+fn workspace_for(stream: u64) -> Result<u64> {
+    WORKSPACES.get_or_try_init(stream, || {
+        let mut ws: u64 = 0;
+        let st = unsafe { cuMemAlloc_v2(&mut ws, WORKSPACE_BYTES) };
+        if st != 0 {
+            bail!("cuMemAlloc cuBLASLt workspace failed: {st}");
+        }
+        crate::cuda_backend::record_process_alloc(ws, WORKSPACE_BYTES);
+        Ok(ws)
+    })
 }
 
 fn chk(status: i32, what: &str) -> Result<()> {
@@ -162,7 +171,7 @@ pub fn bf16_gemm_act_weight_t(
     k: u32,
     stream: u64,
 ) -> Result<()> {
-    let ctx = ctx()?;
+    let workspace = workspace_for(stream)?;
     bf16_gemm_act_weight_t_ws(
         act,
         weight,
@@ -171,13 +180,12 @@ pub fn bf16_gemm_act_weight_t(
         n,
         k,
         stream,
-        ctx.workspace,
-        ctx.ws_size,
+        workspace,
+        WORKSPACE_BYTES,
     )
 }
 
-/// [`bf16_gemm_act_weight_t`] with a caller-owned workspace. The shared
-/// workspace is only safe for callers serialized on one stream; a sidecar
+/// [`bf16_gemm_act_weight_t`] with a caller-owned workspace; a sidecar
 /// running next to the scheduler on its own thread brings its own.
 #[allow(clippy::too_many_arguments)]
 pub fn bf16_gemm_act_weight_t_ws(
