@@ -14,6 +14,7 @@ use atlas_core::registry::AtlasRegistry;
 mod alloc_tracker;
 mod gpu_impl;
 mod sidecar_ledger;
+mod sidecar_stream;
 pub use alloc_tracker::alloc_stats;
 pub(crate) use alloc_tracker::record_process_alloc;
 use alloc_tracker::{tracker_drain, tracker_record, tracker_set_recording, tracker_unrecord};

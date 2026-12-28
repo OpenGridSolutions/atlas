@@ -41,11 +41,26 @@ pub fn set_text_sidecar_reserve_bytes(bytes: usize) {
     TEXT_SIDECAR_RESERVE_BYTES.store(bytes, Ordering::Relaxed);
 }
 
+/// What a main model that is switched in WITH sidecars keeps free for the
+/// one sidecar that may be loaded next to it (docs/design/sidecar-models.md):
+/// the largest reserve its MODEL.toml allows. 0 without sidecars.
+static SIDECAR_MODE_RESERVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Set before the main model is built; its KV pool is sized smaller by it.
+pub fn set_sidecar_mode_reserve_bytes(bytes: usize) {
+    SIDECAR_MODE_RESERVE_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+pub fn sidecar_mode_reserve_bytes() -> usize {
+    SIDECAR_MODE_RESERVE_BYTES.load(Ordering::Relaxed)
+}
+
 /// Sidecar reserve the KV budget must subtract: the small embed/rerank
-/// sidecars (MEM-6). Whisper and the image pipeline need none — they are
-/// never in memory beside the arena model.
+/// sidecars (MEM-6) and the reserve of the sidecar mode. A model that is
+/// loaded as the only one (Whisper, the image pipeline) needs none.
 pub fn sidecar_pending_reserve_bytes() -> usize {
     TEXT_SIDECAR_RESERVE_BYTES.load(Ordering::Relaxed)
+        + SIDECAR_MODE_RESERVE_BYTES.load(Ordering::Relaxed)
 }
 
 /// Where the process's live device allocations stand, in bytes. Sidecar

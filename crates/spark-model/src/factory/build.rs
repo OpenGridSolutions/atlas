@@ -342,21 +342,28 @@ pub fn build_model(
         gpu_memory_utilization,
         inference_reserve,
         kv_pool_override: kv_pool_bytes_override,
-        sidecar_reserve: spark_runtime::gpu::sidecar_pending_reserve_bytes(),
+        // The reserve is what a MAIN model keeps free for a sidecar. A
+        // sidecar's own build (the one that does not report to kv_stats)
+        // is the model the reserve is for and keeps nothing free.
+        sidecar_reserve: if spark_runtime::kv_stats::reporting() {
+            spark_runtime::gpu::sidecar_pending_reserve_bytes()
+        } else {
+            0
+        },
         pinnable_free: spark_runtime::meminfo::read().map(|m| m.mem_available),
     };
     let budget = super::kv_budget::compute(&budget_inputs);
     if budget.sidecar_reserved < budget_inputs.sidecar_reserve {
         tracing::warn!(
-            "KV budget: only {:.1} of {:.1} GB could be kept free for the configured sidecar \
-             (image pipeline) without starving this model's KV pool — image requests are \
-             refused with 503 while that memory is missing",
+            "KV budget: only {:.1} of {:.1} GB could be kept free for a sidecar \
+             without starving this model's KV pool — a sidecar that needs more will \
+             not load",
             gib(budget.sidecar_reserved),
             gib(budget_inputs.sidecar_reserve),
         );
     } else if budget.sidecar_reserved > 0 {
         tracing::info!(
-            "KV budget: {:.1} GB kept free for the configured sidecar (image pipeline)",
+            "KV budget: {:.1} GB kept free for a sidecar",
             gib(budget.sidecar_reserved),
         );
     }
