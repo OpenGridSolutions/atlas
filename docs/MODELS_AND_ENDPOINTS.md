@@ -220,6 +220,44 @@ Chandra 2, das 80B, Whisper und TranslateGemma 1. Der Wert ist eine Empfehlung: 
 Schlange und verlängern nur die Antwortzeit und einen Modellwechsel. Eine Priorisierung einzelner Anfragen gibt
 es nicht (`X-Priority` wird ignoriert).
 
+**Sidecars.** Neben einem Hauptmodell kann genau EIN kleineres Modell
+zusätzlich im Speicher liegen. Das muss beim Einwechseln des Hauptmodells
+bewusst verlangt werden; ohne die Angabe läuft das Hauptmodell allein und
+hat seinen ganzen KV-Speicher. Beschreibung:
+[`design/sidecar-models.md`](design/sidecar-models.md).
+
+| Aufruf an `POST /admin/models/switch` | Ergebnis |
+|---|---|
+| `{"model": "<Hauptmodell>", "sidecars": true}` | Hauptmodell mit Sidecar-Betrieb, noch kein Sidecar geladen |
+| `{"model": "<Hauptmodell>"}` | Hauptmodell allein; ein geladenes Sidecar wird entladen |
+| `{"model": "<Sidecar>"}` bei Sidecar-Betrieb | Das Sidecar kommt neben das Hauptmodell; ein anderes Sidecar wird vorher entladen. Das Hauptmodell bleibt geladen und bedient weiter |
+| `{"model": "<Sidecar>"}` ohne Sidecar-Betrieb | Das Modell wird Hauptmodell, wie jedes andere |
+| `{"model": "<Sidecar>", "role": "main"}` | Das Modell wird auch bei Sidecar-Betrieb Hauptmodell |
+
+- Welche Modelle neben einem Hauptmodell laufen dürfen, steht in dessen
+  `MODEL.toml` (`[serving] sidecars`). Neben `RadixArk/Qwen4-35B-A3B-NVFP4`:
+  `datalab-to/chandra-ocr-2`, `Qwen/Qwen3-Embedding-8B`,
+  `Qwen/Qwen3-Reranker-8B`, `openai/whisper-large-v3`. Andere Hauptmodelle
+  erlauben keine Sidecars; `"sidecars": true` für sie: `404
+  model_not_loadable`.
+- Im Sidecar-Betrieb ist der KV-Speicher des Hauptmodells kleiner (bei Qwen4
+  um rund 18 GiB), also auch das Kontextfenster je Sitzung. Der Wechsel
+  zwischen „mit“ und „ohne“ lädt das Hauptmodell neu.
+- Ein Sidecar wird nie von selbst geladen oder entladen. Es geht, wenn ein
+  anderes Sidecar eingewechselt wird oder wenn ein Hauptmodell eingewechselt
+  wird (auch dasselbe).
+- Anfragen an das Sidecar gehen an dessen gewohnten Endpunkt (`/v1/ocr`,
+  `/convert`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`).
+  Anfrage an ein Sidecar-Modell, das nicht geladen ist: `409
+  model_not_loaded`.
+- Antwort eines Sidecar-Wechsels: wie beim Hauptmodell, `model` nennt das
+  Sidecar; ein einzelner Node antwortet mit `sidecar`, `replaced` (das
+  entladene Sidecar) und `model` (das Hauptmodell). `GET /health`,
+  `GET /admin/models/switch` und `GET /cluster/state` zeigen
+  `sidecars_enabled` und das geladene `sidecar`.
+- Hauptmodell und Sidecar teilen sich die GPU: Läuft das eine, wird das
+  andere in der Zeit langsamer.
+
 **Cluster.** Hinter der Basis-URL steht ein Master-Node, der die Anfragen
 auf alle DGX Sparks verteilt und den Wechsel auf allen Nodes gleichzeitig
 ausführt. Für den Client ist es ein Endpunkt. `GET /cluster/state` zeigt

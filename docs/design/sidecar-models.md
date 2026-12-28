@@ -1,7 +1,7 @@
 # Sidecar models: one small model next to the loaded one (PLAN)
 
-Status: plan, nothing of it is built. Decisions of 2026-12-28 are marked
-**decided**; what is still the user's to settle is marked **open**.
+Status: steps 1 to 4 are built (2026-12-28); what was measured on the GPU
+is in §8. Decisions of 2026-12-28 are marked **decided**.
 
 ## 1. Goal
 
@@ -16,7 +16,7 @@ switching the whole node back and forth costs more than it gives.
 - With sidecars, ONE sidecar at a time can be switched in next to it through
   the model switch endpoint. The main model stays loaded.
 - Sidecars for Qwen4: `datalab-to/chandra-ocr-2`, `Qwen/Qwen3-Embedding-8B`,
-  `Qwen/Qwen3-Reranker-8B` (not the VL variants).
+  `Qwen/Qwen3-Reranker-8B` (not the VL variants) and `openai/whisper-large-v3`.
 - Nothing is loaded without a request for it. A sidecar is unloaded when the
   client switches in another sidecar, or when a main model is switched in.
 - `MODEL.toml` says which models can be sidecars and which main models
@@ -68,8 +68,8 @@ measured per sidecar in step 3 and written into its `MODEL.toml`.
 An earlier draft lent the tail of the pool to the sidecar while the main
 model kept running. With a mode chosen at load it is not needed: more code
 in the KV pool, and a loan that can be refused while a session holds the
-tail. **Open:** whether loading Qwen4 again on a mode change is acceptable;
-if not, the loan comes back as a later step.
+tail. **Decided:** loading the main model again on a mode change is
+accepted.
 
 ## 4. Steps
 
@@ -118,10 +118,15 @@ All through `POST /admin/models/switch` on the master, for all nodes.
 | `{"model": "<main>"}` | anything | main model alone; a sidecar that was in is unloaded |
 | `{"model": "<sidecar>"}` | main in sidecar mode that allows it | the sidecar next to the main model; another sidecar is unloaded first; the main model is not touched |
 | `{"model": "<sidecar>"}` | main without sidecar mode, or one that does not allow it | the model becomes the MAIN model, as today (Chandra alone at full speed) |
-| `{"model": "<sidecar>", "role": "main"}` | main in sidecar mode | **open:** proposed way to make a sidecar-capable model the main model without first leaving the mode |
+| `{"model": "<sidecar>", "role": "main"}` | main in sidecar mode | the model becomes the main model without first leaving the mode (**decided**) |
 
 - A switch waits for the work it affects: a sidecar switch for the
-  sidecar's requests only, a main switch for everything.
+  requests of the sidecar that goes out only — the main model keeps serving
+  through it — a main switch for everything.
+- Two kinds of sidecar follow the same rule. OCR, embedding and rerank
+  models get a scheduler of their own (`main_modules/gen_sidecar.rs`);
+  Whisper lives in its slot (`api/audio.rs`) and is loaded next to the main
+  model instead of in its place.
 - A request for a model that is neither the main model nor the loaded
   sidecar gets 409 `model_not_loaded`, as today.
 - Mode and sidecar are part of the desired state the master persists and
@@ -156,3 +161,21 @@ table and its test change with it; a listed sidecar without a
 - **Throughput.** Both models share one GPU. What OCR costs Qwen4 and the
   reverse is not known and is measured in step 3.
 - **One context, one fate** (J).
+
+## 8. What is built, and how it is checked
+
+| Step | Code | Check |
+|---|---|---|
+| 1 | `scheduler/sampling_state.rs`, `SchedulerVitals`, `SchedulerRole`, `kv_tier::bind_scheduler`, `kv_stats::Unreported` | unit tests; on the GPU `tests/concurrent_repeat_check.py`, `tests/concurrent_join_check.py`, CJK probe |
+| 2 | sidecar stream, `SidecarAllocs` for the life of the thread, cuBLASLt workspace per stream | `tests/sidecar_isolation_check.py` |
+| 3 | `main_modules/gen_sidecar.rs`, `api/sidecar_switch.rs`, `AppState::serving_for`, `[serving].sidecars` / `[serving.sidecar]` | `tests/sidecar_switch_check.py` |
+| 4 | `cluster/desired.rs` (`Target`), `Master::switch_cluster_sidecar`, `monitor::next_step`, restore at boot | unit tests against local HTTP workers (`cluster/master_tests.rs`) |
+
+`tests/sidecar_switch_check.py` loads every sidecar model alone for a
+reference, then next to the main model: alone, under a main-model load,
+and checks the refusals and that no memory stays behind.
+
+On a cluster a request for the sidecar's model goes to any node that
+serves the main model. A node that has not caught up with the sidecar yet
+answers 409 `model_not_loaded`, and the master passes that on; the
+monitor brings the sidecar in on its next round.

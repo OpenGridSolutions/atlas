@@ -76,6 +76,23 @@ answer gets no requests until it holds the desired model; the master hands
 it the model again with its monitoring round (one attempt per minute). When
 no node at all switched, the desired model goes back to the previous one.
 
+### Sidecars
+
+A main model can be switched in with room for one sidecar model next to
+it (`{"model": …, "sidecars": true}`), and one of the models its
+`MODEL.toml` lists can then be switched in as that sidecar
+(docs/design/sidecar-models.md). For the cluster this adds two things to
+the desired state the master keeps and restores: the mode and the sidecar.
+
+- A main switch carries the mode to every node and ends the sidecar
+  everywhere. A sidecar switch goes to every node and touches no main
+  model; a node where it fails stays in rotation for the main model.
+- The monitor compares each worker's `/health` (`model`,
+  `sidecars_enabled`, `sidecar`) with the desired state and hands a
+  worker first its main model in the right mode, then the sidecar.
+- After a restart a node loads the desired main model in the stored mode
+  and brings the stored sidecar back in.
+
 ### How many requests at once
 
 Every answer to a switch carries what the client may send at the same time
