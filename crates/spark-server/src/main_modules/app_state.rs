@@ -83,6 +83,18 @@ pub struct AppState {
     pub request_tx: mpsc::Sender<InferenceRequest>,
     /// Handle of the scheduler behind `request_tx` (its load and liveness).
     pub scheduler: crate::scheduler::SchedulerHandle,
+    /// The sidecar model that serves next to the main model, if one is in
+    /// (docs/design/sidecar-models.md). Handlers reach a model through
+    /// [`AppState::serving_for`], never through this field.
+    pub gen_sidecar: arc_swap::ArcSwapOption<crate::main_modules::gen_sidecar::GenSidecar>,
+    /// What a sidecar's scheduler takes over from the main one's start.
+    pub sidecar_env: crate::main_modules::gen_sidecar::SidecarEnv,
+    /// The main model was switched in WITH sidecars: its KV pool leaves
+    /// room for one, and the switch endpoint may bring one in.
+    pub sidecar_mode: std::sync::atomic::AtomicBool,
+    /// One sidecar change at a time (and none during a main switch's
+    /// unload of the sidecar).
+    pub sidecar_lock: tokio::sync::Mutex<()>,
     /// Optional vLLM-style image area cap applied before vision patching.
     pub vision_max_pixels: Option<usize>,
     /// Max output tokens for tool-calling requests (CLI --tool-max-tokens);
@@ -181,6 +193,45 @@ impl AppState {
     pub fn max_seq_len(&self) -> usize {
         self.runtime.load().max_seq_len
     }
+
+    /// Who serves `model_id`: the sidecar when it is that model, the main
+    /// model otherwise (the gate in front has settled that the model is
+    /// loaded). Take it once per request, like [`AppState::runtime`].
+    pub fn serving_for(&self, model_id: &str) -> Serving {
+        match self.gen_sidecar.load_full() {
+            Some(sidecar) if sidecar.model_id == model_id => Serving {
+                runtime: Arc::clone(&sidecar.runtime),
+                request_tx: sidecar.request_tx.clone(),
+                scheduler: sidecar.scheduler.clone(),
+                sidecar: true,
+                _in_flight: Some(sidecar.enter()),
+            },
+            _ => Serving {
+                runtime: self.runtime(),
+                request_tx: self.request_tx.clone(),
+                scheduler: self.scheduler.clone(),
+                sidecar: false,
+                _in_flight: None,
+            },
+        }
+    }
+
+    /// The loaded sidecar's id, if one is in.
+    pub fn gen_sidecar_model(&self) -> Option<String> {
+        self.gen_sidecar.load().as_ref().map(|s| s.model_id.clone())
+    }
+}
+
+/// One model's serving side for one request: what the prompt is prepared
+/// with and where the request is queued.
+pub struct Serving {
+    pub runtime: Arc<ModelRuntime>,
+    pub request_tx: mpsc::Sender<InferenceRequest>,
+    pub scheduler: crate::scheduler::SchedulerHandle,
+    /// The sidecar serves this request (else the main model).
+    pub sidecar: bool,
+    /// Keeps the sidecar loaded until this request is done with it.
+    _in_flight: Option<crate::main_modules::gen_sidecar::InFlight>,
 }
 
 /// Re-export for convenience in api.rs / anthropic.rs.

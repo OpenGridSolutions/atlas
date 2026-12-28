@@ -23,10 +23,10 @@ pub(super) use build::{
     build_high_speed_swap_config, build_model, build_prefix_cache, compute_kv_identity,
     maybe_run_ep_worker, validate_head_high_speed_swap,
 };
+pub(crate) use config::load_model_config;
 pub(super) use config::{
     apply_lm_head_dtype_override, apply_model_default_num_drafts, arena_revision,
-    cap_vocab_size_to_tokenizer, load_model_config, merge_sidecar_quant_config, resolve_model_dir,
-    speculative_for,
+    cap_vocab_size_to_tokenizer, merge_sidecar_quant_config, resolve_model_dir, speculative_for,
 };
 pub(super) use context_window::resolve_context_window;
 pub(super) use kv_cache::{

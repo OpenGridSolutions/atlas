@@ -21,6 +21,11 @@ use crate::observe::pull::StoredEvent;
 #[derive(Default)]
 pub(crate) struct Worker {
     pub model: parking_lot::Mutex<Option<String>>,
+    /// The main model takes sidecars, and the sidecar that is in.
+    pub sidecars: AtomicBool,
+    pub sidecar: parking_lot::Mutex<Option<String>>,
+    /// Bodies of the switch requests this worker got, in order.
+    pub switch_bodies: parking_lot::Mutex<Vec<serde_json::Value>>,
     pub fail_switch: AtomicBool,
     pub switch_delay_ms: AtomicU64,
     pub switch_calls: AtomicUsize,
@@ -37,6 +42,8 @@ pub(crate) fn worker_app(name: &'static str, w: Arc<Worker>) -> Router {
                 axum::Json(serde_json::json!({
                     "status": "ready",
                     "condition": if model.is_some() { "ready" } else { "no_model" },
+                    "sidecars_enabled": w.sidecars.load(Ordering::Acquire),
+                    "sidecar": w.sidecar.lock().clone(),
                     "model": model,
                     "node": name,
                 }))
@@ -48,6 +55,7 @@ pub(crate) fn worker_app(name: &'static str, w: Arc<Worker>) -> Router {
                 move |State(w): State<Arc<Worker>>, body: axum::body::Bytes| async move {
                     w.switch_calls.fetch_add(1, Ordering::AcqRel);
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    w.switch_bodies.lock().push(v.clone());
                     tokio::time::sleep(Duration::from_millis(
                         w.switch_delay_ms.load(Ordering::Acquire),
                     ))
@@ -62,7 +70,19 @@ pub(crate) fn worker_app(name: &'static str, w: Arc<Worker>) -> Router {
                             })),
                         );
                     }
-                    *w.model.lock() = v["model"].as_str().map(str::to_string);
+                    // As a node decides: a model other than the main one
+                    // comes in as a sidecar while the mode is on, unless
+                    // the request asks for a main model.
+                    let asked = v["model"].as_str().map(str::to_string);
+                    let as_main = v["sidecars"] == true || v["role"] == "main";
+                    let in_mode = w.sidecars.load(Ordering::Acquire);
+                    if in_mode && !as_main && asked != *w.model.lock() {
+                        *w.sidecar.lock() = asked;
+                    } else {
+                        *w.model.lock() = asked;
+                        w.sidecars.store(v["sidecars"] == true, Ordering::Release);
+                        *w.sidecar.lock() = None;
+                    }
                     (
                         StatusCode::OK,
                         axum::Json(serde_json::json!({
@@ -121,55 +141,9 @@ pub(crate) fn worker_app(name: &'static str, w: Arc<Worker>) -> Router {
         .with_state(w)
 }
 
-/// The master's own engine without a GPU.
-#[derive(Default)]
-pub(crate) struct FakeLocal {
-    pub model: parking_lot::Mutex<Option<String>>,
-    pub fail_switch: AtomicBool,
-    pub unloadable: parking_lot::Mutex<Vec<String>>,
-}
-
-impl LocalNode for FakeLocal {
-    fn loaded_model(&self) -> Option<String> {
-        self.model.lock().clone()
-    }
-    fn inflight(&self) -> usize {
-        0
-    }
-    fn concurrency(&self, model: &str) -> Option<u32> {
-        (model == "ocr").then_some(2)
-    }
-    fn can_load(&self, model: &str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
-        let bad = self.unloadable.lock().iter().any(|m| m == model);
-        let model = model.to_string();
-        Box::pin(async move {
-            if bad {
-                Err(format!("model '{model}' is not registered on this server"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-    fn switch(
-        &self,
-        model: String,
-        _drain_max: Option<Duration>,
-    ) -> Pin<Box<dyn Future<Output = NodeResult> + Send>> {
-        let ok = !self.fail_switch.load(Ordering::Acquire);
-        if ok {
-            *self.model.lock() = Some(model);
-        }
-        Box::pin(async move {
-            NodeResult {
-                node: String::new(),
-                ok,
-                duration_ms: 1,
-                aborted_requests: 0,
-                error: (!ok).then(|| "local load failed; previous model restored".into()),
-            }
-        })
-    }
-}
+#[path = "master_test_local.rs"]
+mod local;
+pub(crate) use local::FakeLocal;
 
 pub(crate) struct Cluster {
     pub master: Arc<Master>,
@@ -220,7 +194,7 @@ async fn a_cluster_switch_reaches_every_node_and_is_remembered() {
     let c = cluster(&["dgx002", "dgx003"]).await;
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "org/model-b".into(), None)
+        .switch_cluster(c.local.clone(), "org/model-b".into(), None, false)
         .await
         .unwrap();
     assert!(report.ok(), "{:?}", report.nodes);
@@ -248,14 +222,14 @@ async fn the_switch_ends_only_when_the_slowest_node_answered() {
     c.workers[0].switch_delay_ms.store(300, Ordering::Release);
     let (master, local) = (Arc::clone(&c.master), c.local.clone());
     let running =
-        tokio::spawn(async move { master.switch_cluster(local, "m2".into(), None).await });
+        tokio::spawn(async move { master.switch_cluster(local, "m2".into(), None, false).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Mid-switch: the cluster is closed and a second switch is refused.
     assert_eq!(c.master.switching_to().as_deref(), Some("m2"));
     assert!(!running.is_finished());
     let second = c
         .master
-        .switch_cluster(c.local.clone(), "m3".into(), None)
+        .switch_cluster(c.local.clone(), "m3".into(), None, false)
         .await;
     assert_eq!(
         second.err(),
@@ -275,7 +249,7 @@ async fn a_failed_node_is_named_and_gets_no_traffic_while_the_rest_serves() {
     c.workers[0].fail_switch.store(true, Ordering::Release);
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     assert!(!report.ok());
@@ -299,7 +273,7 @@ async fn the_cluster_tells_how_many_requests_it_takes_at_once() {
     c.workers[0].fail_switch.store(true, Ordering::Release);
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "ocr".into(), None)
+        .switch_cluster(c.local.clone(), "ocr".into(), None, false)
         .await
         .unwrap();
     // 2 per node, and two of the three nodes serve the model.
@@ -312,7 +286,7 @@ async fn the_cluster_tells_how_many_requests_it_takes_at_once() {
     // A model nobody measured has no recommendation.
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     assert!(report.json()["concurrency"].is_null());
@@ -323,7 +297,7 @@ async fn a_node_without_an_answer_counts_as_failed() {
     let c = cluster(&["dead002", "dgx003"]).await;
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     let dead = report.nodes.iter().find(|n| n.node == "dead002").unwrap();
@@ -338,14 +312,14 @@ async fn a_node_without_an_answer_counts_as_failed() {
 async fn when_no_node_switched_the_cluster_keeps_its_model() {
     let c = cluster(&["dgx002"]).await;
     c.master
-        .switch_cluster(c.local.clone(), "m1".into(), None)
+        .switch_cluster(c.local.clone(), "m1".into(), None, false)
         .await
         .unwrap();
     c.local.fail_switch.store(true, Ordering::Release);
     c.workers[0].fail_switch.store(true, Ordering::Release);
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     assert!(report.nodes.iter().all(|n| !n.ok));
@@ -362,7 +336,7 @@ async fn a_model_the_master_cannot_load_changes_nothing() {
     c.local.unloadable.lock().push("typo/model".into());
     let refused = c
         .master
-        .switch_cluster(c.local.clone(), "typo/model".into(), None)
+        .switch_cluster(c.local.clone(), "typo/model".into(), None, false)
         .await;
     assert!(matches!(refused, Err(ClusterRefusal::NotLoadable(_))));
     assert_eq!(c.workers[0].switch_calls.load(Ordering::Acquire), 0);
@@ -388,7 +362,7 @@ async fn the_desired_model_survives_a_master_restart() {
         Arc::new(DesiredStore::open(&path).unwrap()),
         PeerHttp::default(),
     );
-    m1.switch_cluster(Arc::new(FakeLocal::default()), "m2".into(), None)
+    m1.switch_cluster(Arc::new(FakeLocal::default()), "m2".into(), None, false)
         .await
         .unwrap();
     drop(m1);
@@ -414,7 +388,7 @@ async fn the_desired_model_survives_a_master_restart() {
 async fn a_restarted_worker_gets_the_desired_model_handed_again() {
     let c = cluster(&["dgx002"]).await;
     c.master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     // The worker restarts: empty arena.
@@ -436,7 +410,7 @@ async fn a_restarted_worker_gets_the_desired_model_handed_again() {
 async fn a_failed_catch_up_is_not_hammered() {
     let c = cluster(&["dgx002"]).await;
     c.master
-        .switch_cluster(c.local.clone(), "m2".into(), None)
+        .switch_cluster(c.local.clone(), "m2".into(), None, false)
         .await
         .unwrap();
     *c.workers[0].model.lock() = None;

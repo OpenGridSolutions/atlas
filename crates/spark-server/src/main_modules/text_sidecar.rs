@@ -111,7 +111,7 @@ static REGISTRY: tokio::sync::Mutex<Option<Registry>> = tokio::sync::Mutex::cons
 /// `DirEntry::metadata` would report the 52-byte link instead of the
 /// shard — a 15 GB reranker then read as 0.00 GiB and slipped past the
 /// MOD-4 size gate into the sidecar path beside the arena model.
-fn checkpoint_bytes(model_dir: &std::path::Path) -> u64 {
+pub(crate) fn checkpoint_bytes(model_dir: &std::path::Path) -> u64 {
     std::fs::read_dir(model_dir)
         .map(|rd| {
             rd.flatten()

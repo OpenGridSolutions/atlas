@@ -313,7 +313,8 @@ async fn process_page(ctx: PageCtx, idx: usize) -> Result<PageNode, PageFailure>
             return Err(failure(idx, "cancelled", "job cancelled".into()));
         }
         gate(&ctx, idx).await?;
-        let rt = ctx.state.runtime();
+        let serving = ctx.state.serving_for(&ctx.model_id);
+        let rt = Arc::clone(&serving.runtime);
         let Some(vcfg) = rt.vision_config.as_ref() else {
             return Err(failure(
                 idx,
@@ -326,6 +327,7 @@ async fn process_page(ctx: PageCtx, idx: usize) -> Result<PageNode, PageFailure>
         let res = ocr::pipeline::ocr_page(ocr::pipeline::PageJob {
             state: &ctx.state,
             rt: &rt,
+            request_tx: &serving.request_tx,
             vcfg,
             prompt_text,
             page_image: &page_image,

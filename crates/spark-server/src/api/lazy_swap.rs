@@ -87,6 +87,10 @@ pub async fn ensure_model_active(
     if reg.category != required {
         return Err(category_mismatch(requested, reg.category, required));
     }
+    // The sidecar that is in next to the main model serves its own model.
+    if state.gen_sidecar_model().as_deref() == Some(requested) {
+        return Ok(None);
+    }
     // Models change only on `POST /admin/models/switch`: a request for
     // anything but the loaded model is refused at once, never queued and
     // never a reason to swap (docs/design/cluster-master.md §3).

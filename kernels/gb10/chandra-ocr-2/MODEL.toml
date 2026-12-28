@@ -169,4 +169,4 @@ decode_graphs_multiseq = true
 [serving.sidecar]
 sessions = 2
 window = 16384
-reserve_gib = 18
+reserve_gib = 20

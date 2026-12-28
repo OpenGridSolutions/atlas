@@ -131,7 +131,7 @@ async fn switched(names: &[&'static str]) -> (Cluster, String) {
     let c = cluster(names).await;
     let report = c
         .master
-        .switch_cluster(c.local.clone(), "m".into(), None)
+        .switch_cluster(c.local.clone(), "m".into(), None, false)
         .await
         .unwrap();
     assert!(report.ok());
@@ -202,7 +202,7 @@ async fn a_dead_node_costs_a_recompute_not_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(crate::cluster::desired::DesiredStore::open(&dir.path().join("s.json")).unwrap());
-    store.set_model(Some("m")).unwrap();
+    store.set_model(Some("m"), false).unwrap();
     let master = Master::new(&cfg, store, PeerHttp::new(Duration::from_millis(300)));
     for n in ["dgx002", "dgx003"] {
         master.nodes.set_status(
@@ -288,7 +288,7 @@ async fn work_is_refused_while_the_cluster_switches_but_status_stays_reachable()
     c.workers[0].switch_delay_ms.store(400, Ordering::Release);
     let (master, local) = (Arc::clone(&c.master), c.local.clone());
     let running =
-        tokio::spawn(async move { master.switch_cluster(local, "m2".into(), None).await });
+        tokio::spawn(async move { master.switch_cluster(local, "m2".into(), None, false).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let a = call(&url, Method::POST, "/v1/chat/completions", None, CHAT).await;
     assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);

@@ -145,7 +145,8 @@ async fn rerank_admitted(
         Ok(ms) => ms,
         Err(resp) => return resp,
     };
-    let rt = state.runtime();
+    let serving = state.serving_for(&req.model);
+    let rt = Arc::clone(&serving.runtime);
 
     let (Some(yes_id), Some(no_id)) = (single_token_id(&rt, "yes"), single_token_id(&rt, "no"))
     else {
@@ -186,14 +187,14 @@ async fn rerank_admitted(
             }
         };
         let prompt_tokens = encoded.tokens;
-        if prompt_tokens.len() >= state.max_seq_len() {
+        if prompt_tokens.len() >= rt.max_seq_len {
             crate::metrics::REQUESTS_ACTIVE.dec();
             return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 format!(
                     "document {index}: rerank prompt is {} tokens, exceeds max_seq_len {}",
                     prompt_tokens.len(),
-                    state.max_seq_len()
+                    rt.max_seq_len
                 ),
             );
         }
@@ -236,7 +237,7 @@ async fn rerank_admitted(
             capture_hidden: false,
             response_tx: tx,
         };
-        if state.request_tx.send(request).await.is_err() {
+        if serving.request_tx.send(request).await.is_err() {
             crate::metrics::REQUESTS_ACTIVE.dec();
             return openai_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,

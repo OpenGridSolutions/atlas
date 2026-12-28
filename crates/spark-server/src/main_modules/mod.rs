@@ -4,6 +4,7 @@
 
 pub(crate) mod app_state;
 pub(crate) mod cache_registry;
+pub(crate) mod gen_sidecar;
 pub(crate) mod heartbeat;
 pub(crate) mod hotswap;
 pub(crate) mod kv_dtypes;

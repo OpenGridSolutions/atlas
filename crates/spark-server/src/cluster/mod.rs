@@ -10,6 +10,7 @@ pub mod desired;
 pub mod forward;
 pub mod ident;
 pub mod master;
+mod master_sidecar;
 pub mod middleware;
 pub mod monitor;
 pub mod nodes;

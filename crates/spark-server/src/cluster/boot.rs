@@ -52,15 +52,55 @@ pub fn prepare(cfg: &ClusterConfig, state_file: &std::path::Path) -> anyhow::Res
 /// Start what runs for the life of the process. Called once the boot
 /// (weights, preseed) is through and before the listener opens.
 pub fn start(state: &Arc<AppState>, poll: Duration) {
-    if let Some(model) = state.desired_store.as_ref().and_then(|s| s.model()) {
+    let target = state
+        .desired_store
+        .as_ref()
+        .map(|s| s.target())
+        .unwrap_or_default();
+    if let Some(model) = target.model.clone() {
         state.switch.set_desired(Some(model.clone()));
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            tracing::info!("Cluster: loading the desired model '{model}' after the restart");
+            tracing::info!(
+                "Cluster: loading the desired model '{model}' after the restart{}",
+                if target.sidecars {
+                    " (with sidecars)"
+                } else {
+                    ""
+                }
+            );
             // Outcome and failure are logged and reported by the switch.
-            if let Err(refusal) =
-                crate::api::switch::run_switch(Arc::clone(&state), model.clone(), None).await
+            let main = crate::api::switch::run_switch(
+                Arc::clone(&state),
+                model.clone(),
+                None,
+                crate::api::switch::MainMode {
+                    sidecars: target.sidecars,
+                },
+            )
+            .await;
+            // The sidecar that was in comes back next to it.
+            if let (Ok(outcome), Some(sidecar)) = (&main, target.sidecar.clone())
+                && outcome.ok
             {
+                let (st, id) = (Arc::clone(&state), sidecar.clone());
+                let plan = tokio::task::spawn_blocking(move || {
+                    crate::api::sidecar_switch::plan(&st, &id, false)
+                })
+                .await
+                .ok()
+                .flatten();
+                match plan {
+                    Some(plan) => {
+                        tracing::info!("Cluster: bringing sidecar '{sidecar}' back in");
+                        let _ = crate::api::sidecar_switch::run(Arc::clone(&state), plan).await;
+                    }
+                    None => tracing::error!(
+                        "Cluster: the stored sidecar '{sidecar}' cannot come in next to '{model}'"
+                    ),
+                }
+            }
+            if let Err(refusal) = main {
                 let why = refusal.message(&model);
                 tracing::error!("Cluster: the desired model cannot be loaded: {why}");
                 crate::observe::emit(

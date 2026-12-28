@@ -1290,6 +1290,13 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         runtime: runtime_cell,
         request_tx,
         scheduler: scheduler_handle.clone(),
+        gen_sidecar: arc_swap::ArcSwapOption::const_empty(),
+        sidecar_mode: std::sync::atomic::AtomicBool::new(false),
+        sidecar_lock: tokio::sync::Mutex::new(()),
+        sidecar_env: crate::main_modules::gen_sidecar::SidecarEnv {
+            max_prefill_tokens,
+            max_batch_tokens,
+        },
         vision_max_pixels,
         tool_max_tokens: args.tool_max_tokens,
         boot_card,

@@ -14,6 +14,15 @@ use axum::response::{IntoResponse, Response};
 
 use crate::main_modules::AppState;
 
+/// What the master switches on every node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClusterSwitch {
+    /// The main model; `sidecars`: with room for a sidecar.
+    Main { sidecars: bool },
+    /// The sidecar next to the main model.
+    Sidecar,
+}
+
 /// The master's switch: every node, then one answer. 200 only when all
 /// nodes switched; 502 with the same per-node list otherwise.
 pub(super) async fn cluster_switch(
@@ -21,11 +30,20 @@ pub(super) async fn cluster_switch(
     state: Arc<AppState>,
     model: String,
     drain_max: Option<Duration>,
+    kind: ClusterSwitch,
 ) -> Response {
     use crate::cluster::master::ClusterRefusal;
     let node = state.node_name.clone();
     let local = Arc::new(crate::cluster::middleware::LocalEngine(state));
-    match master.switch_cluster(local, model.clone(), drain_max).await {
+    let answer = match kind {
+        ClusterSwitch::Main { sidecars } => {
+            master
+                .switch_cluster(local, model.clone(), drain_max, sidecars)
+                .await
+        }
+        ClusterSwitch::Sidecar => master.switch_cluster_sidecar(local, model.clone()).await,
+    };
+    match answer {
         Ok(report) => {
             let status = if report.ok() {
                 StatusCode::OK

@@ -156,7 +156,8 @@ async fn embeddings_admitted(state: Arc<AppState>, req: EmbeddingsRequest) -> Re
         Ok(ms) => ms,
         Err(resp) => return resp,
     };
-    let rt = state.runtime();
+    let serving = state.serving_for(&req.model);
+    let rt = Arc::clone(&serving.runtime);
 
     // No server-side deadline: a request runs as long as the scheduler
     // makes progress (a stalled scheduler ends the process, see
@@ -187,14 +188,14 @@ async fn embeddings_admitted(state: Arc<AppState>, req: EmbeddingsRequest) -> Re
             }
         };
         let prompt_tokens = encoded.tokens;
-        if prompt_tokens.len() >= state.max_seq_len() {
+        if prompt_tokens.len() >= rt.max_seq_len {
             crate::metrics::REQUESTS_ACTIVE.dec();
             return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 format!(
                     "input {index}: {} tokens exceeds max_seq_len {}",
                     prompt_tokens.len(),
-                    state.max_seq_len()
+                    rt.max_seq_len
                 ),
             );
         }
@@ -237,7 +238,7 @@ async fn embeddings_admitted(state: Arc<AppState>, req: EmbeddingsRequest) -> Re
             capture_hidden: true,
             response_tx: tx,
         };
-        if state.request_tx.send(request).await.is_err() {
+        if serving.request_tx.send(request).await.is_err() {
             crate::metrics::REQUESTS_ACTIVE.dec();
             return openai_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,

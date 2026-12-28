@@ -103,6 +103,14 @@ pub(super) async fn load() -> anyhow::Result<()> {
     .await
 }
 
+/// Load Whisper into its slot NEXT TO the main model (it is one of the
+/// sidecars the main model allows). The caller has taken any other sidecar
+/// out; the main model is not touched.
+pub(super) async fn load_as_sidecar() -> anyhow::Result<()> {
+    super::sidecar_gate::register_kind(WHISPER_ID, SidecarKind::Whisper);
+    load().await
+}
+
 /// What a load needs before it touches any memory: the checkpoint on disk
 /// and a compiled kernel target. `sidecar_gate` checks this before a
 /// request may evict another model for Whisper.
@@ -120,8 +128,12 @@ fn load_blocking() -> anyhow::Result<Sidecar> {
         "{}/{}/{}",
         set.target.arch, set.target.model, set.target.quant
     );
-    let backend =
+    let mut backend =
         spark_runtime::cuda_backend::AtlasCudaBackend::new_for_target(&key, &set.modules)?;
+    // The sidecar stream, also when Whisper is the only model: next to a
+    // main model its kernels must stay off the stream that model captures
+    // its decode graphs on.
+    backend.use_sidecar_stream()?;
     let gpu: &dyn spark_runtime::gpu::GpuBackend = &backend;
     gpu.bind_to_thread()?;
 

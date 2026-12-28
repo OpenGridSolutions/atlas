@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::Method;
 
-use super::master::{CatchUp, Master};
+use super::master::{CatchUp, Master, PeerSwitch};
 use super::nodes::{PeerEntry, PeerStatus};
 use crate::observe::pull::StoredEvent;
 
@@ -120,22 +120,25 @@ impl Master {
                 }
                 self.collect_events(entry).await;
                 if status.is_success() && condition.as_deref() != Some("switching") {
-                    self.catch_up(entry, model.as_deref());
+                    let held = crate::cluster::desired::Target {
+                        model: model.clone(),
+                        sidecars: v["sidecars_enabled"] == true,
+                        sidecar: v["sidecar"].as_str().map(str::to_string),
+                    };
+                    self.catch_up(entry, &held);
                 }
             }
         }
     }
 
-    /// Hand the desired model to a worker that does not have it.
-    fn catch_up(self: &Arc<Self>, entry: &Arc<PeerEntry>, loaded: Option<&str>) {
-        let Some(desired) = self.desired() else {
-            return;
-        };
+    /// Hand the desired model — and the sidecar next to it — to a worker
+    /// that does not have them.
+    fn catch_up(self: &Arc<Self>, entry: &Arc<PeerEntry>, held: &crate::cluster::desired::Target) {
         let name = entry.peer.name.clone();
-        if loaded == Some(desired.as_str()) {
+        let Some((desired, kind)) = next_step(&self.target(), held) else {
             self.catchup.lock().remove(&name);
             return;
-        }
+        };
         {
             let mut g = self.catchup.lock();
             match g.get(&name) {
@@ -151,9 +154,13 @@ impl Master {
             tracing::info!("cluster: handing '{desired}' to node '{name}'");
             // The node gets no traffic from the master, so there is
             // nothing of the cluster's to wait for.
-            let r = master.switch_peer(&name, &url, &desired, None).await;
-            // A cluster switch that started meanwhile decides for itself.
-            if master.desired().as_deref() == Some(desired.as_str()) {
+            let r = master
+                .switch_peer_as(&name, &url, &desired, None, kind)
+                .await;
+            // A cluster switch that started meanwhile decides for itself;
+            // a sidecar does not change a node's place in rotation.
+            if kind != PeerSwitch::Sidecar && master.desired().as_deref() == Some(desired.as_str())
+            {
                 master.apply_peer_result(&r, &desired);
             }
             if r.ok {
@@ -226,5 +233,120 @@ impl Master {
         {
             tracing::warn!("cluster: could not store the event cursor of '{name}': {e:#}");
         }
+    }
+}
+
+/// What a worker that holds `held` has to be told next to reach `target`:
+/// first its main model in the right mode, then the sidecar. `None`: it is
+/// there. A sidecar the target does not name is left alone — it goes out
+/// with the next main switch.
+pub(super) fn next_step(
+    target: &crate::cluster::desired::Target,
+    held: &crate::cluster::desired::Target,
+) -> Option<(String, PeerSwitch)> {
+    let model = target.model.as_ref()?;
+    if held.model.as_ref() != Some(model) || held.sidecars != target.sidecars {
+        return Some((
+            model.clone(),
+            PeerSwitch::Main {
+                sidecars: target.sidecars,
+                // A worker in the mode would take a listed model for a
+                // sidecar.
+                as_main: held.sidecars,
+            },
+        ));
+    }
+    match &target.sidecar {
+        Some(sidecar) if held.sidecar.as_ref() != Some(sidecar) => {
+            Some((sidecar.clone(), PeerSwitch::Sidecar))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod next_step_tests {
+    use super::next_step;
+    use crate::cluster::desired::Target;
+    use crate::cluster::master::PeerSwitch;
+
+    fn t(model: &str, sidecars: bool, sidecar: Option<&str>) -> Target {
+        Target {
+            model: Some(model.into()),
+            sidecars,
+            sidecar: sidecar.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_worker_without_the_model_gets_it_in_the_cluster_mode() {
+        let step = next_step(&t("main", true, Some("ocr")), &Target::default());
+        assert_eq!(
+            step,
+            Some((
+                "main".into(),
+                PeerSwitch::Main {
+                    sidecars: true,
+                    as_main: false
+                }
+            ))
+        );
+    }
+
+    /// The model is right but it was loaded without room for a sidecar.
+    #[test]
+    fn a_worker_in_the_wrong_mode_loads_its_model_again() {
+        let step = next_step(&t("main", true, None), &t("main", false, None));
+        assert_eq!(
+            step,
+            Some((
+                "main".into(),
+                PeerSwitch::Main {
+                    sidecars: true,
+                    as_main: false
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn then_it_gets_the_sidecar() {
+        let step = next_step(&t("main", true, Some("ocr")), &t("main", true, None));
+        assert_eq!(step, Some(("ocr".into(), PeerSwitch::Sidecar)));
+        let other = next_step(
+            &t("main", true, Some("ocr")),
+            &t("main", true, Some("embed")),
+        );
+        assert_eq!(other, Some(("ocr".into(), PeerSwitch::Sidecar)));
+    }
+
+    #[test]
+    fn a_worker_that_matches_gets_nothing_and_a_stray_sidecar_is_left_alone() {
+        assert_eq!(
+            next_step(&t("main", true, Some("ocr")), &t("main", true, Some("ocr"))),
+            None
+        );
+        assert_eq!(
+            next_step(&t("main", true, None), &t("main", true, Some("ocr"))),
+            None
+        );
+        assert_eq!(next_step(&Target::default(), &t("main", false, None)), None);
+    }
+
+    /// The cluster left the mode for a model the old main model listed: the
+    /// worker, still in the mode, must not take it for a sidecar switch.
+    #[test]
+    fn a_worker_still_in_the_mode_is_told_that_the_main_model_is_meant() {
+        let step = next_step(&t("ocr", false, None), &t("main", true, None));
+        assert_eq!(
+            step,
+            Some((
+                "ocr".into(),
+                PeerSwitch::Main {
+                    sidecars: false,
+                    as_main: true
+                }
+            ))
+        );
     }
 }

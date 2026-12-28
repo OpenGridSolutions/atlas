@@ -14,9 +14,26 @@ use std::path::{Path, PathBuf};
 struct Stored {
     /// `None`: no switch was ever asked for.
     model: Option<String>,
+    /// The main model was switched in with sidecars
+    /// (docs/design/sidecar-models.md).
+    #[serde(default)]
+    sidecars: bool,
+    /// The sidecar that is meant to be in next to the main model.
+    #[serde(default)]
+    sidecar: Option<String>,
     /// Per worker: id of the last event the master collected from it.
     #[serde(default)]
     event_cursors: std::collections::BTreeMap<String, i64>,
+}
+
+/// What the cluster is meant to serve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    pub model: Option<String>,
+    /// The main model takes sidecars.
+    pub sidecars: bool,
+    /// The sidecar that is meant to be in.
+    pub sidecar: Option<String>,
 }
 
 pub struct DesiredStore {
@@ -46,9 +63,40 @@ impl DesiredStore {
         self.state.lock().model.clone()
     }
 
-    pub fn set_model(&self, model: Option<&str>) -> anyhow::Result<()> {
+    /// A main switch: the model, whether it takes sidecars, and — since a
+    /// main switch takes the sidecar out — no sidecar.
+    pub fn set_model(&self, model: Option<&str>, sidecars: bool) -> anyhow::Result<()> {
         let mut g = self.state.lock();
         g.model = model.map(str::to_string);
+        g.sidecars = sidecars && model.is_some();
+        g.sidecar = None;
+        self.write(&g)
+    }
+
+    /// What the cluster is meant to serve: main model, mode, sidecar.
+    pub fn target(&self) -> Target {
+        let g = self.state.lock();
+        Target {
+            model: g.model.clone(),
+            sidecars: g.sidecars,
+            sidecar: g.sidecar.clone(),
+        }
+    }
+
+    /// Puts a whole target back (a switch that no node followed).
+    pub fn restore(&self, target: &Target) -> anyhow::Result<()> {
+        let mut g = self.state.lock();
+        g.model = target.model.clone();
+        g.sidecars = target.sidecars;
+        g.sidecar = target.sidecar.clone();
+        self.write(&g)
+    }
+
+    /// The sidecar next to the main model. Ignored without the mode: there
+    /// is nothing a sidecar could stand next to.
+    pub fn set_sidecar(&self, sidecar: Option<&str>) -> anyhow::Result<()> {
+        let mut g = self.state.lock();
+        g.sidecar = sidecar.filter(|_| g.sidecars).map(str::to_string);
         self.write(&g)
     }
 
@@ -86,7 +134,7 @@ mod tests {
         let path = dir.path().join("state/cluster.json");
         let s = DesiredStore::open(&path).unwrap();
         assert_eq!(s.model(), None);
-        s.set_model(Some("org/model-a")).unwrap();
+        s.set_model(Some("org/model-a"), false).unwrap();
         s.set_event_cursor("dgx002", 41).unwrap();
         drop(s);
         let s = DesiredStore::open(&path).unwrap();
@@ -115,5 +163,41 @@ mod tests {
             DesiredStore::open(&path).unwrap().model().as_deref(),
             Some("m")
         );
+    }
+
+    #[test]
+    fn mode_and_sidecar_survive_a_restart_and_a_main_switch_ends_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        let s = DesiredStore::open(&path).unwrap();
+        s.set_model(Some("main"), true).unwrap();
+        s.set_sidecar(Some("ocr")).unwrap();
+        drop(s);
+        let s = DesiredStore::open(&path).unwrap();
+        assert_eq!(
+            s.target(),
+            Target {
+                model: Some("main".into()),
+                sidecars: true,
+                sidecar: Some("ocr".into())
+            }
+        );
+        // Any main switch takes the sidecar out.
+        s.set_model(Some("main"), true).unwrap();
+        assert_eq!(s.target().sidecar, None);
+        // Without the mode a sidecar is not recorded.
+        s.set_model(Some("main"), false).unwrap();
+        s.set_sidecar(Some("ocr")).unwrap();
+        assert_eq!(s.target().sidecar, None);
+    }
+
+    /// A state file written before sidecars existed loads as "no mode".
+    #[test]
+    fn a_file_without_the_sidecar_fields_loads_without_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        std::fs::write(&path, br#"{"model":"m"}"#).unwrap();
+        let t = DesiredStore::open(&path).unwrap().target();
+        assert_eq!((t.sidecars, t.sidecar), (false, None));
     }
 }

@@ -59,15 +59,64 @@ impl LocalNode for LocalEngine {
         })
     }
 
+    fn loaded_sidecar(&self) -> Option<String> {
+        crate::api::sidecar_switch::loaded_sidecar(&self.0)
+    }
+
+    fn switch_sidecar(&self, sidecar: String) -> Pin<Box<dyn Future<Output = NodeResult> + Send>> {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let node = state.node_name.clone();
+            let fail = |error: String| NodeResult {
+                node: node.clone(),
+                ok: false,
+                duration_ms: 0,
+                aborted_requests: 0,
+                error: Some(error),
+            };
+            let (st, id) = (Arc::clone(&state), sidecar.clone());
+            let plan = tokio::task::spawn_blocking(move || {
+                crate::api::sidecar_switch::plan(&st, &id, false)
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(plan) = plan else {
+                return fail(format!(
+                    "'{sidecar}' cannot come in as a sidecar: the main model is not loaded \
+                     with sidecars or does not list it"
+                ));
+            };
+            match crate::api::sidecar_switch::run(state, plan).await {
+                Ok(o) => NodeResult {
+                    node: node.clone(),
+                    ok: o.ok,
+                    duration_ms: o.duration_ms,
+                    aborted_requests: 0,
+                    error: o.error,
+                },
+                Err(target) => fail(format!("a switch to '{target}' is running")),
+            }
+        })
+    }
+
     fn switch(
         &self,
         model: String,
         drain_max: Option<Duration>,
+        sidecars: bool,
     ) -> Pin<Box<dyn Future<Output = NodeResult> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let node = state.node_name.clone();
-            match crate::api::switch::run_switch(state, model.clone(), drain_max).await {
+            match crate::api::switch::run_switch(
+                state,
+                model.clone(),
+                drain_max,
+                crate::api::switch::MainMode { sidecars },
+            )
+            .await
+            {
                 Ok(o) => NodeResult {
                     node,
                     ok: o.ok,

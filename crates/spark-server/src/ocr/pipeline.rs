@@ -84,6 +84,9 @@ impl std::fmt::Display for PageError {
 pub struct PageJob<'a> {
     pub state: &'a Arc<AppState>,
     pub rt: &'a Arc<ModelRuntime>,
+    /// Queue of the scheduler that serves the OCR model (the sidecar's when
+    /// the model is in as one).
+    pub request_tx: &'a tokio::sync::mpsc::Sender<InferenceRequest>,
     pub vcfg: &'a atlas_core::config::VisionConfig,
     pub prompt_text: &'a str,
     pub page_image: &'a image::RgbImage,
@@ -115,7 +118,7 @@ pub struct PageOutput {
 /// `(output_tokens, finish_reason)`.
 #[allow(clippy::too_many_arguments)]
 async fn generate_once(
-    state: &Arc<AppState>,
+    request_tx: &tokio::sync::mpsc::Sender<InferenceRequest>,
     prompt_tokens: &Arc<Vec<u32>>,
     image_pixels: &[(Vec<f32>, usize, usize)],
     max_tokens: usize,
@@ -164,7 +167,7 @@ async fn generate_once(
         capture_hidden: false,
         response_tx: tx,
     };
-    if state.request_tx.send(request).await.is_err() {
+    if request_tx.send(request).await.is_err() {
         return Err(PageError::Capacity("scheduler queue full".into()));
     }
     // Poll the cancel flag while waiting; dropping `rx` closes the
@@ -228,18 +231,18 @@ pub async fn ocr_page(job: PageJob<'_>) -> Result<PageOutput, PageError> {
         .tokenizer
         .expand_image_pads(prompt_tokens, &[pad_count]);
     let prompt_len = prompt_tokens.len();
-    if prompt_len >= job.state.max_seq_len() {
+    if prompt_len >= job.rt.max_seq_len {
         return Err(PageError::Document(format!(
             "page produces {prompt_len} prompt tokens, at/over the context limit {} — \
              reduce the image resolution",
-            job.state.max_seq_len(),
+            job.rt.max_seq_len,
         )));
     }
     let prompt_tokens = Arc::new(prompt_tokens);
     let max_tokens = job
         .max_tokens
         .unwrap_or(crate::ocr::MAX_OUTPUT_TOKENS)
-        .min(job.state.max_seq_len().saturating_sub(prompt_len));
+        .min(job.rt.max_seq_len.saturating_sub(prompt_len));
 
     // Generation + degeneration retry, mirroring vllm.py::process_item:
     // pass 0 at (0.0, 0.1); retry n at (min(0.2·n, 0.8), 0.95).
@@ -261,7 +264,7 @@ pub async fn ocr_page(job: PageJob<'_>) -> Result<PageOutput, PageError> {
         };
         let seed = job.seed_base.map(|b| b.wrapping_add(retries as u64));
         let (output_tokens, finish_reason) = generate_once(
-            job.state,
+            job.request_tx,
             &prompt_tokens,
             &image_pixels,
             max_tokens,

@@ -64,6 +64,7 @@ pub mod responses_translate;
 pub mod sanitizer;
 pub mod session_state;
 pub mod sidecar_gate;
+pub(crate) mod sidecar_switch;
 pub mod stats;
 pub mod stored;
 pub mod stream_guards;

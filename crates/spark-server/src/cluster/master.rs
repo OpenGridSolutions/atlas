@@ -19,6 +19,7 @@ use axum::http::Method;
 use super::config::ClusterConfig;
 use super::desired::DesiredStore;
 use super::forward::PeerHttp;
+pub(super) use super::master_sidecar::PeerSwitch;
 use super::nodes::{LocalLoad, NodeTable, PeerStatus};
 
 /// Result of a switch on one node.
@@ -54,11 +55,17 @@ pub trait LocalNode: Send + Sync + 'static {
     /// Whether this node could load `model` at all. Checked before the
     /// cluster is closed: a model the master cannot load is refused.
     fn can_load(&self, model: &str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+    /// A main switch of this node; `sidecars`: with room for a sidecar.
     fn switch(
         &self,
         model: String,
         drain_max: Option<Duration>,
+        sidecars: bool,
     ) -> Pin<Box<dyn Future<Output = NodeResult> + Send>>;
+    /// Brings `sidecar` in next to this node's main model.
+    fn switch_sidecar(&self, sidecar: String) -> Pin<Box<dyn Future<Output = NodeResult> + Send>>;
+    /// The sidecar that is in next to this node's main model.
+    fn loaded_sidecar(&self) -> Option<String>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,7 +122,7 @@ pub struct Master {
     pub http: PeerHttp,
     pub store: Arc<DesiredStore>,
     /// Target of the cluster switch that is running, if any.
-    switching: parking_lot::Mutex<Option<String>>,
+    pub(super) switching: parking_lot::Mutex<Option<String>>,
     /// Peers with a catch-up switch in flight, and when a failed one may
     /// be tried again.
     pub(super) catchup: parking_lot::Mutex<std::collections::HashMap<String, CatchUp>>,
@@ -128,7 +135,7 @@ pub(super) enum CatchUp {
 }
 
 /// Releases the cluster gate when the switch ends, however it ends.
-struct Gate<'a>(&'a Master);
+pub(super) struct Gate<'a>(pub(super) &'a Master);
 
 impl Drop for Gate<'_> {
     fn drop(&mut self) {
@@ -149,6 +156,11 @@ impl Master {
 
     pub fn desired(&self) -> Option<String> {
         self.store.model()
+    }
+
+    /// Main model, mode and sidecar the cluster is meant to serve.
+    pub fn target(&self) -> crate::cluster::desired::Target {
+        self.store.target()
     }
 
     /// Target of the running cluster switch.
@@ -188,8 +200,25 @@ impl Master {
         model: &str,
         drain_max: Option<Duration>,
     ) -> NodeResult {
+        let kind = PeerSwitch::Main {
+            sidecars: false,
+            as_main: false,
+        };
+        self.switch_peer_as(name, url, model, drain_max, kind).await
+    }
+
+    /// Switch one peer's main model (with or without sidecars) or the
+    /// sidecar next to it.
+    pub(super) async fn switch_peer_as(
+        &self,
+        name: &str,
+        url: &str,
+        model: &str,
+        drain_max: Option<Duration>,
+        kind: PeerSwitch,
+    ) -> NodeResult {
         let t0 = Instant::now();
-        let mut body = serde_json::json!({ "model": model });
+        let mut body = kind.body(model);
         if let Some(d) = drain_max {
             body["drain_max_s"] = d.as_secs().into();
         }
@@ -262,6 +291,7 @@ impl Master {
         local: Arc<dyn LocalNode>,
         model: String,
         drain_max: Option<Duration>,
+        sidecars: bool,
     ) -> Result<ClusterReport, ClusterRefusal> {
         local
             .can_load(&model)
@@ -278,23 +308,31 @@ impl Master {
         }
         let _gate = Gate(self);
         let t0 = Instant::now();
-        let previous = self.desired();
+        let previous = self.target();
         // Written first: a master that dies mid-switch comes back heading
         // for the new model, not the old one.
         self.store
-            .set_model(Some(&model))
+            .set_model(Some(&model), sidecars)
             .map_err(|e| ClusterRefusal::State(format!("{e:#}")))?;
 
         let local_name = self.nodes.local_name().to_string();
         let local_fut = async {
-            let mut r = local.switch(model.clone(), drain_max).await;
+            let mut r = local.switch(model.clone(), drain_max, sidecars).await;
             r.node = local_name;
             r
         };
         let peer_futs = self.nodes.peers().iter().map(|p| {
             let (name, url) = (p.peer.name.clone(), p.peer.url.clone());
             let model = model.clone();
-            async move { self.switch_peer(&name, &url, &model, drain_max).await }
+            async move {
+                // The nodes may hold a main model that lists this one.
+                let kind = PeerSwitch::Main {
+                    sidecars,
+                    as_main: previous.sidecars,
+                };
+                self.switch_peer_as(&name, &url, &model, drain_max, kind)
+                    .await
+            }
         });
         let (local_result, peer_results) =
             tokio::join!(local_fut, futures::future::join_all(peer_futs));
@@ -304,7 +342,7 @@ impl Master {
         if !nodes.iter().any(|n| n.ok) {
             // Nobody switched; every node restored what it had. Keep
             // serving that instead of taking the whole cluster out.
-            if let Err(e) = self.store.set_model(previous.as_deref()) {
+            if let Err(e) = self.store.restore(&previous) {
                 tracing::error!("cluster: could not restore the desired model: {e:#}");
             }
         }
@@ -322,7 +360,7 @@ impl Master {
     }
 
     /// One event per failed node, one for the switch as a whole.
-    fn report(&self, report: &ClusterReport) {
+    pub(super) fn report(&self, report: &ClusterReport) {
         for n in report.nodes.iter().filter(|n| !n.ok) {
             let why = n.error.as_deref().unwrap_or("unknown error");
             tracing::error!(
@@ -381,8 +419,11 @@ impl Master {
                 .as_array()
                 .map_or(0, |w| w.iter().filter(|n| n["serving"] == true).count());
         let per_node = self.desired().and_then(|m| local.concurrency(&m));
+        let target = self.target();
         serde_json::json!({
-            "desired_model": self.desired(),
+            "desired_model": target.model,
+            "sidecars_enabled": target.sidecars,
+            "desired_sidecar": target.sidecar,
             "serving_nodes": serving,
             "concurrency_per_node": per_node,
             "concurrency": total_concurrency(per_node, serving),
@@ -390,6 +431,7 @@ impl Master {
             "master": {
                 "node": self.nodes.local_name(),
                 "model": local.loaded_model(),
+                "sidecar": local.loaded_sidecar(),
                 "serving": load.serving,
                 "in_flight_requests": load.inflight,
             },

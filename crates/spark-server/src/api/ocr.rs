@@ -221,7 +221,8 @@ async fn ocr_admitted(
             Err(resp) => return resp,
         };
 
-    let rt = state.runtime();
+    let serving = state.serving_for(&model_id);
+    let rt = Arc::clone(&serving.runtime);
     let Some(vcfg) = rt.vision_config.as_ref() else {
         return openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -300,7 +301,7 @@ async fn ocr_admitted(
         let page_image = ocr::input::load_image(raw_image, ocr::input::MIN_IMAGE_DIM);
         match process_page(
             state,
-            &rt,
+            &serving,
             vcfg,
             &prompt_text,
             &page_image,
@@ -343,7 +344,7 @@ async fn ocr_admitted(
 #[allow(clippy::too_many_arguments)]
 async fn process_page(
     state: &Arc<AppState>,
-    rt: &Arc<crate::main_modules::ModelRuntime>,
+    serving: &crate::main_modules::app_state::Serving,
     vcfg: &atlas_core::config::VisionConfig,
     prompt_text: &str,
     page_image: &image::RgbImage,
@@ -355,7 +356,8 @@ async fn process_page(
 ) -> Result<(OcrPage, usize, usize), Response> {
     let out = ocr::pipeline::ocr_page(ocr::pipeline::PageJob {
         state,
-        rt,
+        rt: &serving.runtime,
+        request_tx: &serving.request_tx,
         vcfg,
         prompt_text,
         page_image,

@@ -77,4 +77,4 @@ concurrency = 8
 [serving.sidecar]
 sessions = 4
 window = 8192
-reserve_gib = 20
+reserve_gib = 21

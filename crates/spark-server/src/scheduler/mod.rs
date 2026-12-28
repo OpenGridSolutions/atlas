@@ -221,6 +221,13 @@ impl SchedulerHandle {
         &self.vitals
     }
 
+    /// Ends the loop once it is idle: no request is taken any more, the
+    /// running ones finish. For a sidecar's scheduler when it is unloaded.
+    pub fn close(&self) {
+        self.shared.0.lock().closed = true;
+        self.shared.1.notify_one();
+    }
+
     pub fn push_control(&self, msg: ControlMsg) {
         self.shared.0.lock().control.push(msg);
         self.shared.1.notify_one();

@@ -52,6 +52,30 @@ pub(crate) struct SwitchRequest {
     /// is ended with `finish_reason: "model_swap"`.
     #[serde(default)]
     pub drain_max_s: Option<u64>,
+    /// `true`: switch `model` in as a main model WITH sidecars — its KV
+    /// pool leaves room for one of the models its MODEL.toml lists, and
+    /// those can then be switched in next to it. Absent or `false`: the
+    /// model runs alone with its whole pool (docs/design/sidecar-models.md).
+    #[serde(default)]
+    pub sidecars: bool,
+    /// `"main"`: load `model` as the main model even where it could come
+    /// in as a sidecar. Absent: a model the loaded main model lists as a
+    /// sidecar comes in next to it.
+    #[serde(default)]
+    pub role: Option<SwitchRole>,
+}
+
+#[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SwitchRole {
+    Main,
+}
+
+/// How a main model is switched in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MainMode {
+    /// With room for a sidecar (`"sidecars": true`).
+    pub sidecars: bool,
 }
 
 /// Why a switch did not start.
@@ -168,8 +192,24 @@ pub(crate) async fn run_switch(
     state: Arc<AppState>,
     model: String,
     drain_max: Option<Duration>,
+    mode: MainMode,
 ) -> Result<SwitchOutcome, SwitchRefusal> {
     let target = resolve_target(&state, &model).await?;
+    // What the model keeps free for a sidecar; refused before anything is
+    // unloaded when it allows none.
+    let reserve = if mode.sidecars {
+        match target {
+            Target::Arena => super::sidecar_switch::mode_reserve_bytes(&state, &model)
+                .map_err(SwitchRefusal::NotLoadable)?,
+            Target::Sidecar(_) => {
+                return Err(SwitchRefusal::NotLoadable(format!(
+                    "'{model}' is loaded as the only model in memory and takes no sidecars"
+                )));
+            }
+        }
+    } else {
+        0
+    };
     let claim = state
         .switch
         .begin(&model)
@@ -183,7 +223,10 @@ pub(crate) async fn run_switch(
     // Detached: the switch finishes even when the caller goes away.
     let task = tokio::spawn(async move {
         let from = loaded_model(&state);
-        if from.as_deref() == Some(model.as_str()) {
+        let mode_now = state
+            .sidecar_mode
+            .load(std::sync::atomic::Ordering::Acquire);
+        if from.as_deref() == Some(model.as_str()) && mode_now == mode.sidecars {
             return claim.finish(0, None);
         }
         tracing::info!(
@@ -196,6 +239,28 @@ pub(crate) async fn run_switch(
         );
         let aborted = state.switch.wait_idle(drain_max).await;
         claim.set_stage(SwitchStage::Loading);
+        // A main switch takes the sidecar out first, whatever comes next.
+        {
+            let _lock = state.sidecar_lock.lock().await;
+            super::sidecar_switch::unload_current(&state).await;
+        }
+        // The pool of the model that is loaded now is sized by the mode.
+        spark_runtime::gpu::set_sidecar_mode_reserve_bytes(reserve);
+        state
+            .sidecar_mode
+            .store(mode.sidecars, std::sync::atomic::Ordering::Release);
+        // Same model, other mode: the pool has to be built again.
+        if from.as_deref() == Some(model.as_str())
+            && let Err(e) = async {
+                let _admin = ctx.admin_lock.lock().await;
+                super::lazy_swap::unload_arena(&ctx).await
+            }
+            .await
+        {
+            let outcome = claim.finish(aborted, Some(format!("unload for the mode change: {e:#}")));
+            report(&state, from.as_deref(), &outcome);
+            return outcome;
+        }
         let error = match super::lazy_swap::swap_to(&ctx, &model).await {
             Ok(()) => None,
             Err(resp) => {
@@ -225,55 +290,6 @@ pub(crate) async fn run_switch(
         aborted_requests: 0,
         error: Some(format!("switch task failed: {join}")),
     }))
-}
-
-/// Log + event for a finished switch. The observer decides what is pushed.
-fn report(state: &AppState, from: Option<&str>, o: &SwitchOutcome) {
-    let node = state.node_name.as_str();
-    if o.ok {
-        tracing::info!(
-            target: "hotswap",
-            event = "switch_complete",
-            node,
-            from = from.unwrap_or("<none>"),
-            to = %o.target,
-            duration_ms = o.duration_ms,
-            aborted_requests = o.aborted_requests,
-            "model switch complete"
-        );
-        crate::observe::emit(
-            crate::observe::Event::new(
-                3,
-                "model_switch_complete",
-                format!(
-                    "{node}: switched to {} in {:.1} s",
-                    o.target,
-                    o.duration_ms as f64 / 1000.0
-                ),
-            )
-            .model(o.target.clone())
-            .detail(outcome_json(o)),
-        );
-    } else {
-        let why = o.error.as_deref().unwrap_or("unknown error");
-        tracing::error!(
-            target: "hotswap",
-            event = "switch_failed",
-            node,
-            from = from.unwrap_or("<none>"),
-            to = %o.target,
-            "model switch failed: {why}"
-        );
-        crate::observe::emit(
-            crate::observe::Event::new(
-                5,
-                "model_switch_failed",
-                format!("{node}: switch to {} failed: {why}", o.target),
-            )
-            .model(o.target.clone())
-            .detail(outcome_json(o)),
-        );
-    }
 }
 
 /// The `error.message` of an OpenAI-shaped error response.
@@ -340,17 +356,56 @@ pub async fn switch_model(State(state): State<Arc<AppState>>, body: axum::body::
     let node = state.node_name.clone();
     let st = Arc::clone(&state);
     let drain_max = req.drain_max_s.map(Duration::from_secs);
+    let mode = MainMode {
+        sidecars: req.sidecars,
+    };
+    let as_main = req.role == Some(SwitchRole::Main) || req.sidecars;
+    // A model the loaded main model lists comes in NEXT TO it.
+    let st2 = Arc::clone(&state);
+    let model2 = req.model.clone();
+    let plan =
+        tokio::task::spawn_blocking(move || super::sidecar_switch::plan(&st2, &model2, as_main))
+            .await
+            .ok()
+            .flatten();
     if let Some(master) = state.master.clone() {
-        return super::cluster::cluster_switch(master, state, req.model, drain_max).await;
+        let kind = match plan {
+            Some(_) => super::cluster::ClusterSwitch::Sidecar,
+            None => super::cluster::ClusterSwitch::Main {
+                sidecars: req.sidecars,
+            },
+        };
+        return super::cluster::cluster_switch(master, state, req.model, drain_max, kind).await;
     }
     let store = state.desired_store.clone();
-    match run_switch(state, req.model.clone(), drain_max).await {
+    if let Some(plan) = plan {
+        let main = loaded_model(&state);
+        return match super::sidecar_switch::run(Arc::clone(&state), plan).await {
+            Ok(o) => {
+                // A single node remembers its sidecar across restarts.
+                if o.ok
+                    && let Some(store) = store
+                    && let Err(e) = store.set_sidecar(Some(&o.model))
+                {
+                    tracing::error!("switch: could not store the desired sidecar: {e:#}");
+                }
+                let status = if o.ok {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (status, Json(o.json(&node, main.as_deref()))).into_response()
+            }
+            Err(target) => SwitchRefusal::Busy { target }.into_response(&node, &req.model),
+        };
+    }
+    match run_switch(state, req.model.clone(), drain_max, mode).await {
         Ok(o) => {
             // A single node remembers what it serves across restarts; a
             // worker is told again by its master.
             if o.ok
                 && let Some(store) = store
-                && let Err(e) = store.set_model(Some(&o.target))
+                && let Err(e) = store.set_model(Some(&o.target), mode.sidecars)
             {
                 tracing::error!("switch: could not store the desired model: {e:#}");
             }
@@ -377,6 +432,11 @@ pub async fn switch_status(State(state): State<Arc<AppState>>) -> Response {
         .into();
     v["node"] = serde_json::Value::String(state.node_name.clone());
     v["condition"] = serde_json::Value::String(node_condition(&state).as_str().to_string());
+    v["sidecars_enabled"] = state
+        .sidecar_mode
+        .load(std::sync::atomic::Ordering::Acquire)
+        .into();
+    v["sidecar"] = super::sidecar_switch::loaded_sidecar(&state).into();
     Json(v).into_response()
 }
 
@@ -395,78 +455,10 @@ pub(crate) fn node_condition(state: &AppState) -> crate::switch::NodeCondition {
     )
 }
 
+#[path = "switch_report.rs"]
+mod switch_report;
+use switch_report::report;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_needs_a_model_and_takes_an_optional_bound() {
-        assert_eq!(
-            parse_request(br#"{"model":"a/b"}"#).unwrap(),
-            SwitchRequest {
-                model: "a/b".into(),
-                drain_max_s: None
-            }
-        );
-        assert_eq!(
-            parse_request(br#"{"model":"a/b","drain_max_s":30}"#)
-                .unwrap()
-                .drain_max_s,
-            Some(30)
-        );
-        assert!(parse_request(b"{}").is_err());
-        assert!(parse_request(br#"{"model":" "}"#).is_err());
-        // A typo must not silently turn a bounded wait into an unbounded one.
-        assert!(parse_request(br#"{"model":"a","drain_max":30}"#).is_err());
-    }
-
-    #[test]
-    fn refusals_map_to_distinct_statuses() {
-        assert_eq!(
-            SwitchRefusal::Busy { target: "x".into() }.status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            SwitchRefusal::NotRegistered { available: vec![] }.status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            SwitchRefusal::Unavailable.status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let msg = SwitchRefusal::NotRegistered {
-            available: vec!["m1".into(), "m2".into()],
-        }
-        .message("zz");
-        assert!(msg.contains("zz") && msg.contains("m1, m2"));
-    }
-
-    #[test]
-    fn outcome_body_names_the_node() {
-        let o = SwitchOutcome {
-            target: "m".into(),
-            ok: false,
-            duration_ms: 1200,
-            aborted_requests: 1,
-            error: Some("boom".into()),
-        };
-        let v = outcome_body("dgx002", Some(2), &o);
-        assert_eq!(v["node"], "dgx002");
-        assert_eq!(v["concurrency"], 2);
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "boom");
-        assert_eq!(v["aborted_requests"], 1);
-    }
-
-    /// Every refusal of a switch carries its code as a header too — a
-    /// client that retries on `switch_in_progress` need not read the body.
-    #[test]
-    fn a_refused_switch_names_its_code_in_the_header() {
-        let resp = SwitchRefusal::Busy { target: "x".into() }.into_response("dgx1", "y");
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            resp.headers()[crate::cluster::middleware::ERROR_CODE_HEADER],
-            "switch_in_progress"
-        );
-    }
-}
+#[path = "switch_tests.rs"]
+mod tests;

@@ -154,6 +154,13 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
         v["status"] = status_under(condition, v["status"].as_str()).into();
         v["condition"] = condition.as_str().into();
         v["desired_model"] = state.switch.desired().into();
+        // Sidecars (docs/design/sidecar-models.md): whether the main model
+        // was switched in with room for one, and which one is in.
+        v["sidecars_enabled"] = state
+            .sidecar_mode
+            .load(std::sync::atomic::Ordering::Acquire)
+            .into();
+        v["sidecar"] = super::sidecar_switch::loaded_sidecar(&state).into();
         v
     };
     // TEL-2: swap lifecycle states. `draining`/`swapping` answer 200 —
