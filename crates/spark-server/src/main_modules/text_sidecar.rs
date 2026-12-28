@@ -268,6 +268,9 @@ fn load_sidecar(
     )?;
     let vision_config = config.vision.clone();
 
+    // A sidecar's pool and budget are not the main model's: keep them out
+    // of the process-wide KV numbers.
+    let _unreported = spark_runtime::kv_stats::Unreported::enter();
     let model = spark_model::factory::build_model(
         config,
         &store,

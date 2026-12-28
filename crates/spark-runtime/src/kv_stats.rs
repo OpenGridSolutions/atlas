@@ -3,10 +3,11 @@
 //! Process-global KV-pool residency counters for /v1/stats (Plan.md
 //! Phase S).
 //!
-//! Exactly one `PagedKvCache` exists at a time (single model in the
-//! weights arena; the whisper sidecar has no paged pool), so a global
-//! is the honest representation — the same pattern as
-//! `gpu::baseline_free_bytes`. The pool publishes its totals at
+//! These are the numbers of the MAIN model's pool: one per process, so a
+//! global is the honest representation — the same pattern as
+//! `gpu::baseline_free_bytes`. A second model in the process (a sidecar)
+//! is built inside [`Unreported`]: its pool and its budget stay out of
+//! these numbers, for the pool's whole life. The pool publishes its totals at
 //! construction, the free-block count on every free-list mutation
 //! (single mutator thread — the scheduler — so Relaxed stores suffice
 //! and the value is always `free_blocks.len()`, never an incremental
@@ -14,6 +15,37 @@
 //! reads a snapshot from any thread.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+thread_local! {
+    static UNREPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, what the calling thread builds reports nothing here: a
+/// sidecar's pool must not replace the main model's numbers (nor clear them
+/// when it is dropped). The pool remembers the decision made at its
+/// construction (`PagedKvCache::reports_stats`).
+pub struct Unreported {
+    was: bool,
+}
+
+impl Unreported {
+    pub fn enter() -> Self {
+        Self {
+            was: UNREPORTED.with(|u| u.replace(true)),
+        }
+    }
+}
+
+impl Drop for Unreported {
+    fn drop(&mut self) {
+        UNREPORTED.with(|u| u.set(self.was));
+    }
+}
+
+/// Whether what the calling thread builds right now reports here.
+pub fn reporting() -> bool {
+    !UNREPORTED.with(|u| u.get())
+}
 
 static TOTAL_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static BLOCK_SIZE_TOKENS: AtomicUsize = AtomicUsize::new(0);
@@ -41,6 +73,9 @@ pub struct KvPoolSnapshot {
 /// Called by `PagedKvCache::new` with the block count and the exact
 /// device bytes it allocated across all layer pools.
 pub fn publish_pool(total_blocks: usize, pool_bytes: usize) {
+    if !reporting() {
+        return;
+    }
     TOTAL_BLOCKS.store(total_blocks, Ordering::Relaxed);
     FREE_BLOCKS.store(total_blocks, Ordering::Relaxed);
     POOL_BYTES.store(pool_bytes, Ordering::Relaxed);
@@ -50,12 +85,18 @@ pub fn publish_pool(total_blocks: usize, pool_bytes: usize) {
 /// Pool geometry for the capacity profile (MEM-9): tokens per block and
 /// all-layer bytes per block.
 pub fn publish_pool_geometry(block_size_tokens: usize, bytes_per_block: usize) {
+    if !reporting() {
+        return;
+    }
     BLOCK_SIZE_TOKENS.store(block_size_tokens, Ordering::Relaxed);
     BYTES_PER_BLOCK.store(bytes_per_block, Ordering::Relaxed);
 }
 
 /// Fixed per-sequence SSM state bytes (S_ssm, 0 for attention-only).
 pub fn publish_ssm_bytes_per_seq(bytes: usize) {
+    if !reporting() {
+        return;
+    }
     SSM_BYTES_PER_SEQ.store(bytes, Ordering::Relaxed);
 }
 
@@ -104,6 +145,9 @@ pub struct BudgetDecision {
 
 /// Called by `factory::build` each time the KV budget is computed.
 pub fn publish_budget_inputs(free_now_bytes: usize, kv_budget_bytes: usize) {
+    if !reporting() {
+        return;
+    }
     BUDGET_FREE_NOW.store(free_now_bytes, Ordering::Relaxed);
     BUDGET_BYTES.store(kv_budget_bytes, Ordering::Relaxed);
 }
@@ -117,6 +161,9 @@ pub fn publish_budget_decision(
     cotenants: usize,
     source_code: u8,
 ) {
+    if !reporting() {
+        return;
+    }
     BUDGET_USED_SO_FAR.store(used_so_far, Ordering::Relaxed);
     BUDGET_TOTAL.store(total_budget, Ordering::Relaxed);
     BUDGET_BASELINE.store(baseline_free.unwrap_or(0), Ordering::Relaxed);

@@ -534,3 +534,28 @@ fn phase_m_heterogeneous_layer_dims_use_per_layer_geometry() {
         "2 sliding + 2 full layers, K+V each"
     );
 }
+
+/// A sidecar's pool is built inside `kv_stats::Unreported`: it never shows
+/// in the process-wide numbers, at construction or later, and dropping it
+/// leaves them alone. (Other tests publish small pools concurrently, so the
+/// check is on this pool's unmistakable block count.)
+#[test]
+fn a_pool_built_unreported_stays_out_of_the_stats() {
+    const BLOCKS: usize = 7_777;
+    let gpu = MockGpuBackend::new();
+    let shown = || crate::kv_stats::snapshot().map(|p| p.total_blocks);
+    let mut cache = {
+        let _quiet = crate::kv_stats::Unreported::enter();
+        assert!(!crate::kv_stats::reporting());
+        PagedKvCache::new(test_config(), BLOCKS, &gpu).unwrap()
+    };
+    assert!(
+        crate::kv_stats::reporting(),
+        "the guard ends with its scope"
+    );
+    assert_ne!(shown(), Some(BLOCKS));
+    let block = cache.alloc_block().unwrap();
+    cache.free_block(block);
+    assert_ne!(shown(), Some(BLOCKS));
+    assert_eq!(cache.total_blocks(), BLOCKS);
+}

@@ -403,6 +403,9 @@ impl Model for TransformerModel {
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()
     }
+    fn num_total_blocks(&self) -> usize {
+        self.kv_cache.lock().total_blocks()
+    }
     fn reclaim_free_blocks(&self, needed: usize) -> usize {
         self.reclaim_free_blocks_dispatch(needed)
     }

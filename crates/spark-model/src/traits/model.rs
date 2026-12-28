@@ -845,6 +845,11 @@ pub trait Model: Send + Sync {
         0
     }
 
+    /// Blocks of this model's KV pool, free or not.
+    fn num_total_blocks(&self) -> usize {
+        0
+    }
+
     /// Free blocks after reclaiming LRU prefix-cache blocks (refcount 0,
     /// persisted when a tier is active) until at least `needed` are free
     /// or nothing more is evictable. The scheduler's pool guards call this

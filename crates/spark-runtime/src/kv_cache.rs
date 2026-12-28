@@ -440,6 +440,9 @@ pub struct PagedKvCache {
     /// Auxiliary planes, one per layer (see `aux.rs`); empty without.
     aux_pools: Vec<DevicePtr>,
     aux_block_bytes: usize,
+    /// Whether this pool is the one `kv_stats` shows: decided where it is
+    /// built (`kv_stats::Unreported`), kept for its life.
+    reports_stats: bool,
 }
 
 /// Clear the /v1/stats residency counters when the pool is torn down
@@ -447,7 +450,9 @@ pub struct PagedKvCache {
 /// KV reservation for a model that no longer holds one.
 impl Drop for PagedKvCache {
     fn drop(&mut self) {
-        crate::kv_stats::clear();
+        if self.reports_stats {
+            crate::kv_stats::clear();
+        }
     }
 }
 

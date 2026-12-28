@@ -80,7 +80,20 @@ impl PagedKvCache {
             config,
             aux_pools: Vec::new(),
             aux_block_bytes: 0,
+            reports_stats: crate::kv_stats::reporting(),
         })
+    }
+
+    /// Publishes the free-block count if this is the pool `kv_stats` shows.
+    fn report_free(&self) {
+        if self.reports_stats {
+            crate::kv_stats::set_free_blocks(self.free_blocks.len());
+        }
+    }
+
+    /// Blocks of the pool, free or not.
+    pub fn total_blocks(&self) -> usize {
+        self.num_blocks
     }
 
     /// Allocate a free block. Returns block index.
@@ -90,7 +103,7 @@ impl PagedKvCache {
             .pop()
             .ok_or_else(|| anyhow::anyhow!("KV cache exhausted: no free blocks"))?;
         self.block_ref_counts[idx as usize] = 1;
-        crate::kv_stats::set_free_blocks(self.free_blocks.len());
+        self.report_free();
         Ok(idx)
     }
 
@@ -159,7 +172,7 @@ impl PagedKvCache {
     pub fn try_alloc_block(&mut self) -> Option<u32> {
         let idx = self.free_blocks.pop()?;
         self.block_ref_counts[idx as usize] = 1;
-        crate::kv_stats::set_free_blocks(self.free_blocks.len());
+        self.report_free();
         Some(idx)
     }
 
@@ -180,7 +193,7 @@ impl PagedKvCache {
         self.block_ref_counts[idx] -= 1;
         if self.block_ref_counts[idx] == 0 {
             self.free_blocks.push(block_idx);
-            crate::kv_stats::set_free_blocks(self.free_blocks.len());
+            self.report_free();
             true
         } else {
             false
@@ -205,7 +218,7 @@ impl PagedKvCache {
         debug_assert!((block_idx as usize) < self.num_blocks);
         self.block_ref_counts[block_idx as usize] = 0;
         self.free_blocks.push(block_idx);
-        crate::kv_stats::set_free_blocks(self.free_blocks.len());
+        self.report_free();
     }
 
     /// Current reference count for a block.

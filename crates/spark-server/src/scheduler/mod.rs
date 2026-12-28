@@ -255,6 +255,14 @@ fn new_mtp_gate(use_mtp: bool, num_drafts: usize) -> Option<mtp_gate::MtpGate> {
     None
 }
 
+/// BAT-3: the slice of the pool that stays free for running sequences'
+/// growth; admission (and its spill guard) leaves it untouched. Taken from
+/// the pool of the model the scheduler serves NOW — read once at start it
+/// was the boot model's pool, whatever was loaded later.
+fn growth_reserve_blocks(pool_blocks: usize, reserve_pct: u8) -> usize {
+    pool_blocks * (reserve_pct.min(90) as usize) / 100
+}
+
 /// Which model of the process a scheduler serves. What exists once per
 /// process — the NVMe tier the handlers see, the spill directory (wiped at
 /// start) — belongs to the main model's scheduler; a sidecar's scheduler
@@ -307,11 +315,6 @@ pub fn run(
     growth_reserve_pct: u8,
     mut pacer: Option<crate::prefill_pacer::PrefillPacer>,
 ) {
-    // BAT-3: a slice of the pool stays free for running sequences'
-    // growth; admission (and its spill guard) must leave it untouched.
-    let growth_reserve_blocks = spark_runtime::kv_stats::snapshot()
-        .map(|p| p.total_blocks * (growth_reserve_pct.min(90) as usize) / 100)
-        .unwrap_or(0);
     // NVMe tier for the boot model; re-installed per hot-swap load.
     crate::kv_tier::bind_scheduler(kv_tier, role.is_main());
     // Per-model scheduler state — every binding here is REBOUND when a
@@ -732,7 +735,9 @@ pub fn run(
             for req in &new_reqs {
                 let prompt_len = req.prompt_len();
                 // BAT-3(a): admission may not consume the growth reserve.
-                let blocks_needed = prompt_len / block_size + 1 + growth_reserve_blocks;
+                let blocks_needed = prompt_len / block_size
+                    + 1
+                    + growth_reserve_blocks(model.num_total_blocks(), growth_reserve_pct);
                 while model.reclaim_free_blocks(blocks_needed) < blocks_needed && !active.is_empty()
                 {
                     let victim_idx = active
@@ -1125,6 +1130,13 @@ pub fn run(
 #[cfg(test)]
 mod vitals_tests {
     use super::{SchedulerHandle, SchedulerRole};
+
+    #[test]
+    fn the_growth_reserve_is_a_share_of_the_pool_capped_at_ninety_percent() {
+        assert_eq!(super::growth_reserve_blocks(1000, 10), 100);
+        assert_eq!(super::growth_reserve_blocks(1000, 100), 900);
+        assert_eq!(super::growth_reserve_blocks(0, 10), 0);
+    }
 
     #[test]
     fn two_schedulers_never_share_a_spill_directory() {
