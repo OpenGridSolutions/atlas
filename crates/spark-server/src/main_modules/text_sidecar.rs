@@ -360,7 +360,10 @@ fn run_job(model: &dyn spark_model::traits::Model, job: &Job) -> Result<Vec<f32>
     let mut seq = model.alloc_sequence()?;
     let stream = model.default_stream();
     let out = (|| -> Result<Vec<f32>> {
-        let logits = model.prefill(&job.tokens, &mut seq, stream)?;
+        // The chunked path, as the scheduler serves every request: the
+        // one-shot `prefill` has no other caller in production.
+        let n = job.tokens.len();
+        let logits = model.prefill_chunk(&job.tokens, &mut seq, 0, n, true, stream)?;
         model.synchronize(stream)?;
         match &job.kind {
             JobKind::Embed => model.pooled_hidden_f32(),
