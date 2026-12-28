@@ -206,7 +206,11 @@ pub(super) fn drain_pending_requests(
 /// non-contiguous w.r.t. `slot_idx` — pre-allocated slots stay valid
 /// in place across the swap_remove, and the per-slot CUDA graph cache
 /// stays warm because the seq never moved.
-pub(super) fn retire_finished_sequences(model: &dyn Model, active: &mut Vec<ActiveSeq>) {
+pub(super) fn retire_finished_sequences(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    prefilling: &[PrefillInProgress],
+) {
     if model.ep_protocol_v2() {
         // v2 EP: slots are pre-allocated and kept in place (see doc above);
         // just drop finished seqs, no compaction.
@@ -245,28 +249,57 @@ pub(super) fn retire_finished_sequences(model: &dyn Model, active: &mut Vec<Acti
         }
     }
 
-    // Phase 2: targets are the [0..n) slots not already held by a survivor
-    // (freed in Phase 1, or never occupied). There are exactly as many targets
-    // as survivors whose slot is out of range, so every survivor lands in
-    // [0..n) with a unique slot.
+    // Phase 2: targets are the [0..n) slots nobody holds (`migration_targets`).
+    // A survivor that finds none keeps its slot: the active set is then not
+    // contiguous until the next retirement, which costs the decode graph for
+    // those steps and nothing else.
     let n = survivors.len();
-    let occupied: std::collections::HashSet<usize> =
-        survivors.iter().map(|a| a.seq.slot_idx).collect();
-    let mut free_targets: Vec<usize> = (0..n).filter(|s| !occupied.contains(s)).collect();
+    let held: Vec<usize> = survivors
+        .iter()
+        .map(|a| a.seq.slot_idx)
+        .chain(prefilling.iter().map(|p| p.seq.slot_idx))
+        .collect();
+    let mut free_targets = migration_targets(n, &held);
     for a in survivors.iter_mut() {
-        if a.seq.slot_idx >= n {
-            match free_targets.pop() {
-                Some(target) => {
-                    if let Err(e) = model.compact_sequence(&mut a.seq, target) {
-                        tracing::error!("compact_sequence: {e:#}");
-                    }
-                }
-                None => tracing::error!(
-                    "retire: no free target for out-of-range slot {} (n={n})",
-                    a.seq.slot_idx
-                ),
-            }
+        if a.seq.slot_idx >= n
+            && let Some(target) = free_targets.pop()
+            && let Err(e) = model.compact_sequence(&mut a.seq, target)
+        {
+            tracing::error!("compact_sequence: {e:#}");
         }
     }
     *active = survivors;
+}
+
+/// The slots in `0..n` a surviving sequence may be moved to: those nobody
+/// holds. `held` are the slots of every live sequence — the survivors AND the
+/// sequences whose prompt is still being prefilled. A prefilling sequence is
+/// not in the active set yet, but it owns its slot: moving a survivor there
+/// copies the survivor's recurrent state over the prefilling sequence's and
+/// leaves both writing the same slot (Qwen4, 2026-12-28: answers garbled as
+/// soon as one request finished while another was mid-prefill).
+fn migration_targets(n: usize, held: &[usize]) -> Vec<usize> {
+    (0..n).filter(|s| !held.contains(s)).collect()
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::migration_targets;
+
+    #[test]
+    fn a_freed_slot_below_the_count_is_a_target() {
+        // Survivors in slots 1 and 3, slot 0 freed: 3 may move to 0.
+        assert_eq!(migration_targets(2, &[1, 3]), vec![0]);
+    }
+
+    #[test]
+    fn the_slot_of_a_prefilling_sequence_is_not_a_target() {
+        // One survivor in slot 2; slot 0 belongs to a sequence in prefill.
+        assert_eq!(migration_targets(1, &[2, 0]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn contiguous_survivors_need_no_target() {
+        assert_eq!(migration_targets(2, &[0, 1, 3]), Vec::<usize>::new());
+    }
 }

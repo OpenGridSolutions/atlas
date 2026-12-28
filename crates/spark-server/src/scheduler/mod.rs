@@ -1019,7 +1019,7 @@ pub fn run(
             );
         }
 
-        retire_finished_sequences(&*model, &mut active);
+        retire_finished_sequences(&*model, &mut active, &prefilling);
 
         // ── Swap-in: resume swapped sequences when blocks free up ──
         if let Some(ref mut spill) = spill_manager {
