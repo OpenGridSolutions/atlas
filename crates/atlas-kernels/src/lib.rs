@@ -211,6 +211,24 @@ pub struct TargetPtxSet {
     /// `[serving].decode_graphs_multiseq`: replay decode steps of two or
     /// more sequences as a CUDA graph (`None`: not released, eager path).
     pub decode_graphs_multiseq: Option<bool>,
+    /// `[serving].sidecars`: the checkpoint ids that may be loaded next to
+    /// this model when it is switched in with sidecars. Empty: none.
+    pub sidecars: &'static [&'static str],
+    /// `[serving.sidecar]`: what the model runs with as a sidecar; `None`:
+    /// it cannot be one.
+    pub sidecar: Option<SidecarServing>,
+}
+
+/// `[serving.sidecar]` of a MODEL.toml (docs/design/sidecar-models.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarServing {
+    /// Sequences the sidecar serves at a time.
+    pub sessions: u32,
+    /// Context window per sequence in tokens; `None`: the model's own.
+    pub window: Option<u32>,
+    /// Device memory a main model keeps free for it, in GiB: its weights,
+    /// its KV pool and its working buffers.
+    pub reserve_gib: u32,
 }
 
 /// The `[estimate]` profile of the target whose `[model].hf_id` equals

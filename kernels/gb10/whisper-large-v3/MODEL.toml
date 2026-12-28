@@ -54,3 +54,12 @@ hidden_size = 1280
 # transcription runs at a time.
 # Measure again when batch size or prefill change.
 concurrency = 1
+
+# As a sidecar next to a main model that lists it (Qwen4): one
+# transcription at a time, as when it is loaded alone. `reserve_gib`:
+# 3 GiB weights (BF16 resident) plus the working buffers of one 30 s
+# window. PROVISIONAL until measured on the GPU
+# (docs/design/sidecar-models.md step 3).
+[serving.sidecar]
+sessions = 1
+reserve_gib = 6

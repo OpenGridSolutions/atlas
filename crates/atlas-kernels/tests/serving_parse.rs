@@ -199,3 +199,89 @@ fn only_chandra_replays_batched_decode_as_a_graph() {
         );
     }
 }
+
+// ── Sidecars (docs/design/sidecar-models.md) ──
+
+use build_serving::{SidecarRaw, serving_as_sidecar, serving_sidecars};
+
+#[test]
+fn a_main_model_lists_the_sidecars_it_allows() {
+    let toml = "[serving]\nsessions = 4\nsidecars = [\"a/ocr\", \"b/embed\"]\n";
+    assert_eq!(serving_sidecars(toml, "test"), ["a/ocr", "b/embed"]);
+    assert!(serving_sidecars("[serving]\nsessions = 4\n", "test").is_empty());
+    assert!(serving_sidecars("[model]\nname = \"x\"\n", "test").is_empty());
+}
+
+#[test]
+#[should_panic(expected = "names a model twice")]
+fn a_sidecar_listed_twice_fails_the_build() {
+    serving_sidecars("[serving]\nsidecars = [\"a/ocr\", \"a/ocr\"]\n", "test");
+}
+
+#[test]
+fn a_model_says_what_it_runs_with_as_a_sidecar() {
+    let toml = "[serving]\nsessions = 11\n\n[serving.sidecar]\nsessions = 2\nreserve_gib = 18\n";
+    assert_eq!(
+        serving_as_sidecar(toml, "test"),
+        Some(SidecarRaw {
+            sessions: 2,
+            window: None,
+            reserve_gib: 18
+        })
+    );
+    // The section does not disturb the model's own session count.
+    assert_eq!(serving_sessions(toml, "test"), Some(11));
+    assert_eq!(
+        serving_as_sidecar("[serving]\nsessions = 11\n", "test"),
+        None
+    );
+}
+
+#[test]
+#[should_panic(expected = "needs `reserve_gib`")]
+fn a_sidecar_section_without_its_reserve_fails_the_build() {
+    serving_as_sidecar("[serving.sidecar]\nsessions = 2\n", "test");
+}
+
+#[test]
+#[should_panic(expected = "unknown key [serving.sidecar].pool")]
+fn an_unknown_sidecar_key_fails_the_build() {
+    serving_as_sidecar(
+        "[serving.sidecar]\nsessions = 2\nreserve_gib = 8\npool = 1\n",
+        "test",
+    );
+}
+
+/// What ships: Qwen4 allows four sidecars; Chandra, the dense 8B models and
+/// Whisper can be one, each with a reserve.
+#[test]
+fn shipped_sidecar_declarations_parse() {
+    let qwen4 = parse_serving(&kernel_dir("qwen4-35b-a3b"));
+    assert_eq!(
+        qwen4.sidecars,
+        [
+            "datalab-to/chandra-ocr-2",
+            "Qwen/Qwen3-Embedding-8B",
+            "Qwen/Qwen3-Reranker-8B",
+            "openai/whisper-large-v3"
+        ]
+    );
+    assert!(qwen4.as_sidecar.is_none(), "Qwen4 is a main model only");
+    for model in ["chandra-ocr-2", "qwen3-dense-8b", "whisper-large-v3"] {
+        let serving = parse_serving(&kernel_dir(model));
+        let sidecar = serving
+            .as_sidecar
+            .unwrap_or_else(|| panic!("{model}: no [serving.sidecar]"));
+        assert!(
+            sidecar.reserve_gib >= 4,
+            "{model}: reserve below its weights"
+        );
+        assert!(
+            serving.sidecars.is_empty(),
+            "{model}: a sidecar brings no sidecars"
+        );
+    }
+    // A model that declares nothing allows nothing and cannot be a sidecar.
+    let other = parse_serving(&kernel_dir("qwen3-next-80b-a3b"));
+    assert!(other.sidecars.is_empty() && other.as_sidecar.is_none());
+}

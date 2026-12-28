@@ -68,3 +68,13 @@ sessions = 26
 # the highest level measured.
 # Measure again when batch size or prefill change.
 concurrency = 8
+
+# As a sidecar next to a main model that lists it (Qwen4), for both
+# checkpoints of this target (Embedding and Reranker): four inputs at a
+# time of up to 8192 tokens. `reserve_gib`: 14 GiB weights, the KV pool of
+# the four windows, working buffers. PROVISIONAL until measured on the GPU
+# (docs/design/sidecar-models.md step 3).
+[serving.sidecar]
+sessions = 4
+window = 8192
+reserve_gib = 20

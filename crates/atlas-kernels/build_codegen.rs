@@ -191,6 +191,8 @@ pub(super) fn generate_target_ptx_rs(
              \x20           moe_prefill_transpose: {:?},\n\
              \x20           concurrency: {:?},\n\
              \x20           decode_graphs_multiseq: {:?},\n\
+             \x20           sidecars: &[{}],\n\
+             \x20           sidecar: {},\n\
              \x20       }},\n",
             target.model, target.quant,
             fmt_cat(&target.sampling_thinking_text),
@@ -252,6 +254,20 @@ pub(super) fn generate_target_ptx_rs(
             target.serving.moe_prefill_transpose,
             target.serving.concurrency,
             target.serving.decode_graphs_multiseq,
+            target
+                .serving
+                .sidecars
+                .iter()
+                .map(|s| format!("{s:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            match target.serving.as_sidecar {
+                None => "None".to_string(),
+                Some(s) => format!(
+                    "Some(SidecarServing {{ sessions: {}, window: {:?}, reserve_gib: {} }})",
+                    s.sessions, s.window, s.reserve_gib
+                ),
+            },
         ));
     }
     g.push_str("    ]\n}\n");

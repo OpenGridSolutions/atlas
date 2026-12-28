@@ -99,3 +99,14 @@ sessions = 4
 # 29 / 32 / 45 / 45 tokens/s at 1 / 2 / 4 / 8 at once, 300-token answers.
 # Measure again when batch size or prefill change.
 concurrency = 4
+# Models that may be loaded NEXT TO this one when it is switched in with
+# sidecars (`{"model": …, "sidecars": true}`, docs/design/sidecar-models.md),
+# one at a time. The KV pool is then sized smaller by the largest reserve of
+# these models' `[serving.sidecar]`; without sidecars nothing runs next to
+# it and it has the whole pool.
+sidecars = [
+    "datalab-to/chandra-ocr-2",
+    "Qwen/Qwen3-Embedding-8B",
+    "Qwen/Qwen3-Reranker-8B",
+    "openai/whisper-large-v3",
+]
