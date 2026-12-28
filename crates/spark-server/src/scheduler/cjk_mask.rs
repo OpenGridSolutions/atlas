@@ -112,21 +112,13 @@ pub fn build_mask(tokenizer: &crate::tokenizer::ChatTokenizer) -> Vec<bool> {
         .collect()
 }
 
-struct Cell(Arc<[bool]>);
-
-static MASK: arc_swap::ArcSwapOption<Cell> = arc_swap::ArcSwapOption::const_empty();
-
-/// Install the mask of the loaded model (`None`: suppression off).
-pub fn install(mask: Option<Arc<[bool]>>) {
-    MASK.store(mask.map(|m| Arc::new(Cell(m))));
-}
-
+/// The mask of the model this scheduler thread serves (`None`: off).
 pub fn mask() -> Option<Arc<[bool]>> {
-    MASK.load().as_ref().map(|c| c.0.clone())
+    super::sampling_state::with(|s| s.cjk_mask.clone())
 }
 
 pub fn active() -> bool {
-    MASK.load().is_some()
+    super::sampling_state::with(|s| s.cjk_mask.is_some())
 }
 
 /// False iff suppression is on and `token` is masked.

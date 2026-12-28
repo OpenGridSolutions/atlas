@@ -624,6 +624,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         tool_call_start_token,
         tool_call_end_token,
         grammar_engine,
+        sampling: tokenizer_sampling,
     } = serve_phases::resolve_tokenizer_runtime(
         &args,
         &mut config,
@@ -1208,6 +1209,7 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
         spontaneous_think_budget: scheduler_spontaneous_think_budget,
         num_drafts,
         speculative: use_speculative,
+        sampling: serve_phases::sampling_state_for(tokenizer_sampling, &ptx_set.behavior),
     };
     let scheduler_run_handle = scheduler_handle.clone();
     let scheduler_hotswap = hotswap_ctx.clone();

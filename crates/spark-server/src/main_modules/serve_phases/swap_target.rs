@@ -146,8 +146,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         args.high_speed_swap,
     )?;
 
-    // Install the remaining per-model globals (loop-watchdog flag,
-    // watchdog params, TSCG) + emit the behavior audit log.
+    // Behaviour audit log (and the TSCG flag).
     super::log_behavior_audit(args, &ptx_set);
 
     let behavior = {
@@ -195,6 +194,7 @@ pub(crate) fn prepare_swap_target(args: &cli::ServeArgs, model_id: &str) -> Resu
         spontaneous_think_budget,
         num_drafts: super::config::num_drafts_for(args, &ptx_set),
         speculative: super::config::speculative_for(args, &ptx_set),
+        sampling: super::sampling_state_for(tr.sampling, &ptx_set.behavior),
     };
 
     Ok(PreparedSwap {

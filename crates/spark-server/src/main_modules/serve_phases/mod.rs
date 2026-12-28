@@ -40,6 +40,7 @@ pub(super) use preseed::{registered_model_checked, run_boot_preseed};
 pub(super) use runtime::{
     SamplingDefaults, load_eos_tokens, load_sampling_defaults, log_behavior_audit,
     log_response_store_audit, open_dump_writer, resolve_model_name, resolve_tool_call_parser,
+    sampling_state_for,
 };
 #[cfg(feature = "cuda")]
 pub(super) use swap_target::{prepare_swap_target, target_key};

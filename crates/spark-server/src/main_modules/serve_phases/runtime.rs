@@ -147,6 +147,29 @@ pub(crate) fn log_response_store_audit(
     }
 }
 
+/// The model's `[behavior]` part of its sampling state, added to what its
+/// tokenizer yields (`resolve_tokenizer_runtime`).
+pub(crate) fn sampling_state_for(
+    mut from_tokenizer: crate::scheduler::SamplingState,
+    behavior: &atlas_kernels::ModelBehavior,
+) -> std::sync::Arc<crate::scheduler::SamplingState> {
+    from_tokenizer.enable_loop_watchdog = behavior.enable_loop_watchdog;
+    from_tokenizer.watchdog = crate::scheduler::WatchdogParams {
+        think_loop_min_repeats: behavior.think_loop_min_repeats as usize,
+        think_loop_scan_window: behavior.think_loop_scan_window as usize,
+        confidence_early_stop: behavior.confidence_early_stop,
+        confidence_run_length: behavior.confidence_run_length,
+        fuzzy_repeat_tolerance_div: behavior.fuzzy_repeat_tolerance_div as usize,
+        max_inter_tool_prose: behavior.max_inter_tool_prose,
+        max_post_think_content_tokens: behavior.max_post_think_content_tokens,
+        rollback_resteer: behavior.rollback_resteer,
+    };
+    std::sync::Arc::new(from_tokenizer)
+}
+
+/// Logs the model's behaviour settings and installs the process-wide TSCG
+/// flag. The settings the scheduler samples with go through
+/// [`sampling_state_for`].
 pub(crate) fn log_behavior_audit(args: &cli::ServeArgs, ptx_set: &atlas_kernels::TargetPtxSet) {
     if !ptx_set.behavior.thinking_in_tools {
         tracing::info!("Model behavior: thinking disabled when tools active (MODEL.toml)");
@@ -164,7 +187,6 @@ pub(crate) fn log_behavior_audit(args: &cli::ServeArgs, ptx_set: &atlas_kernels:
         },
         ptx_set.behavior.thinking_default,
     );
-    crate::scheduler::set_enable_loop_watchdog(ptx_set.behavior.enable_loop_watchdog);
     if ptx_set.behavior.enable_loop_watchdog {
         tracing::info!(
             "Model behavior: content-loop watchdog ENABLED (period-{}…{} repetition detector)",
@@ -184,18 +206,7 @@ pub(crate) fn log_behavior_audit(args: &cli::ServeArgs, ptx_set: &atlas_kernels:
              Use only for empirical-test runs — re-enable for production."
         );
     }
-    // Phase-A: per-model watchdog tunables from MODEL.toml [behavior].
     let b = &ptx_set.behavior;
-    crate::scheduler::set_watchdog_params(crate::scheduler::WatchdogParams {
-        think_loop_min_repeats: b.think_loop_min_repeats as usize,
-        think_loop_scan_window: b.think_loop_scan_window as usize,
-        confidence_early_stop: b.confidence_early_stop,
-        confidence_run_length: b.confidence_run_length,
-        fuzzy_repeat_tolerance_div: b.fuzzy_repeat_tolerance_div as usize,
-        max_inter_tool_prose: b.max_inter_tool_prose,
-        max_post_think_content_tokens: b.max_post_think_content_tokens,
-        rollback_resteer: b.rollback_resteer,
-    });
     if !b.confidence_early_stop {
         tracing::info!("Model behavior: F2 confidence early-stop DISABLED");
     }

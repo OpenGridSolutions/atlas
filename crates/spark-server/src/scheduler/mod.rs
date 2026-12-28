@@ -39,6 +39,7 @@ mod prefill_b_step;
 mod repetition;
 mod rollback;
 mod sample_step;
+mod sampling_state;
 mod spec_step;
 mod ssm_decode_ring;
 mod types;
@@ -57,18 +58,11 @@ use decode_logits_seq::*;
 use decode_logits_step::*;
 use decode_step::*;
 use emit_step::*;
+pub use helpers::DigitTok;
+pub use helpers::WatchdogParams;
 pub use helpers::disable_watchdogs;
-pub use helpers::set_boundary_token_mask;
-pub use helpers::set_enable_loop_watchdog;
-pub use helpers::set_fence_token_mask;
-pub use helpers::set_im_start_hard_stop;
-pub use helpers::set_mid_word_token_mask;
-pub use helpers::set_numeric_token_mask;
-pub use helpers::set_tool_response_hard_stop;
 use helpers::*;
 pub use helpers::{CONTENT_LOOP_PERIOD_MAX, CONTENT_LOOP_PERIOD_MIN};
-pub use helpers::{DigitTok, set_numeric_token_values};
-pub use helpers::{WatchdogParams, set_watchdog_params};
 use lifecycle::*;
 use logprobs::*;
 use mod_helpers::*;
@@ -80,6 +74,7 @@ use prefill_b_step::*;
 use repetition::*;
 use rollback::{RollbackOutcome, rollback_to_boundary};
 use sample_step::*;
+pub use sampling_state::SamplingState;
 use spec_step::*;
 use ssm_decode_ring::SsmDecodeRing;
 pub use types::ControlMsg;
@@ -162,6 +157,8 @@ pub struct SchedulerModelParams {
     pub num_drafts: usize,
     /// Speculative decoding is released for this model (`speculative_for`).
     pub speculative: bool,
+    /// Token masks, hard stops and watchdog settings of this model.
+    pub sampling: Arc<SamplingState>,
 }
 
 /// Result of a hot-swap load: the rebuilt model, its scheduler params, and
@@ -286,7 +283,9 @@ pub fn run(
         mut spontaneous_think_budget,
         num_drafts: model_num_drafts,
         speculative: mut use_speculative,
+        sampling,
     } = params;
+    sampling_state::install(sampling);
     let mut model = model;
     model
         .bind_gpu_to_thread()
@@ -436,6 +435,7 @@ pub fn run(
                     grammar_engine = p.grammar_engine;
                     spontaneous_think_budget = p.spontaneous_think_budget;
                     use_speculative = p.speculative;
+                    sampling_state::install(p.sampling);
                     use_mtp = use_speculative && model.has_proposer();
                     num_drafts = drafts_per_step(spec_on(use_mtp), p.num_drafts);
                     mtp_gate = new_mtp_gate(use_mtp, num_drafts);

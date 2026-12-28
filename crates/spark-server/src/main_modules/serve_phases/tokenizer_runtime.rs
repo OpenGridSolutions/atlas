@@ -23,6 +23,9 @@ pub(crate) struct TokenizerRuntime {
     pub(crate) tool_call_start_token: Option<u32>,
     pub(crate) tool_call_end_token: Option<u32>,
     pub(crate) grammar_engine: Option<crate::grammar::GrammarEngine>,
+    /// Token masks and hard stops the tokenizer yields. The caller adds the
+    /// model's `[behavior]` settings and hands the whole to the scheduler.
+    pub(crate) sampling: crate::scheduler::SamplingState,
 }
 
 /// The reasoning format of a model: the `[reasoning]` entry of
@@ -51,6 +54,7 @@ pub(crate) fn resolve_tokenizer_runtime(
     suppress_cjk_tokens: bool,
 ) -> TokenizerRuntime {
     use crate::{grammar, reasoning_parser};
+    let mut sampling = crate::scheduler::SamplingState::default();
 
     let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
     if tokenizer_vocab > 0 && tokenizer_vocab < config.vocab_size {
@@ -141,9 +145,9 @@ pub(crate) fn resolve_tokenizer_runtime(
                 }
             }
         }
-        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(mask));
-        crate::scheduler::set_numeric_token_values(std::sync::Arc::from(values));
-        crate::scheduler::set_fence_token_mask(std::sync::Arc::from(fence_mask));
+        sampling.numeric_token_mask = Some(std::sync::Arc::from(mask));
+        sampling.numeric_token_values = Some(std::sync::Arc::from(values));
+        sampling.fence_token_mask = Some(std::sync::Arc::from(fence_mask));
         tracing::info!(
             "Numeric-token mask: {numeric_count}/{vocab_size} ids classified \
              as digit-runs (digit-normalized content-loop path active)"
@@ -184,7 +188,7 @@ pub(crate) fn resolve_tokenizer_runtime(
                 boundary_count += 1;
             }
         }
-        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(mask));
+        sampling.boundary_token_mask = Some(std::sync::Arc::from(mask));
         tracing::info!(
             "Boundary-token mask: {boundary_count}/{vocab_size} ids end in a \
              newline / sentence boundary (Phase-C rollback-to-boundary active)"
@@ -214,15 +218,14 @@ pub(crate) fn resolve_tokenizer_runtime(
                 mid_word_count += 1;
             }
         }
-        crate::scheduler::set_mid_word_token_mask(std::sync::Arc::from(mask));
+        sampling.mid_word_token_mask = Some(std::sync::Arc::from(mask));
         tracing::info!(
             "Mid-word token mask: {mid_word_count}/{vocab_size} ids end in alphanumeric \
              (mid-word </think> defer active during thinking)"
         );
     }
 
-    // CJK suppression (MODEL.toml `suppress_cjk_tokens`): installed or
-    // cleared on every boot and swap, so model B never inherits model A's.
+    // CJK suppression (MODEL.toml `suppress_cjk_tokens`).
     {
         let mask = suppress_cjk_tokens.then(|| crate::scheduler::cjk_mask::build_mask(tokenizer));
         if let Some(m) = &mask {
@@ -232,7 +235,7 @@ pub(crate) fn resolve_tokenizer_runtime(
                 m.len()
             );
         }
-        crate::scheduler::cjk_mask::install(mask.map(std::sync::Arc::from));
+        sampling.cjk_mask = mask.map(std::sync::Arc::from);
     }
 
     if let Some(tid) = think_end_token {
@@ -254,7 +257,7 @@ pub(crate) fn resolve_tokenizer_runtime(
         if !eos_tokens.contains(&id) {
             eos_tokens.push(id);
         }
-        crate::scheduler::set_im_start_hard_stop(id);
+        sampling.im_start_hard_stop = Some(id);
         tracing::info!("ChatML role-boundary hard stop: <|im_start|> (id {id}) registered");
     }
 
@@ -270,7 +273,7 @@ pub(crate) fn resolve_tokenizer_runtime(
         .ok()
         .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
     if let Some(id) = tool_response_id {
-        crate::scheduler::set_tool_response_hard_stop(id);
+        sampling.tool_response_hard_stop = Some(id);
         tracing::info!("Tool-response hard stop: <tool_response> (id {id}) registered");
     }
 
@@ -335,5 +338,6 @@ pub(crate) fn resolve_tokenizer_runtime(
         tool_call_start_token,
         tool_call_end_token,
         grammar_engine,
+        sampling,
     }
 }

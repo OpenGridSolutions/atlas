@@ -435,52 +435,46 @@ fn forced_token_fastpath_enabled_by_falsy_or_junk() {
     assert!(parse_forced_token_fastpath(Some("yes")));
 }
 
-// ── Task 6 Phase 1.2: hot-swap re-install must take effect ──────────────
+// ── The accessors read the state installed for the calling thread ──────
 
 #[test]
-fn second_mask_install_replaces_the_first() {
-    // Regression: these were OnceLock statics whose second `set()` was a
-    // silent no-op — loading model B kept model A's masks (silently wrong
-    // sampling). After the ArcSwap conversion a re-install MUST win.
+fn the_accessors_read_the_installed_state_and_a_second_install_wins() {
+    use crate::scheduler::sampling_state::{SamplingState, install};
     let a: std::sync::Arc<[bool]> = std::sync::Arc::from(vec![true, false]);
     let b: std::sync::Arc<[bool]> = std::sync::Arc::from(vec![false, true, true]);
-
-    set_numeric_token_mask(a.clone());
-    set_boundary_token_mask(a.clone());
-    set_mid_word_token_mask(a.clone());
+    install(std::sync::Arc::new(SamplingState {
+        numeric_token_mask: Some(a.clone()),
+        boundary_token_mask: Some(a.clone()),
+        mid_word_token_mask: Some(a),
+        enable_loop_watchdog: true,
+        watchdog: WatchdogParams {
+            max_inter_tool_prose: 111,
+            ..WatchdogParams::default()
+        },
+        ..SamplingState::default()
+    }));
     assert_eq!(numeric_token_mask().unwrap().len(), 2);
-
-    set_numeric_token_mask(b.clone());
-    set_boundary_token_mask(b.clone());
-    set_mid_word_token_mask(b.clone());
-    assert_eq!(numeric_token_mask().unwrap().len(), 3);
-    assert_eq!(boundary_token_mask().unwrap().len(), 3);
-    assert_eq!(mid_word_token_mask().unwrap().len(), 3);
-}
-
-#[test]
-fn second_watchdog_params_install_replaces_the_first() {
-    let p = WatchdogParams {
-        max_inter_tool_prose: 111,
-        ..WatchdogParams::default()
-    };
-    set_watchdog_params(p);
+    assert!(enable_loop_watchdog());
     assert_eq!(watchdog_params().max_inter_tool_prose, 111);
 
-    set_watchdog_params(WatchdogParams {
-        max_inter_tool_prose: 222,
-        ..p
-    });
-    assert_eq!(watchdog_params().max_inter_tool_prose, 222);
-
-    // Restore defaults — other tests may exercise code paths that read
-    // the process-global params.
-    set_watchdog_params(WatchdogParams::default());
-
-    set_enable_loop_watchdog(true);
-    assert!(enable_loop_watchdog());
-    set_enable_loop_watchdog(false);
+    // The next model: other masks, watchdog off, default tunables.
+    install(std::sync::Arc::new(SamplingState {
+        numeric_token_mask: Some(b.clone()),
+        boundary_token_mask: Some(b),
+        ..SamplingState::default()
+    }));
+    assert_eq!(numeric_token_mask().unwrap().len(), 3);
+    assert_eq!(boundary_token_mask().unwrap().len(), 3);
+    assert!(
+        mid_word_token_mask().is_none(),
+        "a mask the new model lacks must not survive"
+    );
     assert!(!enable_loop_watchdog());
+    assert_eq!(
+        watchdog_params().max_inter_tool_prose,
+        WatchdogParams::default().max_inter_tool_prose
+    );
+    install(std::sync::Arc::new(SamplingState::default()));
 }
 
 // ── Counting exemption (digit_tail_is_monotonic) ──

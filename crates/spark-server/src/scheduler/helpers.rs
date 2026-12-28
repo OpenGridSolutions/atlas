@@ -22,32 +22,15 @@ pub fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
 /// with `load(Ordering::Relaxed)` on the emit path — no atomicity contract
 /// beyond "set once before the first request lands", which is guaranteed
 /// by the main.rs init ordering.
-static IM_START_HARD_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Install the ChatML role-boundary hard-stop. Called once from `main.rs`
-/// at startup when `<|im_start|>` resolves to a single token id. Noop when
-/// called with 0.
-pub fn set_im_start_hard_stop(id: u32) {
-    IM_START_HARD_STOP.store(id, std::sync::atomic::Ordering::Relaxed);
-}
-
 #[inline]
 pub fn im_start_hard_stop() -> Option<u32> {
-    let id = IM_START_HARD_STOP.load(std::sync::atomic::Ordering::Relaxed);
-    if id == 0 { None } else { Some(id) }
+    super::sampling_state::with(|s| s.im_start_hard_stop)
 }
 
-/// Fix B (2026-06-05): global hard-stop token for the `<tool_response>` control
-/// token. Set once at startup from `tokenizer_runtime.rs` when `<tool_response>`
-/// resolves to a single token id; mirrors the `<|im_start|>` hard-stop above.
-/// 0 = unset / no hard-stop.
-static TOOL_RESPONSE_HARD_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub fn set_tool_response_hard_stop(id: u32) {
-    TOOL_RESPONSE_HARD_STOP.store(id, std::sync::atomic::Ordering::Relaxed);
-}
+/// The `<tool_response>` control token as a single id, if the model's
+/// tokenizer has it (2026-06-05, mirrors the `<|im_start|>` hard stop).
 pub fn tool_response_hard_stop() -> Option<u32> {
-    let id = TOOL_RESPONSE_HARD_STOP.load(std::sync::atomic::Ordering::Relaxed);
-    if id == 0 { None } else { Some(id) }
+    super::sampling_state::with(|s| s.tool_response_hard_stop)
 }
 // ── Sampling defaults (SSOT) ────────────────────────────────────────────────
 // All SamplingParams constructors reference these constants. Change here, not
@@ -201,22 +184,10 @@ pub fn disable_watchdogs() -> bool {
     })
 }
 
-/// Per-model (`ModelBehavior.enable_loop_watchdog`) — an AtomicBool, NOT a
-/// OnceLock: a model hot-swap re-installs it and the new value must take
-/// effect (Task 6 Phase 1.2; OnceLock's second `set()` is a silent no-op).
-static ENABLE_LOOP_WATCHDOG: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Install the per-model loop-watchdog flag (boot and every hot-swap).
-pub fn set_enable_loop_watchdog(enabled: bool) {
-    ENABLE_LOOP_WATCHDOG.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Read the per-model loop-watchdog flag. Defaults to `false` until
-/// `set_enable_loop_watchdog` runs (boot order: weights → behavior
-/// plumbing → scheduler start).
+/// The loaded model's `[behavior].enable_loop_watchdog`; `false` until the
+/// scheduler has installed its model's sampling state.
 pub fn enable_loop_watchdog() -> bool {
-    ENABLE_LOOP_WATCHDOG.load(std::sync::atomic::Ordering::Relaxed)
+    super::sampling_state::with(|s| s.enable_loop_watchdog)
 }
 
 // ── Grammar forced-token fast-path (xgrammar Tier 3b) ───────────────────────
@@ -359,25 +330,10 @@ impl Default for WatchdogParams {
     }
 }
 
-/// Per-model — ArcSwap, NOT OnceLock: a hot-swap re-installs the params
-/// and the new values must take effect (Task 6 Phase 1.2).
-static WATCHDOG_PARAMS: arc_swap::ArcSwapOption<WatchdogParams> =
-    arc_swap::ArcSwapOption::const_empty();
-
-/// Install the per-model watchdog tunables (boot and every hot-swap).
-pub fn set_watchdog_params(p: WatchdogParams) {
-    WATCHDOG_PARAMS.store(Some(std::sync::Arc::new(p)));
-}
-
-/// Read the per-model watchdog tunables. Returns the historical-default
-/// `WatchdogParams` until `set_watchdog_params` runs — so unit tests and
-/// any pre-boot caller see exactly the old hardcoded constants.
+/// The loaded model's watchdog tunables; the historical defaults until the
+/// scheduler has installed its model's sampling state.
 pub fn watchdog_params() -> WatchdogParams {
-    WATCHDOG_PARAMS
-        .load()
-        .as_deref()
-        .copied()
-        .unwrap_or(DEFAULT_WATCHDOG_PARAMS)
+    super::sampling_state::with(|s| s.watchdog)
 }
 
 /// `mask[id] == true` iff token `id` decodes to a pure ASCII-digit run
@@ -387,31 +343,9 @@ pub fn watchdog_params() -> WatchdogParams {
 /// 1.2; OnceLock silently kept model A's mask). Drives the
 /// digit-normalized content-loop path. Fail-open: never set (or build
 /// failed) → normalized path inert, the exact detector is unaffected.
-static NUMERIC_TOKEN_MASK: arc_swap::ArcSwapOption<MaskCell> =
-    arc_swap::ArcSwapOption::const_empty();
-
-/// Sized wrapper: `Arc<[bool]>` is a fat pointer, which arc-swap cannot
-/// store directly (`RefCnt` needs `T: Sized`). The extra indirection is
-/// one pointer chase on a lock-free load — irrelevant off the hot loop.
-struct MaskCell(std::sync::Arc<[bool]>);
-
-fn store_mask(cell: &arc_swap::ArcSwapOption<MaskCell>, mask: std::sync::Arc<[bool]>) {
-    cell.store(Some(std::sync::Arc::new(MaskCell(mask))));
-}
-
-fn load_mask(cell: &arc_swap::ArcSwapOption<MaskCell>) -> Option<std::sync::Arc<[bool]>> {
-    cell.load().as_ref().map(|c| c.0.clone())
-}
-
-/// Install the numeric-token mask (boot and every hot-swap).
-pub fn set_numeric_token_mask(mask: std::sync::Arc<[bool]>) {
-    store_mask(&NUMERIC_TOKEN_MASK, mask);
-}
-
-/// Read the numeric-token mask. `None` until `set_numeric_token_mask`
-/// runs — callers must treat `None` as "normalized path disabled".
+/// The numeric-token mask; `None`: the normalized path is off.
 pub fn numeric_token_mask() -> Option<std::sync::Arc<[bool]>> {
-    load_mask(&NUMERIC_TOKEN_MASK)
+    super::sampling_state::with(|s| s.numeric_token_mask.clone())
 }
 
 /// `mask[id] == true` iff token `id` decodes to text ending in a
@@ -422,18 +356,9 @@ pub fn numeric_token_mask() -> Option<std::sync::Arc<[bool]>> {
 /// Fail-open: never set → rollback finds no boundary and the watchdog
 /// falls back to its hard stop. Per-model (built from the active
 /// tokenizer) — ArcSwap so a hot-swap re-install takes effect.
-static BOUNDARY_TOKEN_MASK: arc_swap::ArcSwapOption<MaskCell> =
-    arc_swap::ArcSwapOption::const_empty();
-
-/// Install the boundary-token mask (boot and every hot-swap).
-pub fn set_boundary_token_mask(mask: std::sync::Arc<[bool]>) {
-    store_mask(&BOUNDARY_TOKEN_MASK, mask);
-}
-
-/// Read the boundary-token mask. `None` until `set_boundary_token_mask`
-/// runs — callers must treat `None` as "no boundary info available".
+/// See above; `None` when the model's tokenizer yields no such mask.
 pub fn boundary_token_mask() -> Option<std::sync::Arc<[bool]>> {
-    load_mask(&BOUNDARY_TOKEN_MASK)
+    super::sampling_state::with(|s| s.boundary_token_mask.clone())
 }
 
 /// Per-token mid-word mask (2026-05-24): `mask[id]` is true iff the
@@ -453,19 +378,9 @@ pub fn boundary_token_mask() -> Option<std::sync::Arc<[bool]>> {
 /// retains full freedom to terminate thinking at any token. Per-model
 /// (built from the active tokenizer) — ArcSwap so a hot-swap re-install
 /// takes effect.
-static MID_WORD_TOKEN_MASK: arc_swap::ArcSwapOption<MaskCell> =
-    arc_swap::ArcSwapOption::const_empty();
-
-/// Install the mid-word token mask (boot and every hot-swap).
-pub fn set_mid_word_token_mask(mask: std::sync::Arc<[bool]>) {
-    store_mask(&MID_WORD_TOKEN_MASK, mask);
-}
-
-/// Read the mid-word token mask. `None` until `set_mid_word_token_mask`
-/// runs — callers must treat `None` as "no mid-word info available"
-/// and skip the suppression.
+/// See above; `None` when the model's tokenizer yields no such mask.
 pub fn mid_word_token_mask() -> Option<std::sync::Arc<[bool]>> {
-    load_mask(&MID_WORD_TOKEN_MASK)
+    super::sampling_state::with(|s| s.mid_word_token_mask.clone())
 }
 
 /// `mask[id] == true` iff token `id`'s decoded text contains an ODD
@@ -479,16 +394,9 @@ pub fn mid_word_token_mask() -> Option<std::sync::Arc<[bool]>> {
 /// because tokenization varies with sampling). Per-model — ArcSwap so
 /// a hot-swap re-install takes effect. Fail-open: never set → the
 /// toggle falls back to the atomic `code_fence_token` id.
-static FENCE_TOKEN_MASK: arc_swap::ArcSwapOption<MaskCell> = arc_swap::ArcSwapOption::const_empty();
-
-/// Install the fence-token mask (boot and every hot-swap).
-pub fn set_fence_token_mask(mask: std::sync::Arc<[bool]>) {
-    store_mask(&FENCE_TOKEN_MASK, mask);
-}
-
-/// Read the fence-token mask. `None` until `set_fence_token_mask` runs.
+/// See above; `None` when the model's tokenizer yields no such mask.
 pub fn fence_token_mask() -> Option<std::sync::Arc<[bool]>> {
-    load_mask(&FENCE_TOKEN_MASK)
+    super::sampling_state::with(|s| s.fence_token_mask.clone())
 }
 
 /// Per-id digit payload for tokens classified numeric by the
@@ -502,24 +410,10 @@ pub struct DigitTok {
     pub leading_space: bool,
 }
 
-/// Sized wrapper for the same arc-swap reason as [`MaskCell`].
-struct DigitCell(std::sync::Arc<[Option<DigitTok>]>);
-
-/// Per-id digit values (parallel to the numeric-token mask). Drives the
-/// counting exemption of the digit-normalized content-loop path.
-/// Per-model — ArcSwap. Fail-open: never set → no exemption, the
-/// normalized detector behaves exactly as before.
-static NUMERIC_TOKEN_VALUES: arc_swap::ArcSwapOption<DigitCell> =
-    arc_swap::ArcSwapOption::const_empty();
-
-/// Install the numeric-token values (boot and every hot-swap).
-pub fn set_numeric_token_values(vals: std::sync::Arc<[Option<DigitTok>]>) {
-    NUMERIC_TOKEN_VALUES.store(Some(std::sync::Arc::new(DigitCell(vals))));
-}
-
-/// Read the numeric-token values. `None` until installed.
+/// Per-id digit values, parallel to the numeric-token mask; `None`: no
+/// counting exemption.
 pub fn numeric_token_values() -> Option<std::sync::Arc<[Option<DigitTok>]>> {
-    NUMERIC_TOKEN_VALUES.load().as_ref().map(|c| c.0.clone())
+    super::sampling_state::with(|s| s.numeric_token_values.clone())
 }
 
 /// The counting exemption judges only the LAST this-many number
