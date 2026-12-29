@@ -362,9 +362,7 @@ impl ChatCompletionRequest {
         if self.thinking_token_budget.is_some() {
             return true;
         }
-        if let Some(ref rc) = self.reasoning
-            && rc.effort.is_some()
-        {
+        if self.requested_effort().is_some() {
             return true;
         }
         if let Some(ref kw) = self.chat_template_kwargs
@@ -376,6 +374,13 @@ impl ChatCompletionRequest {
             return true;
         }
         false
+    }
+
+    /// The effort the request names: `reasoning.effort`, else the top-level
+    /// `reasoning_effort` of the chat-completions API.
+    pub fn requested_effort(&self) -> Option<&str> {
+        let nested = self.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+        nested.or(self.reasoning_effort.as_deref())
     }
 
     pub fn resolve_thinking(&self, model_default: bool) -> (bool, Option<u32>) {
@@ -403,10 +408,8 @@ impl ChatCompletionRequest {
             return (budget > 0, Some(budget));
         }
 
-        // 3. OpenAI: reasoning.effort
-        if let Some(ref rc) = self.reasoning
-            && let Some(ref effort) = rc.effort
-        {
+        // 3. OpenAI: reasoning.effort / reasoning_effort
+        if let Some(effort) = self.requested_effort() {
             // The effort selects how much the model thinks (through the
             // chat template's level, `tokenizer::effort`), not a token
             // budget: the model ends its thinking itself. Only "none"

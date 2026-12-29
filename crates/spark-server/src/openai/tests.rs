@@ -381,6 +381,22 @@ fn reasoning_effort_sets_no_budget_none_turns_thinking_off() {
     assert_eq!(req.resolve_thinking(true), (false, Some(0)));
 }
 
+/// The top-level `reasoning_effort` counts like `reasoning.effort`.
+#[test]
+fn top_level_reasoning_effort_none_turns_thinking_off() {
+    let request = |effort: &str| -> ChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": effort,
+        }))
+        .expect("valid chat request")
+    };
+    assert_eq!(request("none").resolve_thinking(true), (false, Some(0)));
+    assert_eq!(request("low").resolve_thinking(false), (true, None));
+    assert!(request("low").thinking_explicitly_requested());
+}
+
 /// A budget the client names is kept.
 #[test]
 fn an_explicit_client_budget_is_kept() {
