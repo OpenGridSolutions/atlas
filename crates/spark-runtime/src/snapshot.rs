@@ -338,6 +338,8 @@ pub fn read_payload_into_arena(
     );
 
     let t0 = Instant::now();
+    let backed = arena.prefault(padded);
+    tracing::info!(?backed, "snapshot reload: arena backed with pages");
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECT)

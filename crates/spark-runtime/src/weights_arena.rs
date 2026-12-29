@@ -26,6 +26,9 @@ use anyhow::{Context, Result, bail};
 use crate::gpu::{DevicePtr, GpuBackend};
 use crate::weights::{WeightDtype, WeightStore};
 
+mod prefault;
+pub use prefault::PrefaultStats;
+
 /// One tensor's placement inside the arena. Also the snapshot manifest
 /// entry (ATLASRAW): field meanings, order, and types must stay stable
 /// within a `format_version` (postcard encodes fields positionally).
