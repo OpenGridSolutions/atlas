@@ -142,7 +142,7 @@ sidecars = ["datalab-to/chandra-ocr-2", "Qwen/Qwen3-Embedding-8B", "Qwen/Qwen3-R
 # sidecar (chandra-ocr-2/MODEL.toml)
 [serving.sidecar]
 sessions = 2        # what it runs with as a sidecar
-reserve_gib = 18    # measured in step 3
+reserve_gib = 22    # measured in step 3
 ```
 
 A model without `sidecars` allows none; a model without `[serving.sidecar]`

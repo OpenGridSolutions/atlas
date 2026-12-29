@@ -227,6 +227,10 @@ pub(crate) async fn run_switch(
             .sidecar_mode
             .load(std::sync::atomic::Ordering::Acquire);
         if from.as_deref() == Some(model.as_str()) && mode_now == mode.sidecars {
+            // The main model stays as it is; a sidecar next to it goes out,
+            // as after every main switch.
+            let _lock = state.sidecar_lock.lock().await;
+            super::sidecar_switch::unload_current(&state).await;
             return claim.finish(0, None);
         }
         tracing::info!(
