@@ -23,6 +23,7 @@ fn table() -> NodeTable {
                 reachable: true,
                 serving: true,
                 model: Some("m".into()),
+                sidecar: None,
                 condition: Some("ready".into()),
                 last_error: None,
             },

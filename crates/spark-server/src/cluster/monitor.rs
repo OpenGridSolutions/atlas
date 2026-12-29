@@ -69,6 +69,7 @@ impl Master {
                         reachable: false,
                         serving: false,
                         model: None,
+                        sidecar: None,
                         condition: None,
                         last_error: Some(e.to_string()),
                     },
@@ -96,6 +97,7 @@ impl Master {
                         reachable: true,
                         serving,
                         model: model.clone(),
+                        sidecar: v["sidecar"].as_str().map(str::to_string),
                         condition: condition.clone(),
                         last_error: if serving {
                             None

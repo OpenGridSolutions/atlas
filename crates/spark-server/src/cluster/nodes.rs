@@ -25,6 +25,8 @@ pub struct PeerStatus {
     /// May get traffic: reachable, loaded model is the desired one.
     pub serving: bool,
     pub model: Option<String>,
+    /// The sidecar that is in next to the node's main model.
+    pub sidecar: Option<String>,
     pub condition: Option<String>,
     pub last_error: Option<String>,
 }
@@ -136,6 +138,13 @@ impl NodeTable {
         Some(std::mem::replace(&mut *entry.status.lock(), status))
     }
 
+    /// The sidecar a finished sidecar switch left on the peer.
+    pub fn set_sidecar(&self, name: &str, sidecar: Option<String>) {
+        if let Some(entry) = self.peer(name) {
+            entry.status.lock().sidecar = sidecar;
+        }
+    }
+
     /// Take a peer out of rotation after a failed forward or switch.
     pub fn mark_not_serving(&self, name: &str, reachable: bool, why: &str) -> Option<PeerStatus> {
         let entry = self.peer(name)?;
@@ -237,6 +246,7 @@ impl NodeTable {
                         "reachable": st.reachable,
                         "serving": st.serving,
                         "model": st.model,
+                        "sidecar": st.sidecar,
                         "condition": st.condition,
                         "in_flight_requests": p.inflight(),
                         "last_error": st.last_error,

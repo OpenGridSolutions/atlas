@@ -273,6 +273,7 @@ impl Master {
                     reachable: true,
                     serving: self.desired().as_deref() == Some(model),
                     model: Some(model.to_string()),
+                    sidecar: None,
                     condition: Some("ready".into()),
                     last_error: None,
                 },

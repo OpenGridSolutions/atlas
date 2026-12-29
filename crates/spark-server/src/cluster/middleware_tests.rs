@@ -211,6 +211,7 @@ async fn a_dead_node_costs_a_recompute_not_an_error() {
                 reachable: true,
                 serving: true,
                 model: Some("m".into()),
+                sidecar: None,
                 condition: Some("ready".into()),
                 last_error: None,
             },

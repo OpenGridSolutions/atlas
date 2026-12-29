@@ -80,6 +80,9 @@ impl Master {
         });
         let (local_result, peer_results) =
             tokio::join!(local_fut, futures::future::join_all(peer_futs));
+        for r in peer_results.iter().filter(|r| r.ok) {
+            self.nodes.set_sidecar(&r.node, Some(sidecar.clone()));
+        }
         let mut nodes = vec![local_result];
         nodes.extend(peer_results);
         if !nodes.iter().any(|n| n.ok)

@@ -36,6 +36,10 @@ async fn the_master_switches_the_mode_and_the_sidecar_on_every_node() {
     assert_eq!(c.local.sidecar.lock().as_deref(), Some("ocr"));
     assert_eq!(c.master.target().sidecar.as_deref(), Some("ocr"));
     assert!(serving(&c, "dgx002"), "a sidecar switch takes no node out");
+    let state = c.master.state_json(c.local.as_ref());
+    assert_eq!(state["workers"][0]["sidecar"], "ocr");
+    assert_eq!(state["master"]["sidecar"], "ocr");
+    assert_eq!(state["desired_sidecar"], "ocr");
 
     // A main switch ends the sidecar everywhere.
     c.master
