@@ -54,7 +54,7 @@ def call(args, seed: int) -> dict:
         ],
         "max_tokens": 1500,
         "temperature": 0,
-        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     headers = {"Content-Type": "application/json"}
     if args.node:

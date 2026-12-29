@@ -58,7 +58,7 @@ def chat(url: str, model: str, text: str, max_tokens: int, pin: str | None):
         "messages": [{"role": "user", "content": text}],
         "max_tokens": max_tokens,
         "temperature": 0,
-        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     headers = {"Content-Type": "application/json"}
     if pin:

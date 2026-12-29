@@ -73,7 +73,7 @@ def chat(base: str, model: str, ctx: dict):
             "messages": [{"role": "user", "content": text}],
             "max_tokens": 300,
             "temperature": 0,
-            "enable_thinking": False,
+            "chat_template_kwargs": {"enable_thinking": False},
         },
     )
     return status, (body.get("usage") or {}).get("completion_tokens", 0)
