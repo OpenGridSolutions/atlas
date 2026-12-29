@@ -114,7 +114,7 @@ All through `POST /admin/models/switch` on the master, for all nodes.
 
 | Request | Loaded before | Result |
 |---|---|---|
-| `{"model": "<main>", "sidecars": true}` | anything | main model in sidecar mode, no sidecar yet |
+| `{"model": "<main>", "sidecars": true}` | anything | main model in sidecar mode, no sidecar yet (the same model in the same mode is not reloaded; a sidecar next to it is unloaded) |
 | `{"model": "<main>"}` | anything | main model alone; a sidecar that was in is unloaded |
 | `{"model": "<sidecar>"}` | main in sidecar mode that allows it | the sidecar next to the main model; another sidecar is unloaded first; the main model is not touched |
 | `{"model": "<sidecar>"}` | main without sidecar mode, or one that does not allow it | the model becomes the MAIN model, as today (Chandra alone at full speed) |

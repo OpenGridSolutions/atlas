@@ -95,9 +95,11 @@ impl GenSidecar {
 }
 
 /// KV pool of a sidecar: what its reserve leaves after the weights and a
-/// fixed share for buffers, state pools and working memory.
+/// fixed share for buffers, state pools, working memory and the copies a
+/// load quantizes (measured next to Qwen4: Chandra 4.5 GiB, the dense 8B
+/// models 5.1 GiB).
 pub(crate) fn pool_bytes(reserve_gib: u32, checkpoint_bytes: u64) -> Result<usize> {
-    const WORKING_BYTES: u64 = 4 << 30;
+    const WORKING_BYTES: u64 = 6 << 30;
     const MIN_POOL_BYTES: u64 = 1 << 30;
     let reserve = u64::from(reserve_gib) << 30;
     let pool = reserve
@@ -351,14 +353,14 @@ mod tests {
 
     #[test]
     fn the_pool_is_what_the_reserve_leaves_after_weights_and_working_memory() {
-        // Chandra: 18 GiB reserve, 10 GiB checkpoint, 4 GiB working → 4 GiB.
-        assert_eq!(pool_bytes(18, 10 * GIB).unwrap() as u64, 4 * GIB);
+        // Chandra: 22 GiB reserve, 10 GiB checkpoint, 6 GiB working → 6 GiB.
+        assert_eq!(pool_bytes(22, 10 * GIB).unwrap() as u64, 6 * GIB);
     }
 
     #[test]
     fn a_reserve_that_leaves_no_pool_is_refused() {
-        assert!(pool_bytes(14, 10 * GIB).is_err());
+        assert!(pool_bytes(16, 10 * GIB).is_err());
         assert!(pool_bytes(8, 10 * GIB).is_err());
-        assert!(pool_bytes(15, 10 * GIB).is_ok());
+        assert!(pool_bytes(17, 10 * GIB).is_ok());
     }
 }

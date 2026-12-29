@@ -71,10 +71,12 @@ concurrency = 8
 
 # As a sidecar next to a main model that lists it (Qwen4), for both
 # checkpoints of this target (Embedding and Reranker): four inputs at a
-# time of up to 8192 tokens. `reserve_gib`: 14 GiB weights, the KV pool of
-# the four windows, working buffers. PROVISIONAL until measured on the GPU
-# (docs/design/sidecar-models.md step 3).
+# time of up to 8192 tokens. `reserve_gib`: 14.1 GiB (Embedding) or
+# 15.3 GiB (Reranker) weights, the KV pool of the four windows (2.6 GiB at
+# least), working buffers. Measured 2026-12-29 next to Qwen4: Embedding
+# 22.1 GiB in use with a 2.9 GiB pool; with 21 the Reranker's pool was too
+# small for four windows.
 [serving.sidecar]
 sessions = 4
 window = 8192
-reserve_gib = 21
+reserve_gib = 24

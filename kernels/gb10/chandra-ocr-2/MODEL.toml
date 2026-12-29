@@ -164,9 +164,9 @@ decode_graphs_multiseq = true
 # As a sidecar next to a main model that lists it (Qwen4): two pages at a
 # time, each with the window OCR needs (`effective_context`). `reserve_gib`
 # is what the main model keeps free for it: 10 GiB weights, the KV pool of
-# the two windows, working buffers and state pools. PROVISIONAL until
-# measured on the GPU (docs/design/sidecar-models.md step 3).
+# the two windows, working buffers and state pools. Measured 2026-12-29
+# next to Qwen4: 20.5 GiB in use with a 6.1 GiB pool.
 [serving.sidecar]
 sessions = 2
 window = 16384
-reserve_gib = 20
+reserve_gib = 22
