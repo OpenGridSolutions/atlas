@@ -198,7 +198,10 @@ def same_scores(a: list, b: list) -> float:
 # category -> (workload, comparison, limit a result must reach, what it measures)
 KINDS = {
     "ocr": (run_ocr, same_text, 0.98, "text similarity"),
-    "embed": (run_embed, same_vectors, 0.9999, "cosine"),
+    # The stacked prefill of several inputs and the prefill of one input
+    # differ by about 1e-3 in cosine (so does a prefix-cache hit of the main
+    # model); which one an input takes depends on what arrives together.
+    "embed": (run_embed, same_vectors, 0.995, "cosine"),
     "rerank": (run_rerank, same_scores, 0.99, "1 - score difference"),
     "transcribe": (run_transcribe, same_text, 1.0, "text similarity"),
 }
@@ -275,8 +278,9 @@ def main() -> int:
         check(h.get("sidecar") == model and h.get("model") == args.main_model,
               f"in next to the main model after {answer.get('duration_ms')} ms "
               f"({entry['used_gib']} GiB)")
-        check(answer.get("replaced") == (sidecars[n - 1] if n else None),
-              f"replaced {answer.get('replaced')}")
+        if "nodes" not in answer:  # a master's answer lists nodes, not what went out
+            check(answer.get("replaced") == (sidecars[n - 1] if n else None),
+                  f"replaced {answer.get('replaced')}")
         t0 = time.monotonic()
         alone = workload(base, model, ctx)
         entry["sidecar_secs"] = round(time.monotonic() - t0, 2)
