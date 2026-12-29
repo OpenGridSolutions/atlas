@@ -44,6 +44,12 @@ mtp_layers = 0
 # to false; stated here for the audit log. Finalized in Plan.md step 1.2.
 enable_loop_watchdog = false
 thinking_default = false
+# KV stays bf16: the checkpoints have no k/v scales, and FP8 KV made a
+# vector depend on its way through the server. Stacked prefill and a
+# prefix-cache hit read K/V back from the pool; against the prefill of one
+# input they differed by 1.0e-3 to 1.5e-3 in cosine with FP8 and by 1e-4
+# with bf16 (measured 2026-12-29).
+default_kv_dtype = "bf16"
 
 [[model_types]]
 model_type = "qwen3"
@@ -72,11 +78,11 @@ concurrency = 8
 # As a sidecar next to a main model that lists it (Qwen4), for both
 # checkpoints of this target (Embedding and Reranker): four inputs at a
 # time of up to 8192 tokens. `reserve_gib`: 14.1 GiB (Embedding) or
-# 15.3 GiB (Reranker) weights, the KV pool of the four windows (2.6 GiB at
-# least), working buffers. Measured 2026-12-29 next to Qwen4: Embedding
-# 22.1 GiB in use with a 2.9 GiB pool; with 21 the Reranker's pool was too
-# small for four windows.
+# 15.3 GiB (Reranker) weights, the bf16 KV pool of the four windows
+# (4.6 GiB at least), working buffers. Measured 2026-12-29 next to Qwen4
+# with an FP8 pool: Embedding 23.1 GiB, Reranker 23.2 GiB in use at a
+# reserve of 24; bf16 KV needs 2 GiB more.
 [serving.sidecar]
 sessions = 4
 window = 8192
-reserve_gib = 24
+reserve_gib = 26
